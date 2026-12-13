@@ -6,18 +6,23 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// 裁剪 zod/v4/locales 中未使用的多国语言包，仅保留 en，使单文件 UI 远低于 500 KB 目标
+// 裁剪前端 UI 未用到的 Zod JSON Schema 序列化器与冗余多语言/英文详尽提示词，确保单文件 UI 远低于 500 KB 上限
 function pruneUnusedZodLocales(): Plugin {
-  const keepFiles = new Set(['index.js', 'en.js']);
   return {
     name: 'prune-unused-zod-locales',
     enforce: 'pre',
     load(id) {
       const normalized = id.replace(/\\/g, '/');
+      if (normalized.endsWith('/zod/v4/core/to-json-schema.js')) {
+        return 'export class JSONSchemaGenerator {} export function toJSONSchema() { return {}; }';
+      }
       const idx = normalized.indexOf('/zod/v4/locales/');
       if (idx === -1) return null;
       const file = normalized.slice(idx + '/zod/v4/locales/'.length);
-      if (keepFiles.has(file)) return null;
+      if (file === 'index.js') return null;
+      if (file === 'en.js') {
+        return "export default function() { return { localeError: () => 'Invalid input' }; }";
+      }
       return 'export default function() { return {}; }';
     },
   };

@@ -5,19 +5,40 @@
 }
 
 :root {
-  --canvas: var(--color-background-primary, #f3f5f8);
-  --dot-color: rgba(37, 99, 235, 0.13);
+  --canvas: var(--color-background-primary, #e7edf6);
+  --dot-color: rgba(37, 99, 235, 0.08);
   --bar-bg: var(--color-background-secondary, #ffffff);
   --node-bg: var(--color-background-secondary, #ffffff);
   --node-well: var(--color-background-tertiary, #f1f5f9);
   --hub-bg: linear-gradient(115deg, #e7f6f0, #eef6f8);
   --hub-border: #2e856e;
   --hub-title: #0f5132;
-  --ink: var(--color-text-primary, #111827);
-  --ink-muted: var(--color-text-secondary, #4b5563);
+  --ink: var(--color-text-primary, #0f172a);
+  --ink-muted: var(--color-text-secondary, #3b4758);
   --ink-faint: var(--color-text-tertiary, #6b7280);
   --line: var(--color-border-primary, rgba(15, 23, 42, 0.13));
   --line-strong: rgba(15, 23, 42, 0.24);
+  --mesh-bg:
+    radial-gradient(62% 72% at 10% 14%, rgba(99, 134, 235, 0.22), transparent 64%),
+    radial-gradient(46% 52% at 24% 86%, rgba(56, 152, 218, 0.18), transparent 62%),
+    radial-gradient(50% 45% at 76% 12%, rgba(16, 185, 129, 0.09), transparent 58%),
+    #e6ecf5;
+  --gl-bar: rgba(248, 250, 254, 0.76);
+  --gl-bar-solid: #f4f7fc;
+  --gl-side: rgba(198, 212, 233, 0.72);
+  --gl-side-solid: #cfdbed;
+  --gl-side-head: rgba(178, 196, 222, 0.56);
+  --gl-side-well: rgba(168, 188, 217, 0.34);
+  --gl-side-foot: rgba(208, 220, 238, 0.74);
+  --gl-side-border: rgba(51, 78, 122, 0.24);
+  --gl-spec: rgba(255, 255, 255, 0.72);
+  --gl-drawer: rgba(248, 251, 255, 0.86);
+  --stage-bg: rgba(255, 255, 255, 0.94);
+  --stage-border: rgba(15, 23, 42, 0.08);
+  --bubble-asst: rgba(255, 255, 255, 0.88);
+  --bubble-user: rgba(219, 234, 254, 0.92);
+  --card-sh: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --side-sh: inset 0 1px 0 var(--gl-spec), 0 12px 30px rgba(15, 23, 42, 0.09), 0 1px 3px rgba(15, 23, 42, 0.06);
   --c-blue: #2563eb;
   --c-blue-bg: rgba(37, 99, 235, 0.1);
   --c-purple: #6d28d9;
@@ -45,10 +66,10 @@
 
 [data-theme='dark'] {
   --canvas: var(--color-background-primary, #101419);
-  --dot-color: rgba(118, 134, 156, 0.18);
+  --dot-color: rgba(148, 170, 200, 0.14);
   --bar-bg: var(--color-background-secondary, #161b22);
-  --node-bg: var(--color-background-secondary, #1a212a);
-  --node-well: var(--color-background-tertiary, #202833);
+  --node-bg: var(--color-background-secondary, #232d3d);
+  --node-well: var(--color-background-tertiary, #293548);
   --hub-bg: linear-gradient(115deg, #1d3432, #19282c);
   --hub-border: #528b79;
   --hub-title: #b4f3d7;
@@ -57,6 +78,26 @@
   --ink-faint: var(--color-text-tertiary, #7c8b9c);
   --line: var(--color-border-primary, #303946);
   --line-strong: #435061;
+  --mesh-bg:
+    radial-gradient(60% 70% at 10% 18%, rgba(56, 102, 204, 0.18), transparent 64%),
+    radial-gradient(45% 55% at 22% 88%, rgba(20, 148, 134, 0.14), transparent 60%),
+    #0a0f18;
+  --gl-bar: rgba(16, 22, 32, 0.78);
+  --gl-bar-solid: #131a25;
+  --gl-side: rgba(11, 16, 26, 0.78);
+  --gl-side-solid: #0d1320;
+  --gl-side-head: rgba(7, 11, 19, 0.56);
+  --gl-side-well: rgba(6, 10, 17, 0.44);
+  --gl-side-foot: rgba(10, 15, 24, 0.72);
+  --gl-side-border: rgba(148, 176, 218, 0.18);
+  --gl-spec: rgba(255, 255, 255, 0.1);
+  --gl-drawer: rgba(20, 27, 39, 0.88);
+  --stage-bg: rgba(28, 36, 49, 0.94);
+  --stage-border: rgba(255, 255, 255, 0.09);
+  --bubble-asst: rgba(28, 37, 52, 0.88);
+  --bubble-user: rgba(59, 130, 246, 0.24);
+  --card-sh: 0 4px 14px rgba(0, 0, 0, 0.24);
+  --side-sh: inset 0 1px 0 var(--gl-spec), 0 14px 34px rgba(0, 0, 0, 0.44);
   --c-blue: #91baff;
   --c-blue-bg: rgba(145, 186, 255, 0.13);
   --c-purple: #bca5ff;
@@ -112,7 +153,8 @@ select {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  background: var(--canvas);
+  /* 环境底色延展到左侧磨玻璃栏与顶栏下方，提供可透映的层次感 */
+  background: var(--mesh-bg);
   color: var(--ink);
 }
 
@@ -127,15 +169,21 @@ select {
   animation-play-state: paused !important;
 }
 
-/* 顶部总控栏（参考 Audit.html header） */
+/* 顶部总控栏（功能层 Liquid Glass 磨玻璃） */
 .tree-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px 12px;
   padding: 12px 20px;
-  background: var(--bar-bg);
+  background: var(--gl-bar);
+  -webkit-backdrop-filter: blur(20px) saturate(1.45);
+  backdrop-filter: blur(20px) saturate(1.45);
   border-bottom: 1px solid var(--line);
+  box-shadow: inset 0 -1px 0 var(--gl-spec);
 }
 
 .surface-aux_pane .tree-header {
@@ -600,6 +648,7 @@ select {
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--branch-c) 45%, var(--line));
   background: color-mix(in srgb, var(--branch-c) 9%, var(--node-bg));
+  box-shadow: var(--card-sh);
   overflow-wrap: anywhere;
   isolation: isolate;
 }
@@ -715,6 +764,7 @@ select {
   border-radius: 11px;
   background: var(--node-bg);
   border: 1px solid var(--line-strong);
+  box-shadow: var(--card-sh);
   overflow-wrap: anywhere;
   isolation: isolate;
 }
@@ -1057,7 +1107,7 @@ select {
 .drawer-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(7, 11, 17, 0.56);
+  background: rgba(15, 23, 42, 0.36);
   display: flex;
   justify-content: flex-end;
   z-index: 60;
@@ -1066,8 +1116,11 @@ select {
 .detail-drawer {
   width: min(740px, 96vw);
   height: 100%;
-  background: var(--node-bg);
-  border-left: 1px solid var(--line-strong);
+  background: var(--gl-drawer);
+  -webkit-backdrop-filter: blur(26px) saturate(1.45);
+  backdrop-filter: blur(26px) saturate(1.45);
+  border-left: 1px solid var(--gl-side-border);
+  box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16);
   padding: 16px 18px;
   overflow-y: auto;
 }
@@ -1334,8 +1387,8 @@ select {
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(350px, 420px) minmax(0, 1fr);
-  gap: 12px;
-  padding: 10px 14px;
+  gap: 14px;
+  padding: 12px 14px;
   overflow: hidden;
 }
 
@@ -1350,8 +1403,11 @@ select {
 .deck-right-col {
   min-height: 0;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  /* 右侧状态舞台保持明亮实色材料与轻柔投影，不使用 backdrop-filter */
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 var(--gl-spec), var(--card-sh);
   padding: 14px 16px 20px;
 }
 
@@ -1360,9 +1416,13 @@ select {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--node-bg);
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
+  /* 左侧主控面板作为浮动导航功能层：深一阶冷色磨玻璃 + 边缘高光 */
+  background: var(--gl-side);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5);
+  backdrop-filter: blur(24px) saturate(1.5);
+  border: 1px solid var(--gl-side-border);
+  border-radius: 14px;
+  box-shadow: var(--side-sh);
   overflow: hidden;
 }
 
@@ -1372,8 +1432,9 @@ select {
   justify-content: space-between;
   gap: 8px;
   padding: 9px 12px;
-  background: var(--bar-bg);
+  background: var(--gl-side-head);
   border-bottom: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 var(--gl-spec);
   flex-shrink: 0;
 }
 
@@ -1384,7 +1445,7 @@ select {
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
   flex-shrink: 0;
-  background: var(--node-well);
+  background: var(--gl-side-well);
 }
 
 .chat-thread-pill {
@@ -1394,7 +1455,7 @@ select {
   padding: 4px 8px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
-  background: var(--node-bg);
+  background: var(--bubble-asst);
   color: var(--ink-muted);
   font-size: 11.5px;
   white-space: nowrap;
@@ -1403,8 +1464,9 @@ select {
 
 .chat-thread-pill.is-active {
   border-color: var(--c-blue);
-  background: var(--c-blue-bg);
+  background: var(--node-bg);
   color: var(--ink);
+  box-shadow: 0 1px 4px rgba(37, 99, 235, 0.18);
   font-weight: 700;
 }
 
@@ -1484,14 +1546,16 @@ select {
 .chat-bubble-user {
   align-self: flex-end;
   max-width: 90%;
-  background: var(--c-blue-bg);
+  background: var(--bubble-user);
   border-color: color-mix(in srgb, var(--c-blue) 45%, var(--line));
 }
 
 .chat-bubble-assistant {
   align-self: flex-start;
   max-width: 96%;
-  background: var(--node-well);
+  background: var(--bubble-asst);
+  border-color: var(--gl-spec);
+  box-shadow: var(--card-sh);
 }
 
 .chat-bubble-who {
@@ -1611,7 +1675,7 @@ select {
   gap: 6px;
   padding: 7px 10px;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--c-amber-bg) 55%, var(--node-bg));
+  background: color-mix(in srgb, var(--question-bg) 88%, var(--node-bg));
   flex-shrink: 0;
   max-height: 220px;
   overflow-y: auto;
@@ -1660,7 +1724,8 @@ select {
   flex-shrink: 0;
   border-top: 1px solid var(--line);
   padding: 8px 10px;
-  background: var(--bar-bg);
+  background: var(--gl-side-foot);
+  box-shadow: inset 0 1px 0 var(--gl-spec);
   max-height: 52%;
   overflow-y: auto;
 }
@@ -1707,5 +1772,44 @@ select {
   .fx-working::before,
   .link-flow {
     animation: none !important;
+  }
+}
+
+/* 系统开启“减弱透明度”时回退为实色表面，保障可读性 */
+@media (prefers-reduced-transparency: reduce) {
+  .tree-header,
+  .chat-pane,
+  .detail-drawer {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .tree-header {
+    background: var(--gl-bar-solid);
+  }
+  .chat-pane {
+    background: var(--gl-side-solid);
+  }
+  .detail-drawer {
+    background: var(--node-bg);
+  }
+}
+
+/* 系统开启“增强对比度”时采用实色表面并加深边框线条 */
+@media (prefers-contrast: more) {
+  .tree-header,
+  .chat-pane,
+  .detail-drawer {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: var(--line-strong);
+  }
+  .tree-header {
+    background: var(--bar-bg);
+  }
+  .chat-pane,
+  .detail-drawer,
+  .deck-right-col {
+    background: var(--node-bg);
+    border-color: var(--line-strong);
   }
 }

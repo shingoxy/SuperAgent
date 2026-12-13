@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import fs from 'node:fs';
+import path from 'node:path';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2290,5 +2292,38 @@ describe('SuperAgent Deck UI', () => {
     ) as HTMLButtonElement;
     expect(deepBtn.disabled).toBe(true);
     expect(deepBtn.textContent).toContain('二审中…');
+  });
+
+  it('enforces Apple Liquid Glass split-pane separation, GPU layer discipline, and accessibility fallbacks', () => {
+    const rawCss = fs.readFileSync(path.resolve(__dirname, '../../src/ui/styles.css'), 'utf8');
+    const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+      return m?.[1] ?? '';
+    };
+
+    // 1. 亮色与暗色主题均明确区分左侧（--gl-side）与右侧（--stage-bg）
+    const rootBlock = ruleBody(':root');
+    const darkBlock = ruleBody("[data-theme='dark']");
+    expect(rootBlock).toContain('--gl-side:');
+    expect(rootBlock).toContain('--stage-bg:');
+    expect(darkBlock).toContain('--gl-side:');
+    expect(darkBlock).toContain('--stage-bg:');
+
+    // 2. 仅功能层（顶栏、左侧磨玻璃控制区、详情抽屉）启用 backdrop-filter
+    for (const sel of ['.tree-header', '.chat-pane', '.detail-drawer']) {
+      expect(ruleBody(sel)).toContain('backdrop-filter:');
+    }
+
+    // 3. 右侧内容舞台及流光动画卡片禁止叠加 backdrop-filter（防 glass-on-glass 与 GPU 过载）
+    for (const sel of ['.deck-right-col', '.branch-project', '.worker-node', '.fx-working', '.fx-working::before']) {
+      expect(ruleBody(sel)).not.toContain('backdrop-filter');
+    }
+
+    // 4. 系统“减弱透明度”与“增强对比度”无障碍降级规则就绪
+    expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
+    expect(css).toContain('@media (prefers-contrast: more)');
+    expect(css).toContain('backdrop-filter: none');
   });
 });
