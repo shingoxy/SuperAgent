@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-plugin/
+*.tsbuildinfo
+*.db
+*.db-wal
+*.db-shm
+.vite/
+coverage/
+tmp/

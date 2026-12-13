@@ -1,0 +1,317 @@
+// SuperAgent Deck 核心领域类型定义（第一期 M1-M5 共享契约）
+
+export type TicketStage =
+  | 'person/attention'
+  | 'person/review'
+  | 'person/blocked'
+  | 'working/queued'
+  | 'working/active'
+  | 'idle'
+  | 'completed'
+  | 'dropped'
+  | 'stopped';
+
+export type AssignmentStatus = 'pending' | 'running' | 'idle' | 'ended' | 'failed';
+
+export type ReportKind = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped';
+
+export type ReportSource = 'worker_tool' | 'stop_hook' | 'audit';
+
+export type AttentionStatus = 'pending' | 'resolved' | 'dismissed';
+
+export type AuditVerdict =
+  | 'pass_offline'
+  | 'pass_with_pending'
+  | 'incomplete'
+  | 'contradiction'
+  | 'failed';
+
+export type ActivityEventType =
+  | 'session_start'
+  | 'stop'
+  | 'dispatch'
+  | 'report'
+  | 'attention'
+  | 'audit';
+
+export type ProjectStatus =
+  | 'attention'
+  | 'blocked'
+  | 'stalled'
+  | 'review'
+  | 'working'
+  | 'idle';
+
+export type TicketControlAction =
+  | 'approve'
+  | 'stop'
+  | 'drop'
+  | 'requeue'
+  | 'resume'
+  | 'review'
+  | 'pin'
+  | 'unpin'
+  | 'delete'
+  | 'reaudit';
+
+export interface ResolvedPaths {
+  readonly dataDir: string;
+  readonly superagentDbPath: string;
+  readonly hookLogPath: string;
+  readonly projectsDir: string;
+  readonly summariesDbPath: string;
+  readonly brainDir: string;
+}
+
+export interface ProjectInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly folderPaths: readonly string[];
+  readonly folderUris: readonly string[];
+  readonly isSystem: boolean;
+  readonly isOutsideProject: boolean;
+  readonly sidecarId?: string;
+}
+
+export interface ConversationSummary {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly preview: string;
+  readonly stepCount: number;
+  readonly lastModifiedTime: string;
+  readonly lastModifiedMs: number;
+  readonly workspaceUris: readonly string[];
+  readonly workspacePaths: readonly string[];
+  readonly status: string;
+  readonly source: string;
+  readonly projectId: string;
+  readonly agentName: string;
+  readonly parentConversationId: string;
+  readonly nestingDepth: number;
+  readonly notFullyIdle: boolean;
+  readonly killed: boolean;
+  readonly lastUserInputTime: string;
+  readonly lastUserInputMs: number;
+  readonly lastUserInputStepIndex: number;
+  readonly groupId: string;
+}
+
+export interface FtsHit {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly lastModifiedTime: string;
+  readonly lastModifiedMs: number;
+  readonly stepCount: number;
+  readonly snippet: string;
+}
+
+export interface TranscriptToolCall {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+}
+
+export interface TranscriptStep {
+  readonly stepIndex: number;
+  readonly source: string;
+  readonly type: string;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly createdMs: number;
+  readonly content?: string;
+  readonly error?: string;
+  readonly model?: string;
+  readonly inputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly outputTokens?: number;
+  readonly thinking?: string;
+  readonly toolCalls?: readonly TranscriptToolCall[];
+  readonly truncatedFields?: readonly string[];
+}
+
+export interface LiveActionSnapshot {
+  readonly conversationId: string;
+  readonly stepIndex: number;
+  readonly stepType: string;
+  readonly toolName: string | null;
+  readonly summary: string;
+  readonly status: string;
+  readonly lastStepAt: string | null;
+  readonly lastStepMs: number;
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly outputTokens: number;
+  readonly model: string | null;
+  readonly isStalled: boolean;
+  readonly silentSeconds: number;
+}
+
+export interface CommandEvidence {
+  readonly stepIndex: number;
+  readonly toolName: string;
+  readonly command: string;
+  readonly summary: string;
+  readonly exitCode: number | null;
+  readonly status: string;
+  readonly isError: boolean;
+  readonly truncated: boolean;
+  readonly createdAt: string;
+  readonly outputPreview: string;
+}
+
+export interface ErrorEvidence {
+  readonly stepIndex: number;
+  readonly toolName: string | null;
+  readonly status: string;
+  readonly message: string;
+  readonly createdAt: string;
+}
+
+export interface AuditEvidence {
+  readonly conversationId: string;
+  readonly fileExists: boolean;
+  readonly totalSteps: number;
+  readonly lastStepIndex: number;
+  readonly commands: readonly CommandEvidence[];
+  readonly modifiedFiles: readonly string[];
+  readonly errors: readonly ErrorEvidence[];
+  readonly truncatedStepsCount: number;
+  readonly lastUserInput: string;
+  readonly lastAssistantReply: string;
+  readonly claimRisks: readonly string[];
+  readonly suggestedVerdict: AuditVerdict;
+}
+
+export interface TicketRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly stage: TicketStage;
+  readonly priority: number;
+  readonly pinned: boolean;
+  readonly activeAssignmentId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AssignmentRecord {
+  readonly id: string;
+  readonly ticketId: string;
+  readonly conversationId: string;
+  readonly projectId: string;
+  readonly status: AssignmentStatus;
+  readonly startedAt: string;
+  readonly endedAt: string | null;
+  readonly lastHeartbeatAt: string | null;
+}
+
+export interface ReportRecord {
+  readonly id: string;
+  readonly ticketId: string;
+  readonly assignmentId: string | null;
+  readonly conversationId: string;
+  readonly kind: ReportKind;
+  readonly summary: string;
+  readonly verifiedOffline: readonly string[];
+  readonly pendingExternal: readonly string[];
+  readonly source: ReportSource;
+  readonly createdAt: string;
+}
+
+export interface AttentionRecord {
+  readonly id: string;
+  readonly ticketId: string;
+  readonly conversationId: string;
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly status: AttentionStatus;
+  readonly resolution: string | null;
+  readonly createdAt: string;
+  readonly resolvedAt: string | null;
+}
+
+export interface AuditRecord {
+  readonly id: string;
+  readonly ticketId: string | null;
+  readonly conversationId: string;
+  readonly verdict: AuditVerdict;
+  readonly evidence: AuditEvidence;
+  readonly notes: string;
+  readonly auditedAt: string;
+}
+
+export interface ActivityEventRecord {
+  readonly id: number;
+  readonly conversationId: string;
+  readonly projectId: string | null;
+  readonly eventType: ActivityEventType;
+  readonly payload: Record<string, unknown>;
+  readonly createdAt: string;
+}
+
+export interface TranscriptCursorRecord {
+  readonly conversationId: string;
+  readonly byteOffset: number;
+  readonly fileSize: number;
+  readonly mtimeMs: number;
+  readonly lastStepIndex: number;
+  readonly lastToolName: string | null;
+  readonly lastToolSummary: string | null;
+  readonly lastStepAt: string | null;
+  readonly snapshot: LiveActionSnapshot | null;
+}
+
+export interface ProjectDeckCard {
+  readonly project: ProjectInfo;
+  readonly status: ProjectStatus;
+  readonly pinned: boolean;
+  readonly activeTicket: TicketRecord | null;
+  readonly tickets: readonly TicketRecord[];
+  readonly pendingAttention: AttentionRecord | null;
+  readonly latestReport: ReportRecord | null;
+  readonly latestAudit: AuditRecord | null;
+  readonly activeConversations: readonly ConversationSummary[];
+  readonly recentConversations: readonly ConversationSummary[];
+  readonly liveSnapshots: readonly LiveActionSnapshot[];
+  readonly lastActivityMs: number;
+  readonly lastActivityAt: string | null;
+}
+
+export interface DeckKpis {
+  readonly attention: number;
+  readonly blockedOrStalled: number;
+  readonly review: number;
+  readonly working: number;
+  readonly idleProjects: number;
+  readonly totalProjects: number;
+  readonly activeConversations: number;
+}
+
+export interface DeckLiveState {
+  readonly generatedAt: string;
+  readonly viewHint?: 'global' | 'aux_pane' | 'inline';
+  readonly runtimeEnv: {
+    readonly hasLsAddress: boolean;
+    readonly hasCsrfToken: boolean;
+  };
+  readonly kpis: DeckKpis;
+  readonly attentionQueue: readonly AttentionRecord[];
+  readonly projects: readonly ProjectDeckCard[];
+  readonly recentEvents: readonly ActivityEventRecord[];
+}
+
+export interface TicketDetailPayload {
+  readonly ticket: TicketRecord | null;
+  readonly project: ProjectInfo | null;
+  readonly assignments: readonly AssignmentRecord[];
+  readonly reports: readonly ReportRecord[];
+  readonly attentions: readonly AttentionRecord[];
+  readonly audits: readonly AuditRecord[];
+  readonly events: readonly ActivityEventRecord[];
+  readonly liveSnapshots: readonly LiveActionSnapshot[];
+  readonly evidence: AuditEvidence | null;
+  readonly conversations: readonly ConversationSummary[];
+}

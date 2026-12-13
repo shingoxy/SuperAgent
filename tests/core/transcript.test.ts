@@ -1,0 +1,159 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  extractAuditEvidence,
+  extractLiveActionSnapshot,
+  readTailSummary,
+  readTranscriptIncremental,
+  unwrapTranscriptArg,
+} from '../../src/core/transcript.js';
+
+const tempDirs: string[] = [];
+
+function makeTempFile(name = 'transcript.jsonl'): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-tx-test-'));
+  tempDirs.push(dir);
+  return path.join(dir, name);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('transcript incremental reader & evidence extractor', () => {
+  it('unwraps doubly JSON-encoded tool call arguments', () => {
+    expect(unwrapTranscriptArg('"E:\\\\SuperAgent\\\\README.md"')).toBe(
+      'E:\\SuperAgent\\README.md',
+    );
+    expect(unwrapTranscriptArg('10000')).toBe(10000);
+    expect(unwrapTranscriptArg('plain-text')).toBe('plain-text');
+  });
+
+  it('handles partial lines without advancing byte_offset and resets on shrink', () => {
+    const file = makeTempFile();
+    const line1 = JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-13T02:20:00Z',
+      content: '<USER_REQUEST>\nRun pnpm test\n</USER_REQUEST>',
+    });
+    const line2 = JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T02:20:05Z',
+      model: 'gemini-4-neon',
+      input_tokens: 1200,
+      output_tokens: 100,
+      tool_calls: [
+        {
+          name: 'run_command',
+          args: { CommandLine: '"pnpm test"', toolSummary: '"Run unit tests"' },
+        },
+      ],
+    });
+
+    // 写入第 1 行 + 第 2 行的不完整前半段（无换行符）
+    const half = line2.slice(0, 40);
+    fs.writeFileSync(file, `${line1}\n${half}`, 'utf8');
+
+    const r1 = readTranscriptIncremental(file, null, 'conv-1');
+    expect(r1.newSteps).toHaveLength(1);
+    expect(r1.nextCursor.byteOffset).toBe(Buffer.byteLength(`${line1}\n`, 'utf8'));
+
+    // 再次读取同一半行，不推进游标
+    const r1b = readTranscriptIncremental(file, r1.nextCursor, 'conv-1');
+    expect(r1b.newSteps).toHaveLength(0);
+    expect(r1b.nextCursor.byteOffset).toBe(r1.nextCursor.byteOffset);
+
+    // 补全第 2 行 + 坏行 + 第 3 行
+    const line3 = JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-13T02:20:10Z',
+      content: 'Command exited with code 0.\nAll passed.',
+    });
+    fs.appendFileSync(file, `${line2.slice(40)}\n{corrupted-json\n${line3}\n`, 'utf8');
+
+    const r2 = readTranscriptIncremental(file, r1b.nextCursor, 'conv-1');
+    expect(r2.newSteps).toHaveLength(2);
+    expect(r2.newSteps[0]?.toolCalls?.[0]?.args.CommandLine).toBe('pnpm test');
+
+    const snap = extractLiveActionSnapshot('conv-1', r2.newSteps, null, {
+      isConversationActive: true,
+      nowMs: Date.parse('2026-12-13T02:25:00Z'),
+      stallThresholdSec: 180,
+    });
+    expect(snap.toolName).toBe('run_command');
+    expect(snap.summary).toBe('Run unit tests');
+    expect(snap.isStalled).toBe(true);
+    expect(snap.silentSeconds).toBe(290);
+
+    // 模拟文件被截断重写（尺寸变小），游标应归零并重新读取
+    fs.writeFileSync(file, `${line1}\n`, 'utf8');
+    const r3 = readTranscriptIncremental(file, r2.nextCursor, 'conv-1');
+    expect(r3.reset).toBe(true);
+    expect(r3.newSteps).toHaveLength(1);
+  });
+
+  it('extracts commands, modified files, tail summary, and unverified claim risks', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T02:00:00Z',
+        content: '<USER_REQUEST>\nFix bug and test\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T02:00:05Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"src/foo.ts"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T02:00:06Z',
+        content: 'Edited src/foo.ts',
+        truncated_fields: ['content'],
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T02:00:10Z',
+        content: '问题已修复并全部通过验证！',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const ev = extractAuditEvidence('conv-unverified', file);
+    expect(ev.modifiedFiles).toEqual(['src/foo.ts']);
+    expect(ev.commands).toHaveLength(0);
+    expect(ev.truncatedStepsCount).toBe(1);
+    expect(ev.claimRisks.length).toBeGreaterThanOrEqual(2);
+    expect(ev.suggestedVerdict).toBe('incomplete');
+
+    const tail = readTailSummary(file);
+    expect(tail.fileExists).toBe(true);
+    expect(tail.lastStepIndex).toBe(3);
+    expect(tail.lastAssistantReply).toContain('全部通过');
+  });
+});

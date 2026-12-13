@@ -1,0 +1,829 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  registerAppResource,
+  registerAppTool,
+  RESOURCE_MIME_TYPE,
+} from '@modelcontextprotocol/ext-apps/server';
+import { z } from 'zod';
+import {
+  getConversationSummary,
+  listConversationSummaries,
+  searchConversationsFts,
+} from '../core/antigravity-read.js';
+import { openLedgerDb, type LedgerStore } from '../core/db.js';
+import { getTranscriptPath, resolvePaths, type PathOverrides } from '../core/paths.js';
+import { createOutsideProject, loadProjects } from '../core/projects.js';
+import {
+  deriveStageFromControlAction,
+  deriveStageFromReportKind,
+} from '../core/state-machine.js';
+import { extractAuditEvidence } from '../core/transcript.js';
+import type {
+  ResolvedPaths,
+  TicketControlAction,
+  TicketRecord,
+  TicketStage,
+} from '../core/types.js';
+import { dispatchTicket } from './dispatch.js';
+import { buildLiveState, buildTicketDetail } from './live-state.js';
+
+export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
+const MAX_MODEL_TEXT_CHARS = 180_000;
+
+export interface SuperAgentServerOptions extends PathOverrides {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly bundledHtmlPath?: string;
+}
+
+export interface SuperAgentServerInstance {
+  readonly mcpServer: McpServer;
+  readonly store: LedgerStore;
+  readonly paths: ResolvedPaths;
+  close(): Promise<void>;
+}
+
+const FALLBACK_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>SuperAgent Deck</title></head>
+<body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#e2e8f0">
+  <h2>SuperAgent Deck UI 尚未构建</h2>
+  <p>请运行 <code>pnpm run build:ui</code> 生成 <code>dist/deck.html</code>，或设置 <code>SUPERAGENT_DEV_HTML</code>。</p>
+</body>
+</html>`;
+
+function clampToolText(text: string, maxChars = MAX_MODEL_TEXT_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n\n...[输出已截断，共 ${text.length} 字符]`;
+}
+
+function readDeckHtml(env: NodeJS.ProcessEnv, bundledHtmlPath: string): string {
+  const devPath = env.SUPERAGENT_DEV_HTML?.trim();
+  if (devPath && fs.existsSync(devPath)) {
+    return fs.readFileSync(devPath, 'utf8');
+  }
+  if (fs.existsSync(bundledHtmlPath)) {
+    return fs.readFileSync(bundledHtmlPath, 'utf8');
+  }
+  return FALLBACK_HTML;
+}
+
+function ensureTicketForConversation(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  conversationId: string,
+  explicitTicketId?: string,
+  fallbackTitle = '未派单会话任务',
+): { readonly ticket: TicketRecord; readonly assignmentId: string | null } {
+  if (explicitTicketId) {
+    const t = store.getTicket(explicitTicketId);
+    if (t) {
+      const existingAsg = store.getAssignmentByConversation(conversationId);
+      const asg =
+        existingAsg ??
+        store.createAssignment({
+          ticketId: t.id,
+          conversationId,
+          projectId: t.projectId,
+          status: 'running',
+        });
+      return { ticket: t, assignmentId: asg.id };
+    }
+  }
+
+  const existingAsg = store.getAssignmentByConversation(conversationId);
+  if (existingAsg) {
+    const t = store.getTicket(existingAsg.ticketId);
+    if (t) return { ticket: t, assignmentId: existingAsg.id };
+  }
+
+  const summary = getConversationSummary(paths.summariesDbPath, conversationId);
+  const projectId = summary?.projectId || 'outside-of-project';
+  const projects = loadProjects(paths.projectsDir);
+  const project =
+    projectId === 'outside-of-project'
+      ? createOutsideProject()
+      : projects.find((p) => p.id === projectId);
+
+  const ticket = store.createTicket({
+    projectId,
+    projectName: project?.name ?? projectId,
+    title: summary?.title || fallbackTitle,
+    goal: summary?.preview || fallbackTitle,
+    stage: 'working/active',
+  });
+  const asg = store.createAssignment({
+    ticketId: ticket.id,
+    conversationId,
+    projectId,
+    status: 'running',
+  });
+  return { ticket: store.getTicket(ticket.id)!, assignmentId: asg.id };
+}
+
+// 创建并配置 SuperAgent Deck MCP Server 实例（支持 stdio 与 InMemoryTransport 复用）
+export function createSuperAgentServer(
+  options: SuperAgentServerOptions = {},
+): SuperAgentServerInstance {
+  const env = options.env ?? process.env;
+  const paths = resolvePaths({ ...options, env });
+  const store = openLedgerDb(paths.superagentDbPath);
+
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const bundledHtmlPath =
+    options.bundledHtmlPath ?? path.resolve(currentDir, 'deck.html');
+
+  const mcpServer = new McpServer(
+    { name: 'superagent-deck', version: '0.1.0' },
+    { capabilities: { tools: {}, resources: {} } },
+  );
+
+  // 1. 注册单文件 MCP App UI 资源
+  registerAppResource(
+    mcpServer,
+    'SuperAgent Deck UI',
+    APP_RESOURCE_URI,
+    {
+      description: '多项目流光实时指挥台单文件界面',
+      mimeType: RESOURCE_MIME_TYPE,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: APP_RESOURCE_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: readDeckHtml(env, bundledHtmlPath),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  // 2. open_deck — 侧边栏 aux_pane 与左侧栏 global 入口（全参数可选，支持 {} 启动）
+  registerAppTool(
+    mcpServer,
+    'open_deck',
+    {
+      title: 'SuperAgent Deck',
+      description: '打开 SuperAgent Deck 全屏或侧边栏流光指挥台（全参数可选，支持无参启动）',
+      inputSchema: {
+        projectId: z.string().optional().describe('可选默认聚焦项目 ID'),
+        filter: z
+          .enum(['all', 'attention', 'blocked', 'review', 'working'])
+          .optional()
+          .describe('可选状态过滤条件'),
+        viewHint: z.enum(['global', 'aux_pane']).optional().describe('视图提示'),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_RESOURCE_URI,
+          visibility: ['model', 'app'],
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'SuperAgent Deck', hideFloatingComposer: true },
+            { type: 'global', title: 'SuperAgent Deck' },
+          ],
+        },
+      },
+    },
+    async (args) => {
+      const live = buildLiveState(store, paths, {
+        viewHint: args.viewHint ?? 'aux_pane',
+        env,
+      });
+      const text = clampToolText(
+        [
+          `SuperAgent Deck 已就绪：共 ${live.kpis.totalProjects} 个项目。`,
+          `- 待拍板(attention): ${live.kpis.attention}`,
+          `- 受阻/静默告警(blocked/stalled): ${live.kpis.blockedOrStalled}`,
+          `- 待验收(review): ${live.kpis.review}`,
+          `- 执行中(working): ${live.kpis.working}（活跃对话 ${live.kpis.activeConversations}）`,
+          `- 空闲(idle): ${live.kpis.idleProjects}`,
+        ].join('\n'),
+      );
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: {
+          ...live,
+          initialFilter: args.filter ?? 'all',
+          initialProjectId: args.projectId ?? null,
+        } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3. deck_overview — 仅限对话内联卡片渲染（无 entrypoints）
+  registerAppTool(
+    mcpServer,
+    'deck_overview',
+    {
+      title: '态势总览卡',
+      description: '在当前对话流内渲染精简态 SuperAgent Deck 态势卡片并返回关键待办计数',
+      inputSchema: {
+        filter: z
+          .enum(['all', 'attention', 'blocked', 'review', 'working'])
+          .optional()
+          .describe('筛选状态'),
+        limit: z.number().int().min(1).max(20).optional().describe('内联展示条数上限（默认 5）'),
+      },
+      _meta: {
+        ui: {
+          resourceUri: APP_RESOURCE_URI,
+          visibility: ['model', 'app'],
+        },
+      },
+    },
+    async (args) => {
+      const live = buildLiveState(store, paths, { viewHint: 'inline', env });
+      const limit = args.limit ?? 5;
+      const filter = args.filter ?? 'all';
+      const filteredProjects = live.projects.filter((card) => {
+        if (filter === 'all') return card.status !== 'idle';
+        if (filter === 'blocked') return card.status === 'blocked' || card.status === 'stalled';
+        return card.status === filter;
+      });
+      const topCards = filteredProjects.slice(0, limit);
+      const lines = [
+        `态势总览 | 待拍板 ${live.kpis.attention} · 告警 ${live.kpis.blockedOrStalled} · 待验收 ${live.kpis.review} · 执行中 ${live.kpis.working} · 空闲 ${live.kpis.idleProjects}`,
+      ];
+      for (const card of topCards) {
+        const ticketPart = card.activeTicket ? ` | ${card.activeTicket.title}` : '';
+        const snapPart = card.liveSnapshots[0]?.summary ? ` | ${card.liveSnapshots[0].summary}` : '';
+        lines.push(`- [${card.status}] ${card.project.name}${ticketPart}${snapPart}`);
+      }
+      if (topCards.length === 0) {
+        lines.push('- 当前没有待处理或运行中的项目。');
+      }
+      return {
+        content: [{ type: 'text', text: clampToolText(lines.join('\n')) }],
+        structuredContent: {
+          ...live,
+          viewHint: 'inline',
+          projects: topCards,
+          inlineTotalProjects: live.kpis.totalProjects,
+        } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 4. project_inspect — 查询 22+ 项目概况、近期对话与 FTS5 历史检索
+  mcpServer.registerTool(
+    'project_inspect',
+    {
+      title: '巡检项目与历史检索',
+      description: '查询本机全部 Antigravity 项目概况、近期对话或使用 FTS5 检索历史对话',
+      inputSchema: {
+        projectId: z.string().optional().describe('指定项目 UUID（留空返回全部项目摘要）'),
+        query: z.string().optional().describe('可选 FTS5 搜索关键词'),
+        limit: z.number().int().min(1).max(50).optional().describe('返回条数上限'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const limit = args.limit ?? 15;
+      const projects = [...loadProjects(paths.projectsDir), createOutsideProject()];
+      const targetProject = args.projectId
+        ? projects.find((p) => p.id === args.projectId) ?? null
+        : null;
+
+      const conversations = listConversationSummaries(paths.summariesDbPath, {
+        projectId: args.projectId,
+        includeSubagents: false,
+        limit,
+      });
+      const ftsHits = args.query
+        ? searchConversationsFts(paths.summariesDbPath, args.query, {
+            projectId: args.projectId,
+            limit,
+          })
+        : [];
+      const tickets = store.listTickets(args.projectId ? { projectId: args.projectId } : {});
+
+      const summaryObj = {
+        projectCount: projects.length,
+        targetProject,
+        projects: args.projectId
+          ? undefined
+          : projects.map((p) => ({
+              id: p.id,
+              name: p.name,
+              folderPaths: p.folderPaths,
+              isSystem: p.isSystem,
+            })),
+        recentConversations: conversations.slice(0, limit).map((c) => ({
+          conversationId: c.conversationId,
+          projectId: c.projectId,
+          title: c.title,
+          status: c.status,
+          notFullyIdle: c.notFullyIdle,
+          stepCount: c.stepCount,
+          lastModifiedTime: c.lastModifiedTime,
+        })),
+        ftsHits,
+        tickets: tickets.slice(0, limit),
+      };
+
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(summaryObj, null, 2)) }],
+        structuredContent: summaryObj as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 5. ticket_dispatch — 创建工单并在目标项目派发 Worker 对话（支持 direct_rpc 与 shell_fallback）
+  mcpServer.registerTool(
+    'ticket_dispatch',
+    {
+      title: '派发跨项目工单',
+      description:
+        '在指定项目创建工单并调用 ConversationService 派发 Worker 对话；若 MCP 子进程缺少 LS 环境变量则返回 shell_fallback 载荷，支持随后传 bindTicketId + conversationId 完成绑定。',
+      inputSchema: {
+        projectId: z.string().optional().describe('目标项目 UUID（或 outside-of-project）'),
+        title: z.string().optional().describe('工单标题'),
+        prompt: z.string().optional().describe('工单目标与验收要求'),
+        model: z.string().optional().describe('模型档位（flash / pro / flash_lite）'),
+        environmentId: z.string().optional().describe('可选执行环境 ID'),
+        tags: z.array(z.string()).optional().describe('可选标签'),
+        pinned: z.boolean().optional().describe('是否置顶'),
+        priority: z.number().int().optional().describe('优先级数值'),
+        bindTicketId: z.string().optional().describe('回填模式：已有工单 ID'),
+        conversationId: z.string().optional().describe('回填模式：通过 Shell 创建后的对话 ID'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const result = await dispatchTicket(store, paths, args, {
+          env,
+          fetchImpl: options.fetchImpl,
+        });
+        return {
+          content: [{ type: 'text', text: clampToolText(JSON.stringify(result, null, 2)) }],
+          structuredContent: result as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ticket_dispatch 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
+  // 6. ticket_audit_evidence — 提取对话/工单的客观轨迹证据用于独立二审
+  mcpServer.registerTool(
+    'ticket_audit_evidence',
+    {
+      title: '抽取客观轨迹证据',
+      description: '从 transcript.jsonl 抽取命令、退出码、修改文件、截断标记与口头宣称风险，写入 audits 表',
+      inputSchema: {
+        ticketId: z.string().optional().describe('工单 ID'),
+        conversationId: z.string().optional().describe('对话 ID'),
+        saveAudit: z.boolean().optional().describe('是否落盘到 audits 表（默认 true）'),
+        notes: z.string().optional().describe('审核补充说明'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      let ticketId = args.ticketId?.trim() || null;
+      let convId = args.conversationId?.trim() || null;
+
+      if (!convId && ticketId) {
+        const asgs = store.listAssignmentsByTicket(ticketId);
+        convId = asgs[0]?.conversationId ?? null;
+      }
+      if (!ticketId && convId) {
+        ticketId = store.getAssignmentByConversation(convId)?.ticketId ?? null;
+      }
+      if (!convId) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '无法定位目标对话：请传入 conversationId 或已绑定对话的 ticketId' }],
+        };
+      }
+
+      const evidence = extractAuditEvidence(convId, getTranscriptPath(paths.brainDir, convId));
+      const saveAudit = args.saveAudit ?? true;
+      let auditRecord = null;
+      if (saveAudit) {
+        const notes =
+          args.notes?.trim() ||
+          (evidence.claimRisks.length > 0
+            ? `发现 ${evidence.claimRisks.length} 条风险提示：${evidence.claimRisks.join('；')}`
+            : `已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件`);
+        auditRecord = store.insertAudit({
+          ticketId,
+          conversationId: convId,
+          verdict: evidence.suggestedVerdict,
+          evidence,
+          notes,
+        });
+        store.insertActivityEvent(convId, ticketId ? store.getTicket(ticketId)?.projectId ?? null : null, 'audit', {
+          auditId: auditRecord.id,
+          verdict: auditRecord.verdict,
+        });
+      }
+
+      const payload = { evidence, audit: auditRecord };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 7. attention_resolve — 记录用户拍板或验收决定
+  mcpServer.registerTool(
+    'attention_resolve',
+    {
+      title: '拍板与验收决策',
+      description: '记录用户对某待拍板问题或工单的决定，并推进工单状态',
+      inputSchema: {
+        attentionId: z.string().optional().describe('待拍板事项 ID'),
+        ticketId: z.string().optional().describe('工单 ID'),
+        decision: z
+          .enum(['approve', 'reject', 'resolve', 'dismiss', 'requeue'])
+          .describe('决策动作'),
+        note: z.string().optional().describe('决策说明或指令备注'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const note = args.note?.trim() || args.decision;
+      let attention = args.attentionId ? store.getAttention(args.attentionId) : null;
+      if (!attention && args.ticketId) {
+        attention =
+          store.listAttentions({ ticketId: args.ticketId, status: 'pending' })[0] ?? null;
+      }
+
+      const resolvedAttention = attention
+        ? store.resolveAttention(
+            attention.id,
+            args.decision === 'dismiss' || args.decision === 'reject' ? 'dismissed' : 'resolved',
+            note,
+          )
+        : null;
+
+      const targetTicketId = args.ticketId ?? attention?.ticketId ?? null;
+      let updatedTicket: TicketRecord | null = null;
+      if (targetTicketId) {
+        const nextStage: TicketStage =
+          args.decision === 'approve'
+            ? 'completed'
+            : args.decision === 'reject'
+              ? 'person/blocked'
+              : args.decision === 'requeue'
+                ? 'working/queued'
+                : args.decision === 'dismiss'
+                  ? 'idle'
+                  : 'working/active';
+        updatedTicket = store.updateTicketStage(targetTicketId, nextStage);
+      }
+
+      store.insertActivityEvent(
+        attention?.conversationId ?? targetTicketId ?? 'superagent',
+        updatedTicket?.projectId ?? null,
+        'attention',
+        {
+          action: 'resolved',
+          decision: args.decision,
+          note,
+          attentionId: resolvedAttention?.id ?? null,
+          ticketId: targetTicketId,
+        },
+      );
+
+      const payload = { attention: resolvedAttention, ticket: updatedTicket };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 8. worker_report — Worker 结构化进度/结果/阻塞上报
+  mcpServer.registerTool(
+    'worker_report',
+    {
+      title: 'Worker 结构化汇报',
+      description: 'Worker 对话主动上报当前阶段进度、离线已验证项与外部待验项',
+      inputSchema: {
+        conversationId: z.string().describe('当前 Worker 对话 ID'),
+        kind: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']),
+        summary: z.string().describe('简明阶段总结'),
+        verifiedOffline: z.array(z.string()).optional().describe('已在本地离线验证通过的项目与命令'),
+        pendingExternal: z.array(z.string()).optional().describe('仍待真机/硬件/GPU/人工目视验证的项目'),
+        ticketId: z.string().optional().describe('可选关联工单 ID'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const { ticket, assignmentId } = ensureTicketForConversation(
+        store,
+        paths,
+        args.conversationId,
+        args.ticketId,
+        args.summary.slice(0, 60),
+      );
+      const report = store.insertReport({
+        ticketId: ticket.id,
+        assignmentId,
+        conversationId: args.conversationId,
+        kind: args.kind,
+        summary: args.summary,
+        verifiedOffline: args.verifiedOffline ?? [],
+        pendingExternal: args.pendingExternal ?? [],
+        source: 'worker_tool',
+      });
+
+      const nextStage = deriveStageFromReportKind(args.kind);
+      const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
+      store.updateAssignmentStatus(
+        args.conversationId,
+        args.kind === 'progress'
+          ? 'running'
+          : args.kind === 'failed'
+            ? 'failed'
+            : args.kind === 'ready' || args.kind === 'dropped'
+              ? 'ended'
+              : 'idle',
+        { ended: args.kind === 'ready' || args.kind === 'dropped' || args.kind === 'failed' },
+      );
+
+      store.insertActivityEvent(args.conversationId, ticket.projectId, 'report', {
+        reportId: report.id,
+        ticketId: ticket.id,
+        kind: args.kind,
+      });
+
+      const payload = { ticket: updatedTicket, report };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 9. worker_ask_attention — Worker 提交唯一待拍板问题
+  mcpServer.registerTool(
+    'worker_ask_attention',
+    {
+      title: '请求人工拍板',
+      description: '当需要人工做决策时由 Worker 提交单个明确问题与可选选项',
+      inputSchema: {
+        conversationId: z.string().describe('当前 Worker 对话 ID'),
+        question: z.string().describe('需要用户拍板的唯一明确问题'),
+        options: z.array(z.string()).optional().describe('可选建议选项'),
+        ticketId: z.string().optional().describe('可选关联工单 ID'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const { ticket } = ensureTicketForConversation(
+        store,
+        paths,
+        args.conversationId,
+        args.ticketId,
+        args.question.slice(0, 60),
+      );
+      const attention = store.createAttention({
+        ticketId: ticket.id,
+        conversationId: args.conversationId,
+        question: args.question,
+        options: args.options ?? [],
+      });
+      const updatedTicket = store.updateTicketStage(ticket.id, 'person/attention');
+      store.updateAssignmentStatus(args.conversationId, 'idle');
+      store.insertActivityEvent(args.conversationId, ticket.projectId, 'attention', {
+        attentionId: attention.id,
+        ticketId: ticket.id,
+        question: args.question,
+      });
+
+      const payload = { ticket: updatedTicket, attention };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 10. ui_get_live_state — 纯前端增量轮询（visibility: ["app"] 对模型不可见）
+  mcpServer.registerTool(
+    'ui_get_live_state',
+    {
+      title: '获取看板实时状态',
+      description: 'App-only 增量态势拉取接口',
+      inputSchema: {
+        viewHint: z.enum(['global', 'aux_pane', 'inline']).optional(),
+        stallThresholdSec: z.number().int().min(30).max(3600).optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const live = buildLiveState(store, paths, {
+        viewHint: args.viewHint,
+        stallThresholdSec: args.stallThresholdSec,
+        env,
+      });
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: live as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 11. ui_get_ticket_detail — 纯前端详情抽屉拉取（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_get_ticket_detail',
+    {
+      title: '获取工单与证据详情',
+      description: 'App-only 详情与证据拉取接口',
+      inputSchema: {
+        ticketId: z.string().optional(),
+        conversationId: z.string().optional(),
+        projectId: z.string().optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const detail = buildTicketDetail(store, paths, args);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: detail as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 12. ui_ticket_control — 纯前端即时状态持久化控制（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_ticket_control',
+    {
+      title: '看板工单状态控制',
+      description: 'App-only 工单审批/关闭/置顶/删除/重抽证据接口',
+      inputSchema: {
+        action: z.enum([
+          'approve',
+          'stop',
+          'drop',
+          'requeue',
+          'resume',
+          'review',
+          'pin',
+          'unpin',
+          'delete',
+          'reaudit',
+        ]),
+        ticketId: z.string().optional(),
+        conversationId: z.string().optional(),
+        attentionId: z.string().optional(),
+        note: z.string().optional(),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const action = args.action as TicketControlAction;
+      let ticket = args.ticketId ? store.getTicket(args.ticketId) : null;
+      if (!ticket && args.conversationId) {
+        const asg = store.getAssignmentByConversation(args.conversationId);
+        if (asg) ticket = store.getTicket(asg.ticketId);
+      }
+
+      if (action === 'delete') {
+        const deleted = ticket ? store.deleteTicket(ticket.id) : false;
+        return {
+          content: [{ type: 'text', text: deleted ? 'deleted' : 'not_found' }],
+          structuredContent: { deleted, ticketId: ticket?.id ?? null },
+        };
+      }
+
+      if (action === 'reaudit') {
+        const convId =
+          args.conversationId ??
+          (ticket ? store.listAssignmentsByTicket(ticket.id)[0]?.conversationId : undefined);
+        if (!convId) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '无可重抽证据的对话 ID' }],
+          };
+        }
+        const evidence = extractAuditEvidence(convId, getTranscriptPath(paths.brainDir, convId));
+        const audit = store.insertAudit({
+          ticketId: ticket?.id ?? null,
+          conversationId: convId,
+          verdict: evidence.suggestedVerdict,
+          evidence,
+          notes: args.note?.trim() || '看板触发重新抽证',
+        });
+        return {
+          content: [{ type: 'text', text: 'reaudited' }],
+          structuredContent: { audit, evidence } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (!ticket) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '未找到目标工单' }],
+        };
+      }
+
+      if (action === 'pin' || action === 'unpin') {
+        ticket = store.setTicketPinned(ticket.id, action === 'pin');
+      } else {
+        const nextStage = deriveStageFromControlAction(action);
+        if (nextStage) {
+          ticket = store.updateTicketStage(ticket.id, nextStage);
+        }
+        if (args.attentionId) {
+          store.resolveAttention(
+            args.attentionId,
+            action === 'stop' || action === 'drop' ? 'dismissed' : 'resolved',
+            args.note?.trim() || action,
+          );
+        } else if (action === 'approve') {
+          for (const att of store.listAttentions({ ticketId: ticket!.id, status: 'pending' })) {
+            store.resolveAttention(att.id, 'resolved', args.note?.trim() || 'approve');
+          }
+        }
+      }
+
+      store.insertActivityEvent(
+        args.conversationId ?? ticket!.id,
+        ticket!.projectId,
+        'report',
+        { controlAction: action, ticketId: ticket!.id, note: args.note ?? null },
+      );
+
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ticket } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  return {
+    mcpServer,
+    store,
+    paths,
+    async close(): Promise<void> {
+      try {
+        await mcpServer.close();
+      } finally {
+        store.close();
+      }
+    },
+  };
+}
+
+// 仅作为命令行主入口运行时启动 stdio 传输
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  const instance = createSuperAgentServer();
+  const transport = new StdioServerTransport();
+
+  const shutdown = async () => {
+    await instance.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+
+  await instance.mcpServer.connect(transport);
+}

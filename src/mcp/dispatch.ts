@@ -1,0 +1,274 @@
+import type { LedgerStore } from '../core/db.js';
+import { createOutsideProject, loadProjects } from '../core/projects.js';
+import type {
+  AssignmentRecord,
+  ProjectInfo,
+  ResolvedPaths,
+  TicketRecord,
+} from '../core/types.js';
+
+export interface TicketDispatchInput {
+  readonly projectId?: string;
+  readonly title?: string;
+  readonly prompt?: string;
+  readonly model?: string;
+  readonly environmentId?: string;
+  readonly tags?: readonly string[];
+  readonly pinned?: boolean;
+  readonly priority?: number;
+  readonly bindTicketId?: string;
+  readonly conversationId?: string;
+}
+
+export interface TicketDispatchResult {
+  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound';
+  readonly ticket: TicketRecord;
+  readonly assignment: AssignmentRecord | null;
+  readonly conversationId: string | null;
+  readonly project: ProjectInfo;
+  readonly endpointPath?: string;
+  readonly requestBody?: Record<string, unknown>;
+  readonly pwshSnippet?: string;
+  readonly bashSnippet?: string;
+  readonly fallbackReason?: string;
+}
+
+export function buildWorkerDispatchPrompt(
+  title: string,
+  goal: string,
+  ticketId: string,
+): string {
+  return [
+    goal.trim(),
+    '',
+    '---',
+    `[SuperAgent Deck 工单契约 | ticketId=${ticketId} | title=${title}]`,
+    '1. 如当前环境已挂载 `superagent-deck_core` MCP 工具，请在需要人工拍板时调用 `worker_ask_attention`（每次只问一个具体问题），在阶段阻塞/完成时调用 `worker_report`。',
+    '2. 在 `worker_report` 与最终回复中，必须严格区分 `verifiedOffline`（已离线执行且看到通过的命令）与 `pendingExternal`（仍待真机/硬件/GPU/人工目视验收的项目），不得将离线构建或单测通过夸大为真机验收完成。',
+  ].join('\n');
+}
+
+function buildShellFallbacks(requestBody: Record<string, unknown>, ticketId: string): {
+  readonly pwshSnippet: string;
+  readonly bashSnippet: string;
+} {
+  const jsonText = JSON.stringify(requestBody);
+  const singleQuotedJson = jsonText.replace(/'/g, "''");
+  const pwshSnippet = [
+    `$body = '${singleQuotedJson}'`,
+    '$resp = Invoke-RestMethod -Method Post -Uri "http://$env:ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation" -Headers @{ "Content-Type" = "application/json"; "Connect-Protocol-Version" = "1"; "x-antigravity-csrf-token" = $env:ANTIGRAVITY_CSRF_TOKEN } -Body $body',
+    `$convId = $resp.conversation.id`,
+    `# 获取 $convId 后请调用 ticket_dispatch(bindTicketId="${ticketId}", conversationId=$convId) 完成绑定`,
+  ].join('\n');
+
+  const bashQuoted = jsonText.replace(/'/g, "'\"'\"'");
+  const bashSnippet = [
+    `curl -sS -X POST "http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Connect-Protocol-Version: 1" \\`,
+    `  -H "x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN" \\`,
+    `  -d '${bashQuoted}'`,
+  ].join('\n');
+
+  return { pwshSnippet, bashSnippet };
+}
+
+function findProject(projects: readonly ProjectInfo[], projectId: string): ProjectInfo | null {
+  if (projectId === 'outside-of-project') return createOutsideProject();
+  return projects.find((p) => p.id === projectId) ?? null;
+}
+
+// 派发工单：优先直连 Language Server ConversationService，无 LS env 时自动降级为 shell_fallback
+export async function dispatchTicket(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  input: TicketDispatchInput,
+  opts: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetchImpl?: typeof fetch;
+  } = {},
+): Promise<TicketDispatchResult> {
+  const env = opts.env ?? process.env;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const projects = loadProjects(paths.projectsDir);
+
+  // 分支 A：回填绑定已由 Shell 创建的对话
+  if (input.bindTicketId && input.conversationId) {
+    const existing = store.getTicket(input.bindTicketId);
+    if (!existing) {
+      throw new Error(`未找到待绑定的工单: ${input.bindTicketId}`);
+    }
+    const existingAsg = store.getAssignmentByConversation(input.conversationId);
+    const assignment =
+      existingAsg ??
+      store.createAssignment({
+        ticketId: existing.id,
+        conversationId: input.conversationId,
+        projectId: existing.projectId,
+        status: 'running',
+      });
+    const updatedTicket = store.updateTicketStage(existing.id, 'working/active', assignment.id)!;
+    store.insertActivityEvent(input.conversationId, existing.projectId, 'dispatch', {
+      mode: 'bound',
+      ticketId: existing.id,
+    });
+    const proj = findProject(projects, existing.projectId) ?? {
+      id: existing.projectId,
+      name: existing.projectName,
+      folderPaths: [],
+      folderUris: [],
+      isSystem: true,
+      isOutsideProject: existing.projectId === 'outside-of-project',
+    };
+    return {
+      mode: 'bound',
+      ticket: updatedTicket,
+      assignment,
+      conversationId: input.conversationId,
+      project: proj,
+    };
+  }
+
+  const projectId = input.projectId?.trim();
+  const title = input.title?.trim();
+  const prompt = input.prompt?.trim();
+  if (!projectId || !title || !prompt) {
+    throw new Error('创建并派发工单必须提供 projectId、title 与 prompt（或使用 bindTicketId + conversationId 绑定已有对话）');
+  }
+
+  const project = findProject(projects, projectId);
+  if (!project) {
+    throw new Error(`未找到项目 ID: ${projectId}（请先用 project_inspect 查询有效项目）`);
+  }
+
+  const ticket = store.createTicket({
+    projectId: project.id,
+    projectName: project.name,
+    title,
+    goal: prompt,
+    stage: 'working/queued',
+    priority: input.priority ?? 0,
+    pinned: input.pinned ?? false,
+  });
+
+  const tags = [...new Set([...(input.tags ?? []), 'superagent-deck', ticket.id])];
+  const fullPrompt = buildWorkerDispatchPrompt(title, prompt, ticket.id);
+  const requestBody: Record<string, unknown> = {
+    ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
+    ...(input.environmentId ? { environmentId: input.environmentId } : {}),
+    title,
+    tags,
+    model: input.model?.trim() || 'flash',
+    prompt: [{ text: fullPrompt }],
+  };
+
+  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  const endpointPath = '/product.v1.ConversationService/CreateConversation';
+
+  if (lsAddress && csrfToken) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const response = await fetchFn(`http://${lsAddress}${endpointPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (response.ok) {
+        const json = (await response.json()) as { conversation?: { id?: string } };
+        const conversationId = json.conversation?.id?.trim();
+        if (conversationId) {
+          const assignment = store.createAssignment({
+            ticketId: ticket.id,
+            conversationId,
+            projectId: project.id,
+            status: 'running',
+          });
+          const activeTicket = store.updateTicketStage(ticket.id, 'working/active', assignment.id)!;
+          store.insertActivityEvent(conversationId, project.id, 'dispatch', {
+            mode: 'direct_rpc',
+            ticketId: ticket.id,
+            title,
+          });
+          return {
+            mode: 'direct_rpc',
+            ticket: activeTicket,
+            assignment,
+            conversationId,
+            project,
+            endpointPath,
+            requestBody,
+          };
+        }
+      }
+
+      const reason = `ConversationService 返回 HTTP ${response.status}`;
+      const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
+      store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
+        mode: 'shell_fallback',
+        ticketId: ticket.id,
+        reason,
+      });
+      return {
+        mode: 'shell_fallback',
+        ticket,
+        assignment: null,
+        conversationId: null,
+        project,
+        endpointPath,
+        requestBody,
+        pwshSnippet,
+        bashSnippet,
+        fallbackReason: reason,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
+      store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
+        mode: 'shell_fallback',
+        ticketId: ticket.id,
+        reason,
+      });
+      return {
+        mode: 'shell_fallback',
+        ticket,
+        assignment: null,
+        conversationId: null,
+        project,
+        endpointPath,
+        requestBody,
+        pwshSnippet,
+        bashSnippet,
+        fallbackReason: reason,
+      };
+    }
+  }
+
+  const reason = '当前 MCP 子进程未注入 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN，已转为 shell_fallback';
+  const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
+  store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
+    mode: 'shell_fallback',
+    ticketId: ticket.id,
+    reason,
+  });
+
+  return {
+    mode: 'shell_fallback',
+    ticket,
+    assignment: null,
+    conversationId: null,
+    project,
+    endpointPath,
+    requestBody,
+    pwshSnippet,
+    bashSnippet,
+    fallbackReason: reason,
+  };
+}

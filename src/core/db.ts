@@ -1,0 +1,755 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createId, STAGE_PRIORITY } from './state-machine.js';
+import type {
+  ActivityEventRecord,
+  ActivityEventType,
+  AssignmentRecord,
+  AssignmentStatus,
+  AttentionRecord,
+  AttentionStatus,
+  AuditEvidence,
+  AuditRecord,
+  AuditVerdict,
+  LiveActionSnapshot,
+  ReportKind,
+  ReportRecord,
+  ReportSource,
+  TicketRecord,
+  TicketStage,
+  TranscriptCursorRecord,
+} from './types.js';
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  active_assignment_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_project_stage ON tickets(project_id, stage);
+CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assignments (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  last_heartbeat_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assignments_ticket ON assignments(ticket_id);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  assignment_id TEXT,
+  conversation_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  verified_offline TEXT NOT NULL DEFAULT '[]',
+  pending_external TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reports_ticket ON reports(ticket_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reports_conv ON reports(conversation_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS attentions (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL,
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL,
+  resolution TEXT,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_attentions_status ON attentions(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attentions_ticket ON attentions(ticket_id);
+
+CREATE TABLE IF NOT EXISTS audits (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT REFERENCES tickets(id) ON DELETE SET NULL,
+  conversation_id TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  audited_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audits_ticket ON audits(ticket_id, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audits_conv ON audits(conversation_id, audited_at DESC);
+
+CREATE TABLE IF NOT EXISTS activity_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  project_id TEXT,
+  event_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_conv ON activity_events(conversation_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS transcript_cursors (
+  conversation_id TEXT PRIMARY KEY,
+  byte_offset INTEGER NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  mtime_ms INTEGER NOT NULL DEFAULT 0,
+  last_step_index INTEGER NOT NULL DEFAULT -1,
+  last_tool_name TEXT,
+  last_tool_summary TEXT,
+  last_step_at TEXT,
+  snapshot_json TEXT
+);
+`;
+
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function mapTicketRow(row: Record<string, unknown>): TicketRecord {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    projectName: String(row.project_name),
+    title: String(row.title),
+    goal: String(row.goal),
+    stage: String(row.stage) as TicketStage,
+    priority: Number(row.priority ?? 0),
+    pinned: Boolean(row.pinned),
+    activeAssignmentId: row.active_assignment_id ? String(row.active_assignment_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapAssignmentRow(row: Record<string, unknown>): AssignmentRecord {
+  return {
+    id: String(row.id),
+    ticketId: String(row.ticket_id),
+    conversationId: String(row.conversation_id),
+    projectId: String(row.project_id),
+    status: String(row.status) as AssignmentStatus,
+    startedAt: String(row.started_at),
+    endedAt: row.ended_at ? String(row.ended_at) : null,
+    lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
+  };
+}
+
+function mapReportRow(row: Record<string, unknown>): ReportRecord {
+  return {
+    id: String(row.id),
+    ticketId: String(row.ticket_id),
+    assignmentId: row.assignment_id ? String(row.assignment_id) : null,
+    conversationId: String(row.conversation_id),
+    kind: String(row.kind) as ReportKind,
+    summary: String(row.summary),
+    verifiedOffline: safeParseJson<string[]>(String(row.verified_offline ?? '[]'), []),
+    pendingExternal: safeParseJson<string[]>(String(row.pending_external ?? '[]'), []),
+    source: String(row.source) as ReportSource,
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapAttentionRow(row: Record<string, unknown>): AttentionRecord {
+  return {
+    id: String(row.id),
+    ticketId: String(row.ticket_id),
+    conversationId: String(row.conversation_id),
+    question: String(row.question),
+    options: safeParseJson<string[]>(String(row.options_json ?? '[]'), []),
+    status: String(row.status) as AttentionStatus,
+    resolution: row.resolution ? String(row.resolution) : null,
+    createdAt: String(row.created_at),
+    resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+  };
+}
+
+function mapAuditRow(row: Record<string, unknown>): AuditRecord {
+  return {
+    id: String(row.id),
+    ticketId: row.ticket_id ? String(row.ticket_id) : null,
+    conversationId: String(row.conversation_id),
+    verdict: String(row.verdict) as AuditVerdict,
+    evidence: safeParseJson<AuditEvidence>(String(row.evidence_json), {
+      conversationId: String(row.conversation_id),
+      fileExists: false,
+      totalSteps: 0,
+      lastStepIndex: -1,
+      commands: [],
+      modifiedFiles: [],
+      errors: [],
+      truncatedStepsCount: 0,
+      lastUserInput: '',
+      lastAssistantReply: '',
+      claimRisks: [],
+      suggestedVerdict: 'incomplete',
+    }),
+    notes: String(row.notes),
+    auditedAt: String(row.audited_at),
+  };
+}
+
+function mapEventRow(row: Record<string, unknown>): ActivityEventRecord {
+  return {
+    id: Number(row.id),
+    conversationId: String(row.conversation_id),
+    projectId: row.project_id ? String(row.project_id) : null,
+    eventType: String(row.event_type) as ActivityEventType,
+    payload: safeParseJson<Record<string, unknown>>(String(row.payload_json ?? '{}'), {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapCursorRow(row: Record<string, unknown>): TranscriptCursorRecord {
+  return {
+    conversationId: String(row.conversation_id),
+    byteOffset: Number(row.byte_offset ?? 0),
+    fileSize: Number(row.file_size ?? 0),
+    mtimeMs: Number(row.mtime_ms ?? 0),
+    lastStepIndex: Number(row.last_step_index ?? -1),
+    lastToolName: row.last_tool_name ? String(row.last_tool_name) : null,
+    lastToolSummary: row.last_tool_summary ? String(row.last_tool_summary) : null,
+    lastStepAt: row.last_step_at ? String(row.last_step_at) : null,
+    snapshot: row.snapshot_json
+      ? safeParseJson<LiveActionSnapshot | null>(String(row.snapshot_json), null)
+      : null,
+  };
+}
+
+export interface CreateTicketInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly stage?: TicketStage;
+  readonly priority?: number;
+  readonly pinned?: boolean;
+}
+
+export interface CreateAssignmentInput {
+  readonly id?: string;
+  readonly ticketId: string;
+  readonly conversationId: string;
+  readonly projectId: string;
+  readonly status?: AssignmentStatus;
+}
+
+export interface InsertReportInput {
+  readonly id?: string;
+  readonly ticketId: string;
+  readonly assignmentId?: string | null;
+  readonly conversationId: string;
+  readonly kind: ReportKind;
+  readonly summary: string;
+  readonly verifiedOffline?: readonly string[];
+  readonly pendingExternal?: readonly string[];
+  readonly source: ReportSource;
+}
+
+export interface CreateAttentionInput {
+  readonly id?: string;
+  readonly ticketId: string;
+  readonly conversationId: string;
+  readonly question: string;
+  readonly options?: readonly string[];
+}
+
+export interface InsertAuditInput {
+  readonly id?: string;
+  readonly ticketId?: string | null;
+  readonly conversationId: string;
+  readonly verdict: AuditVerdict;
+  readonly evidence: AuditEvidence;
+  readonly notes: string;
+}
+
+export interface LedgerStore {
+  readonly dbPath: string;
+  readonly raw: DatabaseSync;
+  close(): void;
+  createTicket(input: CreateTicketInput): TicketRecord;
+  getTicket(ticketId: string): TicketRecord | null;
+  listTickets(filter?: { projectId?: string; stages?: readonly TicketStage[] }): TicketRecord[];
+  updateTicketStage(ticketId: string, stage: TicketStage, activeAssignmentId?: string | null): TicketRecord | null;
+  setTicketPinned(ticketId: string, pinned: boolean): TicketRecord | null;
+  deleteTicket(ticketId: string): boolean;
+  createAssignment(input: CreateAssignmentInput): AssignmentRecord;
+  getAssignmentByConversation(conversationId: string): AssignmentRecord | null;
+  listAssignmentsByTicket(ticketId: string): AssignmentRecord[];
+  updateAssignmentStatus(
+    conversationId: string,
+    status: AssignmentStatus,
+    opts?: { ended?: boolean },
+  ): AssignmentRecord | null;
+  insertReport(input: InsertReportInput): ReportRecord;
+  listReportsByTicket(ticketId: string, limit?: number): ReportRecord[];
+  listReportsByConversation(conversationId: string, limit?: number): ReportRecord[];
+  hasWorkerToolReportAfter(conversationId: string, afterIso: string): boolean;
+  createAttention(input: CreateAttentionInput): AttentionRecord;
+  getAttention(attentionId: string): AttentionRecord | null;
+  listAttentions(filter?: { status?: AttentionStatus; ticketId?: string }): AttentionRecord[];
+  resolveAttention(
+    attentionId: string,
+    status: 'resolved' | 'dismissed',
+    resolution: string,
+  ): AttentionRecord | null;
+  insertAudit(input: InsertAuditInput): AuditRecord;
+  listAuditsByTicket(ticketId: string, limit?: number): AuditRecord[];
+  listAuditsByConversation(conversationId: string, limit?: number): AuditRecord[];
+  insertActivityEvent(
+    conversationId: string,
+    projectId: string | null,
+    eventType: ActivityEventType,
+    payload: Record<string, unknown>,
+  ): ActivityEventRecord;
+  listActivityEvents(filter?: {
+    conversationId?: string;
+    projectId?: string;
+    limit?: number;
+  }): ActivityEventRecord[];
+  getTranscriptCursor(conversationId: string): TranscriptCursorRecord | null;
+  upsertTranscriptCursor(cursor: TranscriptCursorRecord): void;
+}
+
+// 打开并迁移 SuperAgent 插件自有 SQLite WAL 账本
+export function openLedgerDb(
+  dbPath: string,
+  opts: { readonly busyTimeoutMs?: number } = {},
+): LedgerStore {
+  const busyTimeout = Math.max(100, opts.busyTimeoutMs ?? 3000);
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+
+  const db = new DatabaseSync(dbPath, {
+    timeout: busyTimeout,
+    enableForeignKeyConstraints: true,
+  });
+
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = ${busyTimeout};
+    PRAGMA foreign_keys = ON;
+  `);
+  db.exec(SCHEMA_SQL);
+  db.prepare(
+    'INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)',
+  ).run('schema_version', '1');
+
+  const getTicket = (ticketId: string): TicketRecord | null => {
+    const row = db
+      .prepare('SELECT * FROM tickets WHERE id = ?')
+      .get(ticketId) as Record<string, unknown> | undefined;
+    return row ? mapTicketRow(row) : null;
+  };
+
+  const getAssignmentByConversation = (conversationId: string): AssignmentRecord | null => {
+    const row = db
+      .prepare('SELECT * FROM assignments WHERE conversation_id = ?')
+      .get(conversationId) as Record<string, unknown> | undefined;
+    return row ? mapAssignmentRow(row) : null;
+  };
+
+  const getAttention = (attentionId: string): AttentionRecord | null => {
+    const row = db
+      .prepare('SELECT * FROM attentions WHERE id = ?')
+      .get(attentionId) as Record<string, unknown> | undefined;
+    return row ? mapAttentionRow(row) : null;
+  };
+
+  return {
+    dbPath,
+    raw: db,
+    close(): void {
+      db.close();
+    },
+
+    createTicket(input: CreateTicketInput): TicketRecord {
+      const id = input.id ?? createId('tkt');
+      const now = nowIso();
+      const stage = input.stage ?? 'working/queued';
+      db.prepare(
+        `INSERT INTO tickets (
+          id, project_id, project_name, title, goal, stage, priority, pinned,
+          active_assignment_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      ).run(
+        id,
+        input.projectId,
+        input.projectName,
+        input.title,
+        input.goal,
+        stage,
+        input.priority ?? 0,
+        input.pinned ? 1 : 0,
+        now,
+        now,
+      );
+      return getTicket(id)!;
+    },
+
+    getTicket,
+
+    listTickets(filter = {}): TicketRecord[] {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+
+      if (filter.projectId) {
+        clauses.push('project_id = ?');
+        params.push(filter.projectId);
+      }
+      if (filter.stages && filter.stages.length > 0) {
+        const placeholders = filter.stages.map(() => '?').join(',');
+        clauses.push(`stage IN (${placeholders})`);
+        params.push(...filter.stages);
+      }
+
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM tickets ${where} ORDER BY pinned DESC, updated_at DESC`)
+        .all(...params) as Record<string, unknown>[];
+
+      return rows.map(mapTicketRow).sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        const pa = STAGE_PRIORITY[a.stage];
+        const pb = STAGE_PRIORITY[b.stage];
+        if (pa !== pb) return pa - pb;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+    },
+
+    updateTicketStage(
+      ticketId: string,
+      stage: TicketStage,
+      activeAssignmentId?: string | null,
+    ): TicketRecord | null {
+      const now = nowIso();
+      if (activeAssignmentId !== undefined) {
+        db.prepare(
+          'UPDATE tickets SET stage = ?, active_assignment_id = ?, updated_at = ? WHERE id = ?',
+        ).run(stage, activeAssignmentId, now, ticketId);
+      } else {
+        db.prepare('UPDATE tickets SET stage = ?, updated_at = ? WHERE id = ?').run(
+          stage,
+          now,
+          ticketId,
+        );
+      }
+      return getTicket(ticketId);
+    },
+
+    setTicketPinned(ticketId: string, pinned: boolean): TicketRecord | null {
+      db.prepare('UPDATE tickets SET pinned = ?, updated_at = ? WHERE id = ?').run(
+        pinned ? 1 : 0,
+        nowIso(),
+        ticketId,
+      );
+      return getTicket(ticketId);
+    },
+
+    deleteTicket(ticketId: string): boolean {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('DELETE FROM audits WHERE ticket_id = ?').run(ticketId);
+        db.prepare('DELETE FROM attentions WHERE ticket_id = ?').run(ticketId);
+        db.prepare('DELETE FROM reports WHERE ticket_id = ?').run(ticketId);
+        db.prepare('DELETE FROM assignments WHERE ticket_id = ?').run(ticketId);
+        const res = db.prepare('DELETE FROM tickets WHERE id = ?').run(ticketId);
+        db.exec('COMMIT');
+        return Number(res.changes ?? 0) > 0;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    createAssignment(input: CreateAssignmentInput): AssignmentRecord {
+      const id = input.id ?? createId('asg');
+      const now = nowIso();
+      const status = input.status ?? 'running';
+      db.prepare(
+        `INSERT INTO assignments (
+          id, ticket_id, conversation_id, project_id, status, started_at, ended_at, last_heartbeat_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      ).run(id, input.ticketId, input.conversationId, input.projectId, status, now, now);
+
+      db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
+        id,
+        now,
+        input.ticketId,
+      );
+
+      return getAssignmentByConversation(input.conversationId)!;
+    },
+
+    getAssignmentByConversation,
+
+    listAssignmentsByTicket(ticketId: string): AssignmentRecord[] {
+      const rows = db
+        .prepare('SELECT * FROM assignments WHERE ticket_id = ? ORDER BY started_at DESC')
+        .all(ticketId) as Record<string, unknown>[];
+      return rows.map(mapAssignmentRow);
+    },
+
+    updateAssignmentStatus(
+      conversationId: string,
+      status: AssignmentStatus,
+      opts: { readonly ended?: boolean } = {},
+    ): AssignmentRecord | null {
+      const now = nowIso();
+      if (opts.ended) {
+        db.prepare(
+          'UPDATE assignments SET status = ?, ended_at = ?, last_heartbeat_at = ? WHERE conversation_id = ?',
+        ).run(status, now, now, conversationId);
+      } else {
+        db.prepare(
+          'UPDATE assignments SET status = ?, last_heartbeat_at = ? WHERE conversation_id = ?',
+        ).run(status, now, conversationId);
+      }
+      return getAssignmentByConversation(conversationId);
+    },
+
+    insertReport(input: InsertReportInput): ReportRecord {
+      const id = input.id ?? createId('rpt');
+      const now = nowIso();
+      db.prepare(
+        `INSERT INTO reports (
+          id, ticket_id, assignment_id, conversation_id, kind, summary,
+          verified_offline, pending_external, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        input.ticketId,
+        input.assignmentId ?? null,
+        input.conversationId,
+        input.kind,
+        input.summary,
+        JSON.stringify(input.verifiedOffline ?? []),
+        JSON.stringify(input.pendingExternal ?? []),
+        input.source,
+        now,
+      );
+      const row = db
+        .prepare('SELECT * FROM reports WHERE id = ?')
+        .get(id) as Record<string, unknown>;
+      return mapReportRow(row);
+    },
+
+    listReportsByTicket(ticketId: string, limit = 50): ReportRecord[] {
+      const rows = db
+        .prepare('SELECT * FROM reports WHERE ticket_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(ticketId, limit) as Record<string, unknown>[];
+      return rows.map(mapReportRow);
+    },
+
+    listReportsByConversation(conversationId: string, limit = 50): ReportRecord[] {
+      const rows = db
+        .prepare(
+          'SELECT * FROM reports WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?',
+        )
+        .all(conversationId, limit) as Record<string, unknown>[];
+      return rows.map(mapReportRow);
+    },
+
+    hasWorkerToolReportAfter(conversationId: string, afterIso: string): boolean {
+      const row = db
+        .prepare(
+          `SELECT 1 AS hit FROM reports
+           WHERE conversation_id = ? AND source = 'worker_tool' AND created_at >= ?
+           LIMIT 1`,
+        )
+        .get(conversationId, afterIso) as { hit?: number } | undefined;
+      return Boolean(row?.hit);
+    },
+
+    createAttention(input: CreateAttentionInput): AttentionRecord {
+      const id = input.id ?? createId('att');
+      const now = nowIso();
+      db.prepare(
+        `INSERT INTO attentions (
+          id, ticket_id, conversation_id, question, options_json, status, resolution, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+      ).run(
+        id,
+        input.ticketId,
+        input.conversationId,
+        input.question,
+        JSON.stringify(input.options ?? []),
+        now,
+      );
+      return getAttention(id)!;
+    },
+
+    getAttention,
+
+    listAttentions(filter = {}): AttentionRecord[] {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filter.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.ticketId) {
+        clauses.push('ticket_id = ?');
+        params.push(filter.ticketId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM attentions ${where} ORDER BY created_at DESC`)
+        .all(...params) as Record<string, unknown>[];
+      return rows.map(mapAttentionRow);
+    },
+
+    resolveAttention(
+      attentionId: string,
+      status: 'resolved' | 'dismissed',
+      resolution: string,
+    ): AttentionRecord | null {
+      const now = nowIso();
+      db.prepare(
+        'UPDATE attentions SET status = ?, resolution = ?, resolved_at = ? WHERE id = ?',
+      ).run(status, resolution, now, attentionId);
+      return getAttention(attentionId);
+    },
+
+    insertAudit(input: InsertAuditInput): AuditRecord {
+      const id = input.id ?? createId('aud');
+      const now = nowIso();
+      db.prepare(
+        `INSERT INTO audits (
+          id, ticket_id, conversation_id, verdict, evidence_json, notes, audited_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        input.ticketId ?? null,
+        input.conversationId,
+        input.verdict,
+        JSON.stringify(input.evidence),
+        input.notes,
+        now,
+      );
+      const row = db
+        .prepare('SELECT * FROM audits WHERE id = ?')
+        .get(id) as Record<string, unknown>;
+      return mapAuditRow(row);
+    },
+
+    listAuditsByTicket(ticketId: string, limit = 20): AuditRecord[] {
+      const rows = db
+        .prepare('SELECT * FROM audits WHERE ticket_id = ? ORDER BY audited_at DESC LIMIT ?')
+        .all(ticketId, limit) as Record<string, unknown>[];
+      return rows.map(mapAuditRow);
+    },
+
+    listAuditsByConversation(conversationId: string, limit = 20): AuditRecord[] {
+      const rows = db
+        .prepare(
+          'SELECT * FROM audits WHERE conversation_id = ? ORDER BY audited_at DESC LIMIT ?',
+        )
+        .all(conversationId, limit) as Record<string, unknown>[];
+      return rows.map(mapAuditRow);
+    },
+
+    insertActivityEvent(
+      conversationId: string,
+      projectId: string | null,
+      eventType: ActivityEventType,
+      payload: Record<string, unknown>,
+    ): ActivityEventRecord {
+      const now = nowIso();
+      const res = db
+        .prepare(
+          `INSERT INTO activity_events (
+            conversation_id, project_id, event_type, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(conversationId, projectId, eventType, JSON.stringify(payload), now);
+      const row = db
+        .prepare('SELECT * FROM activity_events WHERE id = ?')
+        .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
+      return mapEventRow(row);
+    },
+
+    listActivityEvents(filter = {}): ActivityEventRecord[] {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.conversationId) {
+        clauses.push('conversation_id = ?');
+        params.push(filter.conversationId);
+      }
+      if (filter.projectId) {
+        clauses.push('project_id = ?');
+        params.push(filter.projectId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const limit = filter.limit ?? 50;
+      const rows = db
+        .prepare(`SELECT * FROM activity_events ${where} ORDER BY id DESC LIMIT ?`)
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map(mapEventRow);
+    },
+
+    getTranscriptCursor(conversationId: string): TranscriptCursorRecord | null {
+      const row = db
+        .prepare('SELECT * FROM transcript_cursors WHERE conversation_id = ?')
+        .get(conversationId) as Record<string, unknown> | undefined;
+      return row ? mapCursorRow(row) : null;
+    },
+
+    upsertTranscriptCursor(cursor: TranscriptCursorRecord): void {
+      db.prepare(
+        `INSERT INTO transcript_cursors (
+          conversation_id, byte_offset, file_size, mtime_ms,
+          last_step_index, last_tool_name, last_tool_summary, last_step_at, snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+          byte_offset = excluded.byte_offset,
+          file_size = excluded.file_size,
+          mtime_ms = excluded.mtime_ms,
+          last_step_index = excluded.last_step_index,
+          last_tool_name = excluded.last_tool_name,
+          last_tool_summary = excluded.last_tool_summary,
+          last_step_at = excluded.last_step_at,
+          snapshot_json = excluded.snapshot_json`,
+      ).run(
+        cursor.conversationId,
+        cursor.byteOffset,
+        cursor.fileSize,
+        cursor.mtimeMs,
+        cursor.lastStepIndex,
+        cursor.lastToolName,
+        cursor.lastToolSummary,
+        cursor.lastStepAt,
+        cursor.snapshot ? JSON.stringify(cursor.snapshot) : null,
+      );
+    },
+  };
+}

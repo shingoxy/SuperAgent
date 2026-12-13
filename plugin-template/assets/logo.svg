@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="saRing" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="saCore" x1="42" y1="42" x2="86" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="46" stroke="url(#saRing)" stroke-width="10" stroke-linecap="round" stroke-dasharray="216 74" />
+  <circle cx="64" cy="64" r="32" stroke="#64748B" stroke-opacity="0.45" stroke-width="3" />
+  <circle cx="64" cy="64" r="18" fill="url(#saCore)" />
+  <circle cx="96" cy="32" r="7" fill="#10B981" stroke="#0F172A" stroke-width="2.5" />
+</svg>

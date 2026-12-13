@@ -1,0 +1,412 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { APP_RESOURCE_URI, createSuperAgentServer } from '../../src/mcp/server.js';
+
+const tempDirs: string[] = [];
+
+function createTestFixtureEnv() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-mcp-test-'));
+  tempDirs.push(root);
+
+  const dataDir = path.join(root, 'plugin_data');
+  const projectsDir = path.join(root, 'projects');
+  const summariesDbPath = path.join(root, 'conversation_summaries.db');
+  const brainDir = path.join(root, 'brain');
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(projectsDir, 'proj-1.json'),
+    JSON.stringify({
+      id: 'proj-1',
+      name: 'DemoProject',
+      projectResources: {
+        resources: [{ folderUri: 'file:///d%3A/Projects/DemoGroup/DemoProject' }],
+      },
+    }),
+  );
+
+  const db = new DatabaseSync(summariesDbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY,
+      title text NOT NULL DEFAULT "",
+      preview text NOT NULL DEFAULT "",
+      step_count integer NOT NULL DEFAULT 0,
+      last_modified_time datetime NOT NULL,
+      workspace_uris text NOT NULL,
+      status text NOT NULL DEFAULT "",
+      source text NOT NULL DEFAULT "",
+      project_id text NOT NULL DEFAULT "",
+      agent_name text NOT NULL DEFAULT "",
+      parent_conversation_id text NOT NULL DEFAULT "",
+      nesting_depth integer NOT NULL DEFAULT 0,
+      battle_id text NOT NULL DEFAULT "",
+      winning_conversation_id text NOT NULL DEFAULT "",
+      not_fully_idle numeric NOT NULL DEFAULT false,
+      killed numeric NOT NULL DEFAULT false,
+      last_user_input_time datetime NOT NULL,
+      last_user_input_step_index integer NOT NULL DEFAULT -1,
+      app_data_dir text NOT NULL DEFAULT "",
+      raw_summary blob,
+      group_id text NOT NULL DEFAULT ""
+    );
+    CREATE VIRTUAL TABLE conversations_fts USING fts5(
+      conversation_id UNINDEXED,
+      chunk_index UNINDEXED,
+      chunk_first_step UNINDEXED,
+      chunk_last_step UNINDEXED,
+      last_modified_time UNINDEXED,
+      step_count UNINDEXED,
+      last_step_created_at UNINDEXED,
+      archived UNINDEXED,
+      user_step_byte_offsets UNINDEXED,
+      agent_step_byte_offsets UNINDEXED,
+      title, workspace, project, user_body, agent_body,
+      tokenize = 'unicode61 remove_diacritics 2'
+    );
+  `);
+  db.prepare(
+    `INSERT INTO conversation_summaries (
+      conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+      status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'conv-rpc-1',
+    '校准任务',
+    '正在运行单元测试',
+    4,
+    '2026-12-13 02:20:00.0000000+00:00',
+    '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+    'CASCADE_RUN_STATUS_RUNNING',
+    'proj-1',
+    '',
+    1,
+    0,
+    '2026-12-13 02:19:00.0000000+00:00',
+  );
+  db.prepare(
+    `INSERT INTO conversations_fts (
+      conversation_id, chunk_index, chunk_first_step, chunk_last_step, last_modified_time,
+      step_count, last_step_created_at, archived, user_step_byte_offsets, agent_step_byte_offsets,
+      title, workspace, project, user_body, agent_body
+    ) VALUES (?, 0, 0, 4, '2026-12-13T02:20:00Z', 4, '2026-12-13T02:20:00Z', 0, '[]', '[]', ?, ?, ?, ?, ?)`,
+  ).run(
+    'conv-rpc-1',
+    '校准任务',
+    'DemoProject',
+    'DemoProject',
+    '测试 RunCalibration 流程',
+    'RunCalibration 单元测试通过',
+  );
+  db.close();
+
+  const txDir = path.join(brainDir, 'conv-rpc-1', '.system_generated', 'logs');
+  fs.mkdirSync(txDir, { recursive: true });
+  const txLines = [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-13T02:19:00Z',
+      content: '<USER_REQUEST>\nRun calibration unit tests\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T02:19:05Z',
+      model: 'gemini-4-neon',
+      tool_calls: [
+        { name: 'edit_file', args: { Path: '"src/Calibrator.cpp"' } },
+        { name: 'run_command', args: { CommandLine: '"ctest -R Calibration"', toolSummary: '"Run Calibration tests"' } },
+      ],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-13T02:19:06Z',
+      content: 'Edited src/Calibrator.cpp',
+    },
+    {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-13T02:19:10Z',
+      content: 'Command exited with code 0.\n100% tests passed',
+    },
+    {
+      step_index: 4,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-13T02:19:12Z',
+      content: '离线单元测试已通过，待外部硬件实机验证。',
+    },
+  ];
+  fs.writeFileSync(
+    path.join(txDir, 'transcript.jsonl'),
+    txLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+    'utf8',
+  );
+
+  return { root, dataDir, projectsDir, summariesDbPath, brainDir };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('SuperAgent MCP Server', () => {
+  it('registers required UI resource and 11 tools with exact Antigravity _meta', async () => {
+    const fx = createTestFixtureEnv();
+    const devHtml = path.join(fx.root, 'dev-deck.html');
+    fs.writeFileSync(devHtml, '<!doctype html><html><body>dev-override</body></html>', 'utf8');
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      env: { SUPERAGENT_DEV_HTML: devHtml },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const resList = await client.listResources();
+      expect(resList.resources.some((r) => r.uri === APP_RESOURCE_URI)).toBe(true);
+      const readRes = await client.readResource({ uri: APP_RESOURCE_URI });
+      expect(readRes.contents[0]?.mimeType).toBe('text/html;profile=mcp-app');
+      expect((readRes.contents[0] as { text?: string }).text).toContain('dev-override');
+
+      const toolsRes = await client.listTools();
+      const toolMap = new Map(toolsRes.tools.map((t) => [t.name, t]));
+      expect([...toolMap.keys()].sort()).toEqual(
+        [
+          'open_deck',
+          'deck_overview',
+          'project_inspect',
+          'ticket_dispatch',
+          'ticket_audit_evidence',
+          'attention_resolve',
+          'worker_report',
+          'worker_ask_attention',
+          'ui_get_live_state',
+          'ui_get_ticket_detail',
+          'ui_ticket_control',
+        ].sort(),
+      );
+
+      const openDeckMeta = toolMap.get('open_deck')?._meta as Record<string, unknown>;
+      expect((openDeckMeta['com.google.antigravity/ui'] as { entrypoints: unknown[] }).entrypoints).toEqual([
+        { type: 'aux_pane', title: 'SuperAgent Deck', hideFloatingComposer: true },
+        { type: 'global', title: 'SuperAgent Deck' },
+      ]);
+
+      const overviewMeta = toolMap.get('deck_overview')?._meta as Record<string, unknown>;
+      expect(overviewMeta['com.google.antigravity/ui']).toBeUndefined();
+      expect((overviewMeta.ui as { resourceUri: string }).resourceUri).toBe(APP_RESOURCE_URI);
+
+      for (const appTool of ['ui_get_live_state', 'ui_get_ticket_detail', 'ui_ticket_control']) {
+        const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
+        expect(meta.ui?.visibility).toEqual(['app']);
+      }
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('supports direct_rpc dispatch, shell_fallback + bind, worker reporting, audit, and ui controls', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
+        ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
+      },
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ conversation: { id: 'conv-rpc-1' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const openEmpty = await client.callTool({ name: 'open_deck', arguments: {} });
+      expect(openEmpty.isError).not.toBe(true);
+
+      const inspect = await client.callTool({
+        name: 'project_inspect',
+        arguments: { query: 'RunCalibration' },
+      });
+      const inspectSc = inspect.structuredContent as { ftsHits: unknown[]; projectCount: number };
+      expect(inspectSc.projectCount).toBe(2);
+      expect(inspectSc.ftsHits).toHaveLength(1);
+
+      const rpcDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '跑 Gain 单测',
+          prompt: '执行 ctest 并上报',
+        },
+      });
+      const rpcSc = rpcDispatch.structuredContent as {
+        mode: string;
+        ticket: { id: string; stage: string };
+        conversationId: string;
+      };
+      expect(rpcSc.mode).toBe('direct_rpc');
+      expect(rpcSc.conversationId).toBe('conv-rpc-1');
+      expect(rpcSc.ticket.stage).toBe('working/active');
+
+      // Worker 请求拍板 -> SuperAgent 拍板 -> Worker 完工上报 -> 二审抽证 -> UI 控制审批
+      await client.callTool({
+        name: 'worker_ask_attention',
+        arguments: {
+          conversationId: 'conv-rpc-1',
+          question: '是否使用默认增益步长？',
+          options: ['使用默认', '加大步长'],
+        },
+      });
+      const liveAfterAtt = await client.callTool({
+        name: 'ui_get_live_state',
+        arguments: { viewHint: 'global' },
+      });
+      const liveSc = liveAfterAtt.structuredContent as {
+        kpis: { attention: number };
+        attentionQueue: Array<{ id: string }>;
+      };
+      expect(liveSc.kpis.attention).toBe(1);
+
+      await client.callTool({
+        name: 'attention_resolve',
+        arguments: {
+          attentionId: liveSc.attentionQueue[0]!.id,
+          decision: 'resolve',
+          note: '使用默认',
+        },
+      });
+
+      await client.callTool({
+        name: 'worker_report',
+        arguments: {
+          conversationId: 'conv-rpc-1',
+          kind: 'ready',
+          summary: '离线测试通过',
+          verifiedOffline: ['ctest -R Calibration exit 0'],
+          pendingExternal: ['外部硬件真机验收'],
+        },
+      });
+
+      const audit = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: { ticketId: rpcSc.ticket.id },
+      });
+      const auditSc = audit.structuredContent as {
+        evidence: { suggestedVerdict: string; modifiedFiles: string[]; commands: unknown[] };
+      };
+      expect(auditSc.evidence.suggestedVerdict).toBe('pass_with_pending');
+      expect(auditSc.evidence.modifiedFiles).toEqual(['src/Calibrator.cpp']);
+      expect(auditSc.evidence.commands).toHaveLength(1);
+
+      const detail = await client.callTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { ticketId: rpcSc.ticket.id },
+      });
+      const detailSc = detail.structuredContent as {
+        reports: unknown[];
+        audits: unknown[];
+      };
+      expect(detailSc.reports).toHaveLength(1);
+      expect(detailSc.audits).toHaveLength(1);
+
+      const overview = await client.callTool({ name: 'deck_overview', arguments: {} });
+      expect((overview.structuredContent as { viewHint: string }).viewHint).toBe('inline');
+
+      await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: rpcSc.ticket.id },
+      });
+      expect(srv.store.getTicket(rpcSc.ticket.id)?.stage).toBe('completed');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('falls back to shell_fallback when LS env is absent and supports bindTicketId', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      env: {},
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const res = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: 'Shell 降级工单',
+          prompt: '验证降级回填',
+        },
+      });
+      const sc = res.structuredContent as {
+        mode: string;
+        ticket: { id: string; stage: string };
+        pwshSnippet: string;
+      };
+      expect(sc.mode).toBe('shell_fallback');
+      expect(sc.ticket.stage).toBe('working/queued');
+      expect(sc.pwshSnippet).toContain('CreateConversation');
+
+      const bound = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          bindTicketId: sc.ticket.id,
+          conversationId: 'conv-shell-bound-1',
+        },
+      });
+      const boundSc = bound.structuredContent as {
+        mode: string;
+        ticket: { stage: string };
+        conversationId: string;
+      };
+      expect(boundSc.mode).toBe('bound');
+      expect(boundSc.ticket.stage).toBe('working/active');
+      expect(boundSc.conversationId).toBe('conv-shell-bound-1');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+});

@@ -1,0 +1,206 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  type McpUiHostContext,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod/v4';
+import type { DeckLiveState, TicketControlAction, TicketDetailPayload } from '../core/types.js';
+
+export type DeckSurface = 'global' | 'aux_pane' | 'inline';
+
+export interface HostCapabilitiesSummary {
+  readonly canCallTools: boolean;
+  readonly canMessage: boolean;
+  readonly canUpdateContext: boolean;
+}
+
+export interface BridgeCallbacks {
+  readonly onToolInput?: (args: Record<string, unknown> | undefined) => void;
+  readonly onToolResult?: (structured: Record<string, unknown> | undefined, toolName?: string) => void;
+  readonly onToolCancelled?: (reason?: string) => void;
+  readonly onHostContextChanged?: (ctx: Partial<McpUiHostContext>) => void;
+}
+
+export interface DeckBridge {
+  connect(): Promise<{
+    readonly capabilities: HostCapabilitiesSummary;
+    readonly surfaceHint: DeckSurface;
+  }>;
+  disconnect(): void;
+  getLiveState(viewHint?: DeckSurface): Promise<DeckLiveState>;
+  getTicketDetail(query: {
+    readonly ticketId?: string;
+    readonly conversationId?: string;
+    readonly projectId?: string;
+  }): Promise<TicketDetailPayload>;
+  controlTicket(params: {
+    readonly action: TicketControlAction;
+    readonly ticketId?: string;
+    readonly conversationId?: string;
+    readonly attentionId?: string;
+    readonly note?: string;
+  }): Promise<Record<string, unknown>>;
+  sendMessageToAgent(text: string): Promise<boolean>;
+  attachContextToAgent(label: string, text: string): Promise<boolean>;
+  openWorkspaceFolder(localPath: string): Promise<boolean>;
+}
+
+const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+
+function localPathToFileUri(localPath: string): string {
+  const unified = localPath.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:/.test(unified)) {
+    return `file:///${encodeURI(unified)}`;
+  }
+  return `file://${encodeURI(unified.startsWith('/') ? unified : `/${unified}`)}`;
+}
+
+function applyThemeContext(ctx: Partial<McpUiHostContext> | undefined): void {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge {
+  const app = new App({ name: 'SuperAgent Deck', version: '0.1.0' }, {});
+  let connected = false;
+  let inFlightLiveState: Promise<DeckLiveState> | null = null;
+
+  // 在 connect() 之前注册全部通知监听，避免丢失首帧 toolinput / toolresult
+  app.ontoolinput = (params) => {
+    callbacks.onToolInput?.(params.arguments);
+  };
+  app.ontoolresult = (result) => {
+    const toolName = app.getHostContext()?.toolInfo?.tool?.name;
+    callbacks.onToolResult?.(
+      result.structuredContent as Record<string, unknown> | undefined,
+      toolName,
+    );
+  };
+  app.ontoolcancelled = (params) => {
+    callbacks.onToolCancelled?.(params.reason);
+  };
+  app.onhostcontextchanged = (ctx) => {
+    applyThemeContext(ctx);
+    callbacks.onHostContextChanged?.(ctx);
+  };
+
+  return {
+    async connect() {
+      await app.connect();
+      connected = true;
+      const hostCtx = app.getHostContext();
+      applyThemeContext(hostCtx);
+
+      const caps = app.getHostCapabilities();
+      const capabilities: HostCapabilitiesSummary = {
+        canCallTools: caps?.serverTools !== undefined || caps === undefined,
+        canMessage: Boolean(caps?.message),
+        canUpdateContext: Boolean(caps?.updateModelContext),
+      };
+
+      const toolName = hostCtx?.toolInfo?.tool?.name;
+      const surfaceHint: DeckSurface =
+        toolName === 'deck_overview'
+          ? 'inline'
+          : !capabilities.canMessage && !capabilities.canUpdateContext
+            ? 'global'
+            : 'aux_pane';
+
+      return { capabilities, surfaceHint };
+    },
+
+    disconnect() {
+      if (connected) {
+        connected = false;
+        void app.close();
+      }
+    },
+
+    async getLiveState(viewHint?: DeckSurface): Promise<DeckLiveState> {
+      // 合并并发轮询，保证在 24 并发上限内安全运行
+      if (inFlightLiveState) return inFlightLiveState;
+      inFlightLiveState = app
+        .callServerTool({
+          name: 'ui_get_live_state',
+          arguments: viewHint ? { viewHint } : {},
+        })
+        .then((res) => {
+          if (res.isError || !res.structuredContent) {
+            throw new Error('ui_get_live_state 返回异常');
+          }
+          return res.structuredContent as unknown as DeckLiveState;
+        })
+        .finally(() => {
+          inFlightLiveState = null;
+        });
+      return inFlightLiveState;
+    },
+
+    async getTicketDetail(query): Promise<TicketDetailPayload> {
+      const res = await app.callServerTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { ...query },
+      });
+      if (res.isError || !res.structuredContent) {
+        throw new Error('ui_get_ticket_detail 返回异常');
+      }
+      return res.structuredContent as unknown as TicketDetailPayload;
+    },
+
+    async controlTicket(params): Promise<Record<string, unknown>> {
+      const res = await app.callServerTool({
+        name: 'ui_ticket_control',
+        arguments: { ...params },
+      });
+      if (res.isError) {
+        throw new Error('ui_ticket_control 操作失败');
+      }
+      return (res.structuredContent ?? {}) as Record<string, unknown>;
+    },
+
+    async sendMessageToAgent(text: string): Promise<boolean> {
+      const res = await app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text }],
+      });
+      return !res.isError;
+    },
+
+    async attachContextToAgent(label: string, text: string): Promise<boolean> {
+      await app.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text,
+            _meta: {
+              'com.google.antigravity/ui': { label },
+            },
+          },
+        ],
+      });
+      return true;
+    },
+
+    async openWorkspaceFolder(localPath: string): Promise<boolean> {
+      try {
+        const req = {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: {
+            tabType: 'fileView',
+            uri: localPathToFileUri(localPath),
+          },
+        } as unknown as Parameters<App['request']>[0];
+        const res = await app.request(req, ToggleAuxPaneResultSchema);
+        return !res.isError;
+      } catch {
+        return false;
+      }
+    },
+  };
+}

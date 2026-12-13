@@ -1,0 +1,219 @@
+import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { decodeFileUriToPath, parseAntigravityTimestamp } from './paths.js';
+import type { ConversationSummary, FtsHit } from './types.js';
+
+export interface ListConversationOptions {
+  readonly projectId?: string;
+  readonly activeOnly?: boolean;
+  readonly sinceMs?: number;
+  readonly includeSubagents?: boolean;
+  readonly limit?: number;
+}
+
+export interface SearchFtsOptions {
+  readonly projectId?: string;
+  readonly limit?: number;
+}
+
+function parseWorkspaceUris(raw: unknown): readonly string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    }
+  } catch {
+    // 忽略非 JSON 格式的 workspace_uris
+  }
+  return [];
+}
+
+function mapSummaryRow(row: Record<string, unknown>): ConversationSummary {
+  const workspaceUris = parseWorkspaceUris(row.workspace_uris);
+  const workspacePaths = workspaceUris.map(decodeFileUriToPath).filter((p) => p.length > 0);
+  const lastModifiedTime = String(row.last_modified_time ?? '');
+  const lastUserInputTime = String(row.last_user_input_time ?? '');
+
+  return {
+    conversationId: String(row.conversation_id),
+    title: String(row.title ?? ''),
+    preview: String(row.preview ?? ''),
+    stepCount: Number(row.step_count ?? 0),
+    lastModifiedTime,
+    lastModifiedMs: parseAntigravityTimestamp(lastModifiedTime),
+    workspaceUris,
+    workspacePaths,
+    status: String(row.status ?? ''),
+    source: String(row.source ?? ''),
+    projectId: String(row.project_id ?? ''),
+    agentName: String(row.agent_name ?? ''),
+    parentConversationId: String(row.parent_conversation_id ?? ''),
+    nestingDepth: Number(row.nesting_depth ?? 0),
+    notFullyIdle: Boolean(row.not_fully_idle),
+    killed: Boolean(row.killed),
+    lastUserInputTime,
+    lastUserInputMs: parseAntigravityTimestamp(lastUserInputTime),
+    lastUserInputStepIndex: Number(row.last_user_input_step_index ?? -1),
+    groupId: String(row.group_id ?? ''),
+  };
+}
+
+function withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T {
+  if (!fs.existsSync(dbPath)) return fallback;
+  let db: DatabaseSync | null = null;
+  try {
+    // 严格只读打开宿主库，防止干扰 Antigravity 进程写入
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    return fn(db);
+  } catch {
+    return fallback;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 忽略关闭异常
+    }
+  }
+}
+
+// 查询 conversation_summaries（支持按项目、活跃状态、时间窗与子 Agent 过滤）
+export function listConversationSummaries(
+  dbPath: string,
+  opts: ListConversationOptions = {},
+): ConversationSummary[] {
+  return withReadOnlyDb(dbPath, [], (db) => {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (opts.projectId) {
+      clauses.push('project_id = ?');
+      params.push(opts.projectId);
+    }
+    if (opts.activeOnly) {
+      clauses.push("(not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING') AND killed = 0");
+    }
+    if (!opts.includeSubagents) {
+      clauses.push("parent_conversation_id = ''");
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rawLimit = opts.limit ?? 200;
+    const sqlLimit = opts.sinceMs ? Math.max(rawLimit * 2, 200) : rawLimit;
+
+    const rows = db
+      .prepare(
+        `SELECT
+          conversation_id, title, preview, step_count, last_modified_time,
+          workspace_uris, status, source, project_id, agent_name,
+          parent_conversation_id, nesting_depth, not_fully_idle, killed,
+          last_user_input_time, last_user_input_step_index, group_id
+         FROM conversation_summaries
+         ${where}
+         ORDER BY last_modified_time DESC
+         LIMIT ?`,
+      )
+      .all(...params, sqlLimit) as Record<string, unknown>[];
+
+    let mapped = rows.map(mapSummaryRow);
+    if (opts.sinceMs && opts.sinceMs > 0) {
+      mapped = mapped.filter((item) => item.lastModifiedMs >= opts.sinceMs!);
+    }
+    return mapped.slice(0, rawLimit);
+  });
+}
+
+// 获取单条对话汇总元数据
+export function getConversationSummary(
+  dbPath: string,
+  conversationId: string,
+): ConversationSummary | null {
+  if (!conversationId.trim()) return null;
+  return withReadOnlyDb(dbPath, null, (db) => {
+    const row = db
+      .prepare(
+        `SELECT
+          conversation_id, title, preview, step_count, last_modified_time,
+          workspace_uris, status, source, project_id, agent_name,
+          parent_conversation_id, nesting_depth, not_fully_idle, killed,
+          last_user_input_time, last_user_input_step_index, group_id
+         FROM conversation_summaries
+         WHERE conversation_id = ?`,
+      )
+      .get(conversationId) as Record<string, unknown> | undefined;
+    return row ? mapSummaryRow(row) : null;
+  });
+}
+
+// 清理用户输入中的 FTS5 保留操作符与特殊符号，避免 MATCH 语法错误
+export function sanitizeFtsQuery(raw: string): string {
+  const cleaned = raw
+    .replace(/["'*():^+\-/\\[\]{}<=&|!~,;.?@#￥$%`]/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const tokens = cleaned
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(t));
+
+  if (tokens.length === 0) return '';
+  return tokens.map((token) => `"${token}"`).join(' ');
+}
+
+// 使用 conversations_fts 全文索引检索历史对话（JOIN 主表补全标题与项目）
+export function searchConversationsFts(
+  dbPath: string,
+  query: string,
+  opts: SearchFtsOptions = {},
+): FtsHit[] {
+  const ftsQuery = sanitizeFtsQuery(query);
+  if (!ftsQuery) return [];
+  const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+
+  return withReadOnlyDb(dbPath, [], (db) => {
+    const clauses = ['conversations_fts MATCH ?'];
+    const params: Array<string | number> = [ftsQuery];
+
+    if (opts.projectId) {
+      clauses.push('s.project_id = ?');
+      params.push(opts.projectId);
+    }
+
+    const sql = `
+      SELECT
+        f.conversation_id AS conversation_id,
+        COALESCE(NULLIF(s.title, ''), f.title, '') AS title,
+        COALESCE(s.project_id, '') AS project_id,
+        COALESCE(f.project, '') AS project_name,
+        COALESCE(s.last_modified_time, f.last_modified_time, '') AS last_modified_time,
+        COALESCE(s.step_count, f.step_count, 0) AS step_count,
+        snippet(conversations_fts, -1, '[', ']', '...', 16) AS snippet
+      FROM conversations_fts f
+      LEFT JOIN conversation_summaries s ON s.conversation_id = f.conversation_id
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY bm25(conversations_fts)
+      LIMIT ?
+    `;
+
+    const rows = db.prepare(sql).all(...params, limit * 3) as Record<string, unknown>[];
+    const dedup = new Map<string, FtsHit>();
+    for (const row of rows) {
+      const convId = String(row.conversation_id);
+      if (dedup.has(convId)) continue;
+      const lastModifiedTime = String(row.last_modified_time ?? '');
+      dedup.set(convId, {
+        conversationId: convId,
+        title: String(row.title ?? ''),
+        projectId: String(row.project_id ?? ''),
+        projectName: String(row.project_name ?? ''),
+        lastModifiedTime,
+        lastModifiedMs: parseAntigravityTimestamp(lastModifiedTime),
+        stepCount: Number(row.step_count ?? 0),
+        snippet: String(row.snippet ?? ''),
+      });
+      if (dedup.size >= limit) break;
+    }
+    return [...dedup.values()];
+  });
+}

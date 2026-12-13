@@ -1,0 +1,20 @@
+{
+  "name": "superagent-deck",
+  "displayName": "SuperAgent Deck",
+  "version": "0.1.0",
+  "description": "Multi-project command deck for Antigravity: luminous live status monitor, cross-project ticket dispatch, and evidence-backed audit.",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "keywords": [
+    "orchestration",
+    "dashboard",
+    "mcp-app",
+    "multi-project",
+    "audit"
+  ],
+  "suggestedPrompts": [
+    "打开 SuperAgent Deck 态势总览，汇总当前待拍板、告警和执行中的项目",
+    "检索最近各项目的关键阻塞问题并给出待办优先级建议",
+    "为目标项目派发一个只读排查工单，并在完成后抽取客观轨迹证据做二审"
+  ]
+}

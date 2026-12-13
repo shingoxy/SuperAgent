@@ -1,0 +1,418 @@
+import {
+  getConversationSummary,
+  listConversationSummaries,
+} from '../core/antigravity-read.js';
+import type { LedgerStore } from '../core/db.js';
+import { getTranscriptPath } from '../core/paths.js';
+import { createOutsideProject, loadProjects } from '../core/projects.js';
+import {
+  computeProjectStatus,
+  isOpenStage,
+  PROJECT_STATUS_PRIORITY,
+} from '../core/state-machine.js';
+import {
+  extractAuditEvidence,
+  extractLiveActionSnapshot,
+  readTranscriptIncremental,
+} from '../core/transcript.js';
+import type {
+  AssignmentRecord,
+  AttentionRecord,
+  AuditEvidence,
+  AuditRecord,
+  ConversationSummary,
+  DeckLiveState,
+  LiveActionSnapshot,
+  ProjectDeckCard,
+  ProjectInfo,
+  ResolvedPaths,
+  TicketDetailPayload,
+  TicketRecord,
+} from '../core/types.js';
+
+export interface LiveStateOptions {
+  readonly viewHint?: 'global' | 'aux_pane' | 'inline';
+  readonly stallThresholdSec?: number;
+  readonly nowMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface TicketDetailQuery {
+  readonly ticketId?: string;
+  readonly conversationId?: string;
+  readonly projectId?: string;
+}
+
+const RECENT_TAIL_WINDOW_MS = 30 * 60 * 1000;
+
+function syncConversationSnapshot(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  conversationId: string,
+  isConversationActive: boolean,
+  nowMs: number,
+  stallThresholdSec: number,
+): LiveActionSnapshot | null {
+  const txPath = getTranscriptPath(paths.brainDir, conversationId);
+  const prevCursor = store.getTranscriptCursor(conversationId);
+  const inc = readTranscriptIncremental(txPath, prevCursor, conversationId);
+
+  if (!inc.fileExists) {
+    return prevCursor?.snapshot ?? null;
+  }
+
+  const snapshot = extractLiveActionSnapshot(
+    conversationId,
+    inc.newSteps,
+    inc.reset ? null : inc.nextCursor.snapshot,
+    {
+      isConversationActive,
+      nowMs,
+      stallThresholdSec,
+    },
+  );
+
+  const shouldPersist =
+    !prevCursor ||
+    inc.reset ||
+    inc.newSteps.length > 0 ||
+    inc.nextCursor.byteOffset !== prevCursor.byteOffset ||
+    prevCursor.snapshot?.isStalled !== snapshot.isStalled;
+
+  if (shouldPersist) {
+    store.upsertTranscriptCursor({
+      ...inc.nextCursor,
+      lastToolName: snapshot.toolName,
+      lastToolSummary: snapshot.summary,
+      lastStepAt: snapshot.lastStepAt,
+      snapshot,
+    });
+  }
+
+  return snapshot;
+}
+
+// 融合项目配置、对话索引、增量轨迹游标与工单账本，生成看板态势快照
+export function buildLiveState(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  opts: LiveStateOptions = {},
+): DeckLiveState {
+  const nowMs = opts.nowMs ?? Date.now();
+  const stallThresholdSec = opts.stallThresholdSec ?? 180;
+  const env = opts.env ?? process.env;
+
+  const loadedProjects = loadProjects(paths.projectsDir);
+  const outsideProject = createOutsideProject();
+  const projectMap = new Map<string, ProjectInfo>();
+  for (const p of loadedProjects) {
+    projectMap.set(p.id, p);
+  }
+  projectMap.set(outsideProject.id, outsideProject);
+
+  const allTickets = store.listTickets();
+  const pendingAttentions = store.listAttentions({ status: 'pending' });
+  const activeConvs = listConversationSummaries(paths.summariesDbPath, {
+    activeOnly: true,
+    includeSubagents: false,
+    limit: 100,
+  });
+  const recentConvs = listConversationSummaries(paths.summariesDbPath, {
+    includeSubagents: false,
+    limit: 100,
+  });
+
+  const activeConvIdSet = new Set(activeConvs.map((c) => c.conversationId));
+  const targetSnapshots = new Map<string, LiveActionSnapshot>();
+
+  // 1) 扫描活跃对话
+  const convsToScan = new Map<string, boolean>();
+  for (const c of activeConvs) {
+    convsToScan.set(c.conversationId, true);
+  }
+
+  // 2) 扫描打开工单绑定的对话
+  for (const t of allTickets) {
+    if (!isOpenStage(t.stage)) continue;
+    for (const asg of store.listAssignmentsByTicket(t.id)) {
+      if (!convsToScan.has(asg.conversationId)) {
+        convsToScan.set(asg.conversationId, activeConvIdSet.has(asg.conversationId));
+      }
+    }
+  }
+
+  // 3) 扫描最近 30 分钟更新过的前 15 条对话以刷新动作胶囊
+  let recentAdded = 0;
+  for (const c of recentConvs) {
+    if (recentAdded >= 15) break;
+    if (nowMs - c.lastModifiedMs <= RECENT_TAIL_WINDOW_MS && !convsToScan.has(c.conversationId)) {
+      convsToScan.set(c.conversationId, activeConvIdSet.has(c.conversationId));
+      recentAdded += 1;
+    }
+  }
+
+  for (const [convId, isActive] of convsToScan.entries()) {
+    const snap = syncConversationSnapshot(store, paths, convId, isActive, nowMs, stallThresholdSec);
+    if (snap) {
+      targetSnapshots.set(convId, snap);
+    }
+  }
+
+  // 将工单、对话与快照按 projectId 聚合
+  const ticketsByProject = new Map<string, TicketRecord[]>();
+  for (const t of allTickets) {
+    const key = projectMap.has(t.projectId) ? t.projectId : outsideProject.id;
+    const list = ticketsByProject.get(key) ?? [];
+    list.push(t);
+    ticketsByProject.set(key, list);
+  }
+
+  const activeByProject = new Map<string, ConversationSummary[]>();
+  for (const c of activeConvs) {
+    const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
+    const list = activeByProject.get(key) ?? [];
+    list.push(c);
+    activeByProject.set(key, list);
+  }
+
+  const recentByProject = new Map<string, ConversationSummary[]>();
+  for (const c of recentConvs) {
+    const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
+    const list = recentByProject.get(key) ?? [];
+    if (list.length < 5) {
+      list.push(c);
+      recentByProject.set(key, list);
+    }
+  }
+
+  const attentionByTicket = new Map<string, AttentionRecord>();
+  for (const att of pendingAttentions) {
+    if (!attentionByTicket.has(att.ticketId)) {
+      attentionByTicket.set(att.ticketId, att);
+    }
+  }
+
+  const cards: ProjectDeckCard[] = [];
+  for (const project of projectMap.values()) {
+    const projTickets = ticketsByProject.get(project.id) ?? [];
+    const projActive = activeByProject.get(project.id) ?? [];
+    const projRecent = recentByProject.get(project.id) ?? [];
+
+    // outside-of-project 仅在存在活跃/近期对话或工单时展示，避免无意义的空系统卡片
+    if (
+      project.isOutsideProject &&
+      projTickets.length === 0 &&
+      projActive.length === 0 &&
+      projRecent.length === 0
+    ) {
+      continue;
+    }
+
+    const snapshots: LiveActionSnapshot[] = [];
+    const seenSnap = new Set<string>();
+    for (const c of [...projActive, ...projRecent]) {
+      const snap = targetSnapshots.get(c.conversationId);
+      if (snap && !seenSnap.has(c.conversationId)) {
+        seenSnap.add(c.conversationId);
+        snapshots.push(snap);
+      }
+    }
+    for (const t of projTickets) {
+      if (!isOpenStage(t.stage)) continue;
+      for (const asg of store.listAssignmentsByTicket(t.id)) {
+        const snap = targetSnapshots.get(asg.conversationId);
+        if (snap && !seenSnap.has(asg.conversationId)) {
+          seenSnap.add(asg.conversationId);
+          snapshots.push(snap);
+        }
+      }
+    }
+
+    const status = computeProjectStatus(projTickets, projActive, snapshots);
+    const activeTicket =
+      projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
+
+    let pendingAttention: AttentionRecord | null = null;
+    for (const t of projTickets) {
+      const hit = attentionByTicket.get(t.id);
+      if (hit) {
+        pendingAttention = hit;
+        break;
+      }
+    }
+
+    const latestReport = activeTicket
+      ? (store.listReportsByTicket(activeTicket.id, 1)[0] ?? null)
+      : null;
+    const latestAudit = activeTicket
+      ? (store.listAuditsByTicket(activeTicket.id, 1)[0] ?? null)
+      : null;
+
+    const activityTimes = [
+      ...projTickets.map((t) => Date.parse(t.updatedAt) || 0),
+      ...projActive.map((c) => c.lastModifiedMs),
+      ...projRecent.map((c) => c.lastModifiedMs),
+      ...snapshots.map((s) => s.lastStepMs),
+    ];
+    const lastActivityMs = activityTimes.length > 0 ? Math.max(...activityTimes) : 0;
+
+    cards.push({
+      project,
+      status,
+      pinned: projTickets.some((t) => t.pinned),
+      activeTicket,
+      tickets: projTickets,
+      pendingAttention,
+      latestReport,
+      latestAudit,
+      activeConversations: projActive,
+      recentConversations: projRecent,
+      liveSnapshots: snapshots,
+      lastActivityMs,
+      lastActivityAt: lastActivityMs > 0 ? new Date(lastActivityMs).toISOString() : null,
+    });
+  }
+
+  cards.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const pa = PROJECT_STATUS_PRIORITY[a.status];
+    const pb = PROJECT_STATUS_PRIORITY[b.status];
+    if (pa !== pb) return pa - pb;
+    if (a.lastActivityMs !== b.lastActivityMs) return b.lastActivityMs - a.lastActivityMs;
+    if (a.project.isSystem !== b.project.isSystem) return a.project.isSystem ? 1 : -1;
+    return a.project.name.localeCompare(b.project.name, 'zh-CN');
+  });
+
+  const kpis = {
+    attention: cards.filter((c) => c.status === 'attention').length,
+    blockedOrStalled: cards.filter((c) => c.status === 'blocked' || c.status === 'stalled').length,
+    review: cards.filter((c) => c.status === 'review').length,
+    working: cards.filter((c) => c.status === 'working').length,
+    idleProjects: cards.filter((c) => c.status === 'idle').length,
+    totalProjects: cards.length,
+    activeConversations: activeConvs.length,
+  };
+
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    ...(opts.viewHint ? { viewHint: opts.viewHint } : {}),
+    runtimeEnv: {
+      hasLsAddress: Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim()),
+      hasCsrfToken: Boolean(env.ANTIGRAVITY_CSRF_TOKEN?.trim()),
+    },
+    kpis,
+    attentionQueue: pendingAttentions,
+    projects: cards,
+    recentEvents: store.listActivityEvents({ limit: 30 }),
+  };
+}
+
+// 按需聚合指定工单、对话或项目的完整时间线、状态快照与客观审计证据
+export function buildTicketDetail(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  query: TicketDetailQuery,
+  opts: { readonly nowMs?: number; readonly stallThresholdSec?: number } = {},
+): TicketDetailPayload {
+  const nowMs = opts.nowMs ?? Date.now();
+  const stallThresholdSec = opts.stallThresholdSec ?? 180;
+  const projects = loadProjects(paths.projectsDir);
+  const outside = createOutsideProject();
+
+  let ticket: TicketRecord | null = query.ticketId ? store.getTicket(query.ticketId) : null;
+  let primaryConvId = query.conversationId?.trim() || null;
+
+  if (!ticket && primaryConvId) {
+    const asg = store.getAssignmentByConversation(primaryConvId);
+    if (asg) ticket = store.getTicket(asg.ticketId);
+  }
+
+  if (!ticket && query.projectId) {
+    const projTickets = store.listTickets({ projectId: query.projectId });
+    ticket = projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
+  }
+
+  const assignments: AssignmentRecord[] = ticket ? store.listAssignmentsByTicket(ticket.id) : [];
+  if (!primaryConvId && assignments.length > 0) {
+    primaryConvId = assignments[0]!.conversationId;
+  }
+
+  const resolvedProjectId = ticket?.projectId ?? query.projectId ?? null;
+  let conversations: ConversationSummary[] = [];
+  if (resolvedProjectId) {
+    conversations = listConversationSummaries(paths.summariesDbPath, {
+      projectId: resolvedProjectId,
+      includeSubagents: false,
+      limit: 12,
+    });
+  }
+  if (!primaryConvId && conversations.length > 0) {
+    primaryConvId = conversations[0]!.conversationId;
+  }
+
+  const convSummary = primaryConvId
+    ? getConversationSummary(paths.summariesDbPath, primaryConvId)
+    : null;
+  if (convSummary && !conversations.some((c) => c.conversationId === convSummary.conversationId)) {
+    conversations = [convSummary, ...conversations];
+  }
+
+  const finalProjectId = resolvedProjectId ?? convSummary?.projectId ?? null;
+  const project: ProjectInfo | null =
+    finalProjectId === outside.id
+      ? outside
+      : (projects.find((p) => p.id === finalProjectId) ?? null);
+
+  const reports = ticket
+    ? store.listReportsByTicket(ticket.id, 30)
+    : primaryConvId
+      ? store.listReportsByConversation(primaryConvId, 30)
+      : [];
+  const attentions = ticket ? store.listAttentions({ ticketId: ticket.id }) : [];
+  const audits: AuditRecord[] = ticket
+    ? store.listAuditsByTicket(ticket.id, 20)
+    : primaryConvId
+      ? store.listAuditsByConversation(primaryConvId, 20)
+      : [];
+
+  const events = ticket
+    ? store.listActivityEvents({ projectId: ticket.projectId, limit: 30 })
+    : primaryConvId
+      ? store.listActivityEvents({ conversationId: primaryConvId, limit: 30 })
+      : finalProjectId
+        ? store.listActivityEvents({ projectId: finalProjectId, limit: 30 })
+        : [];
+
+  const liveSnapshots: LiveActionSnapshot[] = [];
+  if (primaryConvId) {
+    const isActive = Boolean(
+      convSummary && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING'),
+    );
+    const snap = syncConversationSnapshot(
+      store,
+      paths,
+      primaryConvId,
+      isActive,
+      nowMs,
+      stallThresholdSec,
+    );
+    if (snap) liveSnapshots.push(snap);
+  }
+
+  const evidence: AuditEvidence | null = primaryConvId
+    ? extractAuditEvidence(primaryConvId, getTranscriptPath(paths.brainDir, primaryConvId))
+    : null;
+
+  return {
+    ticket,
+    project,
+    assignments,
+    reports,
+    attentions,
+    audits,
+    events,
+    liveSnapshots,
+    evidence,
+    conversations,
+  };
+}
