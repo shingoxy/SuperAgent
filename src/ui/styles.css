@@ -673,6 +673,50 @@ select {
   border-color: color-mix(in srgb, var(--c-red) 45%, transparent);
 }
 
+.triage-note {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--node-well);
+  border: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.recovered-note {
+  font-size: 11.5px;
+  color: var(--c-green);
+}
+
+.drawer-status-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+@media (max-width: 720px) {
+  .drawer-status-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.drawer-status-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--node-well);
+}
+
+.audit-record-row {
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--c-audit-well);
+  border: 1px solid var(--c-audit-border);
+  font-size: 11.5px;
+}
+
 /* 第 4 层：项目下辖 Child Worker 卡片 */
 .branch-workers {
   margin-top: 28px;

@@ -24,6 +24,7 @@ export interface ProjectCardProps {
   readonly compact?: boolean;
   readonly branchColor?: string;
   readonly onQuickAssign?: (projectId: string) => void;
+  readonly onSuperAgentTriage?: (card: ProjectDeckCard) => void;
   readonly onQuickReply?: (
     conversationId: string,
     text: string,
@@ -333,6 +334,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   compact = false,
   branchColor,
   onQuickAssign,
+  onSuperAgentTriage,
   onQuickReply,
   onSelect,
   onControl,
@@ -480,7 +482,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
           {` · ${formatRelativeTime(card.lastActivityMs)}`}
         </div>
 
-        {attentionAssessment.highlighted && (
+        {attentionAssessment.highlighted ? (
           <div
             className={`action-alert${
               attentionAssessment.urgency === 'critical' ? ' is-critical' : ''
@@ -489,13 +491,27 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
           >
             需你处理（{attentionAssessment.reasonLabel}）：{attentionAssessment.actionPrompt}
           </div>
+        ) : (
+          attentionAssessment.triageSummary && (
+            <div className="triage-note" data-testid="triage-note">
+              🧭 {attentionAssessment.triageSummary}
+            </div>
+          )
         )}
 
         <div className="branch-verdict">
           {latestAudit ? (
-            <span data-testid="audit-verdict">◇ {VERDICT_LABELS[latestAudit.verdict]}</span>
+            <span data-testid="audit-verdict">
+              ◇ {VERDICT_LABELS[latestAudit.verdict]} ·{' '}
+              {attentionAssessment.auditStageLabel ??
+                (latestAudit.notes.includes('[自动对拍') ? 'Auditor 已自动对拍' : 'Auditor 已深度复核')}
+            </span>
           ) : (
-            <span>◇ {summaryPacket.ready ? '已汇总·待审核' : '跟踪中'}</span>
+            <span data-testid="audit-verdict">
+              ◇{' '}
+              {attentionAssessment.auditStageLabel ??
+                (summaryPacket.ready ? '待 Auditor 审核' : '未送审（执行中/门禁拦截）')}
+            </span>
           )}
         </div>
 
@@ -596,6 +612,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       <strong>生成了什么：</strong>
                       <span>{turnDigest.whatGenerated}</span>
                     </div>
+                    {(turnDigest.recoveredErrorCount ?? 0) > 0 && !turnDigest.actionNeeded && (
+                      <div className="recovered-note" data-testid="recovered-errors-note">
+                        ✓ 执行中 {turnDigest.recoveredErrorCount} 处中间报错已自动修复并通过验证，已过滤不打扰
+                      </div>
+                    )}
                     {turnDigest.actionNeeded && (
                       <div className="digest-action">
                         <strong>需你确认：</strong>
@@ -719,6 +740,17 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                     >
                       查看对照
                     </button>
+
+                    {onSuperAgentTriage && (
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="superagent-triage-btn"
+                        onClick={() => onSuperAgentTriage(card)}
+                      >
+                        🧭 交 SuperAgent 研判
+                      </button>
+                    )}
 
                     {activeTicket && status === 'review' && (
                       <button

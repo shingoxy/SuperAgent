@@ -74,8 +74,8 @@
 
 ### ✅ 已完成离线测试、构建与本机运行态校验
 * **TypeScript 类型检查**：`pnpm typecheck`（`tsconfig.json` + `tsconfig.ui.json`）退出 `0`。
-* **自动化测试套件**：`pnpm test` → **9 个测试文件 / 47 项测试全部通过**（`0` 失败、`0` 跳过），覆盖状态机、Schema v3、FTS5/2-gram 记忆与首开授权/跨盘迁库、Hook 降级与 `Stop` 尾读摘要、增量轨迹与改后未重测/只读方案 `info_only` 对拍、普通已完成对话自动出卡与 `ack` 收口、运行中续派清旧摘要与末轮防误判确认、并发/已完成子会话区分与摘要归属、图片/附件原生投递、三角色模型路由，以及 UI 授权引导条/设置弹窗/原地快捷回复与本地时区逻辑。
-* **单文件构建与资源体检**：`pnpm run build:plugin` 生成 `dist/mcp-server.mjs`（`1270.1 KB`）、`dist/hook-lifecycle.mjs`（`62.2 KB`）、`dist/deck.html`（`474.9 KB` `< 500 KB`，静态扫描外链资源标签及 CSS `url()` 引用 **`0`**）。
+* **自动化测试套件**：`pnpm test` → **9 个测试文件 / 49 项测试全部通过**（`0` 失败、`0` 跳过），覆盖状态机、Schema v3、FTS5/2-gram 记忆与首开授权/跨盘迁库、Hook 降级与 `Stop` 尾读摘要、增量轨迹与改后未重测/只读方案 `info_only` 对拍、普通已完成对话自动出卡与 `ack` 收口、运行中续派清旧摘要与末轮防误判确认、过程已修复报错过滤与 SuperAgent 研判/Auditor 审核状态直显、并发/已完成子会话区分与摘要归属、图片/附件原生投递、三角色模型路由，以及 UI 授权引导条/设置弹窗/原地快捷回复与本地时区逻辑。
+* **单文件构建与资源体检**：`pnpm run build:plugin` 生成 `dist/mcp-server.mjs`（`1272.5 KB`）、`dist/hook-lifecycle.mjs`（`62.5 KB`）、`dist/deck.html`（`481.0 KB` `< 500 KB`，静态扫描外链资源标签及 CSS `url()` 引用 **`0`**）。
 * **官方严格校验与部署**：`agy plugin validate --strict --json ./dist-plugin` 退出 `0`（`findings: []`，`skills: 1 · agents: 2 · hooks: 1 · mcpServers: 1`）；`pnpm run deploy:local` 已同步至本机插件目录。
 * **本机 MCP Server 运行态 RPC**：`RefreshMcpServers` + `GetMcpServerStates` 实测 `superagent-deck_core` 状态为 **`MCP_SERVER_STATUS_READY`**、`error: ""`、注册工具数 **`17`**。
 

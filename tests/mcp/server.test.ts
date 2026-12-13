@@ -1578,8 +1578,14 @@ describe('SuperAgent MCP Server', () => {
               whatGenerated: string;
               actionNeeded: string;
               needsUserAction: boolean;
+              recoveredErrorCount?: number;
             } | null;
-            attentionAssessment: { reasonLabel: string };
+            attentionAssessment: {
+              highlighted: boolean;
+              reasonLabel: string;
+              auditStage?: string;
+              triageSummary?: string;
+            };
           }>;
         }
       ).projects.find((p) => p.project.id === 'proj-1')!;
@@ -1589,7 +1595,10 @@ describe('SuperAgent MCP Server', () => {
       expect(projDone.turnDigest?.whatGenerated).not.toContain('第一轮构建');
       expect(projDone.turnDigest?.needsUserAction).toBe(false);
       expect(projDone.turnDigest?.actionNeeded).toBe('');
-      expect(projDone.attentionAssessment.reasonLabel).not.toBe('待你确认');
+      expect(projDone.attentionAssessment.highlighted).toBe(false);
+      expect(projDone.attentionAssessment.reasonLabel).toBe('已完成 · 已初筛');
+      expect(projDone.attentionAssessment.auditStage).toBe('auto_audited');
+      expect(projDone.attentionAssessment.triageSummary).toMatch(/已初筛|已过滤/);
     } finally {
       await client.close();
       await srv.close();

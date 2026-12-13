@@ -399,4 +399,38 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(latestEv.suggestedVerdict).toBe('info_only');
     expect(latestEv.lastAssistantReply).toContain('第二轮已完成分析');
   });
+
+  it('suppresses 20 recovered or non-command errors when suggestedVerdict is pass_offline', () => {
+    const errors = Array.from({ length: 20 }, (_, i) => ({
+      stepIndex: 100 + i,
+      toolName: 'read_file',
+      status: 'ERROR',
+      message: `transient read failure ${i}`,
+      createdAt: '2026-12-13T06:10:00Z',
+    }));
+    const digest = extractTurnDigestFromReply('最终产物已完成并顺利通过全部测试验证。', {
+      title: '长对话自愈任务',
+      modifiedFiles: ['src/app.ts'],
+      commands: [
+        {
+          stepIndex: 90,
+          toolName: 'run_command',
+          command: 'pnpm test',
+          summary: 'Run tests',
+          exitCode: 0,
+          status: 'DONE',
+          isError: false,
+          truncated: false,
+          createdAt: '2026-12-13T06:09:00Z',
+          outputPreview: 'all passed',
+        },
+      ],
+      errors,
+      suggestedVerdict: 'pass_offline',
+    });
+
+    expect(digest.needsUserAction).toBe(false);
+    expect(digest.actionNeeded).toBe('');
+    expect(digest.recoveredErrorCount).toBe(20);
+  });
 });

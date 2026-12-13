@@ -607,11 +607,13 @@ export function extractTurnDigestFromReply(
     readonly modifiedFiles?: readonly string[];
     readonly commands?: readonly CommandEvidence[];
     readonly errors?: readonly ErrorEvidence[];
+    readonly suggestedVerdict?: AuditVerdict;
   } = {},
 ): {
   readonly whatGenerated: string;
   readonly actionNeeded: string;
   readonly needsUserAction: boolean;
+  readonly recoveredErrorCount: number;
 } {
   interface DigestLineEntry {
     readonly text: string;
@@ -674,12 +676,20 @@ export function extractTurnDigestFromReply(
   const modCount = opts.modifiedFiles?.length ?? 0;
   const cmds = opts.commands ?? [];
   const errs = opts.errors ?? [];
-  const unrecoveredErrors = errs.filter(
-    (err) =>
-      !cmds.some(
-        (cmd) => cmd.stepIndex > err.stepIndex && cmd.exitCode === 0 && !cmd.isError,
-      ),
-  );
+  // 若客观证据裁决已达通过/只读安全态，说明过程报错已在后续重试/验证中消化，不再升级打扰用户
+  const resolvedByVerdict =
+    opts.suggestedVerdict === 'pass_offline' ||
+    opts.suggestedVerdict === 'pass_with_pending' ||
+    opts.suggestedVerdict === 'info_only';
+  const unresolvedErrors = resolvedByVerdict
+    ? []
+    : errs.filter(
+        (err) =>
+          !cmds.some(
+            (cmd) => cmd.stepIndex > err.stepIndex && cmd.exitCode === 0 && !cmd.isError,
+          ),
+      );
+  const recoveredErrorCount = Math.max(0, errs.length - unresolvedErrors.length);
   const prefixParts: string[] = [];
   if (modCount > 0) prefixParts.push(`修改 ${modCount} 文件`);
   if (cmds.length > 0) prefixParts.push(`执行 ${cmds.length} 命令`);
@@ -694,14 +704,15 @@ export function extractTurnDigestFromReply(
   const whatGenerated = `${prefix}${coreText}`.slice(0, 200);
 
   let actionNeeded = actionLines.join('；').slice(0, 200);
-  if (!actionNeeded && unrecoveredErrors.length > 0) {
-    actionNeeded = `检测到 ${unrecoveredErrors.length} 处未恢复的执行报错，需要你查看并决定下一步处理`;
+  if (!actionNeeded && unresolvedErrors.length > 0) {
+    actionNeeded = `检测到 ${unresolvedErrors.length} 处未恢复的执行报错，需要你查看并决定下一步处理`;
   }
 
   return {
     whatGenerated,
     actionNeeded,
     needsUserAction: Boolean(actionNeeded),
+    recoveredErrorCount,
   };
 }
 

@@ -1699,4 +1699,136 @@ describe('SuperAgent Deck UI', () => {
       }),
     );
   });
+
+  it('displays SuperAgent triage summary, filtered recovered errors, Auditor status in drawer, and triggers triage', async () => {
+    const base = makeCard('p_triage', 'ProjTriaged', 'review', { withAudit: false });
+    const latestAudit: AuditRecord = {
+      id: 'aud_triage_1',
+      ticketId: null,
+      conversationId: 'conv-triage-1',
+      verdict: 'pass_offline',
+      evidence: {
+        conversationId: 'conv-triage-1',
+        fileExists: true,
+        totalSteps: 12,
+        lastStepIndex: 11,
+        commands: [],
+        modifiedFiles: ['src/demo.ts'],
+        errors: [],
+        truncatedStepsCount: 0,
+        lastUserInput: '运行验证',
+        lastAssistantReply: '已完成',
+        claimRisks: [],
+        suggestedVerdict: 'pass_offline',
+      },
+      notes: '[自动对拍·普通会话] 已核对 2 条命令与 1 个变更文件',
+      auditedAt: '2026-12-13T06:00:00Z',
+    };
+    const turnDigest = {
+      conversationId: 'conv-triage-1',
+      title: '自愈任务',
+      whatGenerated: '修改 1 文件 · 已完成构建验证',
+      actionNeeded: '',
+      needsUserAction: false,
+      modifiedFilesCount: 1,
+      commandsCount: 2,
+      recoveredErrorCount: 20,
+      finishedAt: '2026-12-13T06:00:00Z',
+      acknowledged: false,
+    };
+    const card: ProjectDeckCard = {
+      ...base,
+      activeTicket: null,
+      latestAudit,
+      turnDigest,
+      attentionAssessment: assessProjectForSuperAgent({
+        status: 'review',
+        ticket: null,
+        pendingAttention: null,
+        summaryPacket: base.summaryPacket,
+        latestAudit,
+        liveSnapshot: null,
+        heartbeatOverdue: false,
+        secondsSinceWorkerReport: null,
+        turnDigest,
+      }),
+    };
+
+    const state = makeMockState([card], 'global');
+    const detail: TicketDetailPayload = {
+      ticket: null,
+      project: card.project,
+      assignments: [],
+      reports: [],
+      attentions: [],
+      audits: [latestAudit],
+      events: [],
+      liveSnapshots: [],
+      evidence: latestAudit.evidence,
+      conversations: [],
+      summaryPacket: card.summaryPacket,
+      turnDigest,
+      memories: [],
+      catalogSessions: [],
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      detail,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="highlight-banner"]')).toBeNull();
+    expect(container.querySelector('[data-testid="triage-note"]')?.textContent).toContain(
+      'SuperAgent 已过滤：过程中 20 处中间报错已在后续步骤修复并通过验证',
+    );
+    expect(container.querySelector('[data-testid="audit-verdict"]')?.textContent).toContain(
+      'Auditor 已自动对拍',
+    );
+    expect(container.querySelector('[data-testid="recovered-errors-note"]')?.textContent).toContain(
+      '20 处中间报错已自动修复并通过验证',
+    );
+    expect(container.querySelector('[data-testid="turn-digest-box"]')?.textContent).not.toContain(
+      '需你确认',
+    );
+
+    const triageBtn = container.querySelector(
+      '[data-testid="superagent-triage-btn"]',
+    ) as HTMLButtonElement;
+    expect(triageBtn).not.toBeNull();
+    await act(async () => {
+      triageBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'superagent',
+        projectId: 'p_triage',
+      }),
+    );
+
+    const inspectBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('查看对照'),
+    )!;
+    await act(async () => {
+      inspectBtn.click();
+    });
+
+    expect(container.querySelector('[data-testid="drawer-triage-status"]')?.textContent).toContain(
+      '已完成方案 A 自动对拍',
+    );
+    expect(container.querySelector('[data-testid="drawer-audit-records"]')?.textContent).toContain(
+      '正式 Auditor 审核记录 (1)',
+    );
+  });
 });

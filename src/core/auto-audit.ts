@@ -73,6 +73,7 @@ export function runAutoEvidenceAudit(
     modifiedFiles: evidence.modifiedFiles,
     commands: evidence.commands,
     errors: evidence.errors,
+    suggestedVerdict: verdict,
   });
 
   const prefix =

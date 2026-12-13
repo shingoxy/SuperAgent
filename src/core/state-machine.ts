@@ -330,104 +330,158 @@ export function assessProjectForSuperAgent(input: {
     turnDigest,
   } = input;
 
+  const auditStage = latestAudit
+    ? latestAudit.notes.includes('[自动对拍')
+      ? ('auto_audited' as const)
+      : ('deep_audited' as const)
+    : summaryPacket.ready
+      ? ('awaiting_audit' as const)
+      : ('not_ready' as const);
+  const auditStageLabel =
+    auditStage === 'auto_audited'
+      ? 'Auditor 已自动对拍'
+      : auditStage === 'deep_audited'
+        ? 'Auditor 已深度复核'
+        : auditStage === 'awaiting_audit'
+          ? '待 Auditor 审核'
+          : '未送审（执行中/门禁拦截）';
+
+  const makeEscalated = (
+    urgency: ProjectAttentionAssessment['urgency'],
+    reasonCode: ProjectAttentionAssessment['reasonCode'],
+    reasonLabel: string,
+    actionPrompt: string,
+  ): ProjectAttentionAssessment => ({
+    highlighted: true,
+    urgency,
+    reasonCode,
+    reasonLabel,
+    actionPrompt,
+    triageSummary: `SuperAgent 初筛后升级：${actionPrompt}`,
+    auditStage,
+    auditStageLabel,
+  });
+
   if (pendingAttention || status === 'attention') {
-    return {
-      highlighted: true,
-      urgency: 'critical',
-      reasonCode: 'attention_pending',
-      reasonLabel: '待拍板',
-      actionPrompt: pendingAttention
+    return makeEscalated(
+      'critical',
+      'attention_pending',
+      '待拍板',
+      pendingAttention
         ? `需要你拍板：「${pendingAttention.question}」`
         : '子 Agent 正在等待你做关键分支决策',
-    };
+    );
   }
 
   if (status === 'stalled') {
     const sec = liveSnapshot?.silentSeconds ?? 0;
-    return {
-      highlighted: true,
-      urgency: 'critical',
-      reasonCode: 'stalled_approval',
-      reasonLabel: '静默卡死',
-      actionPrompt: `已静默 ${sec}s，疑似卡在命令行审批弹窗或等待人工确认`,
-    };
+    return makeEscalated(
+      'critical',
+      'stalled_approval',
+      '静默卡死',
+      `已静默 ${sec}s，疑似卡在命令行审批弹窗或等待人工确认`,
+    );
   }
 
   if (latestAudit && (latestAudit.verdict === 'contradiction' || latestAudit.verdict === 'failed')) {
-    return {
-      highlighted: true,
-      urgency: 'critical',
-      reasonCode: 'audit_contradiction',
-      reasonLabel: latestAudit.verdict === 'contradiction' ? '审核矛盾' : '审核失败',
-      actionPrompt:
-        latestAudit.verdict === 'contradiction'
-          ? '独立审核官发现「口头声明与轨迹证据矛盾」，请核查后打回或重跑'
-          : '独立审核官确认关键命令失败，需要人工处置',
-    };
+    return makeEscalated(
+      'critical',
+      'audit_contradiction',
+      latestAudit.verdict === 'contradiction' ? '审核矛盾' : '审核失败',
+      latestAudit.verdict === 'contradiction'
+        ? '独立审核官发现「口头声明与轨迹证据矛盾」，请核查后打回或重跑'
+        : '独立审核官确认关键命令失败，需要人工处置',
+    );
   }
 
   if (status === 'blocked') {
-    return {
-      highlighted: true,
-      urgency: 'high',
-      reasonCode: 'blocked_error',
-      reasonLabel: '受阻报错',
-      actionPrompt: '项目执行受阻或出现报错步骤，请检查详情并决定下一步',
-    };
+    return makeEscalated(
+      'high',
+      'blocked_error',
+      '受阻报错',
+      '项目执行受阻或出现报错步骤，请检查详情并决定下一步',
+    );
   }
 
   if (heartbeatOverdue) {
     const min = Math.max(1, Math.round((secondsSinceWorkerReport ?? 300) / 60));
-    return {
-      highlighted: true,
-      urgency: 'high',
-      reasonCode: 'report_overdue',
-      reasonLabel: '汇报逾期',
-      actionPrompt: `已约 ${min} 分钟未收到子 Agent 定时进度汇报（worker_report），建议巡检或催报`,
-    };
+    return makeEscalated(
+      'high',
+      'report_overdue',
+      '汇报逾期',
+      `已约 ${min} 分钟未收到子 Agent 定时进度汇报（worker_report），建议巡检或催报`,
+    );
   }
 
   if (turnDigest && !turnDigest.acknowledged && turnDigest.needsUserAction) {
+    return makeEscalated(
+      'high',
+      'attention_pending',
+      '待你确认',
+      turnDigest.actionNeeded || '本轮已输出结论，等待你拍板或回复',
+    );
+  }
+
+  // 普通无工单对话且本轮无待确认提问、对拍已通过/只读：由 SuperAgent 消化，不再高亮为告警
+  if (
+    !ticket &&
+    status === 'review' &&
+    !turnDigest?.needsUserAction &&
+    (latestAudit?.verdict === 'pass_offline' || latestAudit?.verdict === 'info_only')
+  ) {
+    const recovered = turnDigest?.recoveredErrorCount ?? 0;
     return {
-      highlighted: true,
-      urgency: 'high',
-      reasonCode: 'attention_pending',
-      reasonLabel: '待你确认',
-      actionPrompt: turnDigest.actionNeeded || '本轮已输出结论，等待你拍板或回复',
+      highlighted: false,
+      urgency: 'none',
+      reasonCode: 'none',
+      reasonLabel: '已完成 · 已初筛',
+      actionPrompt: '',
+      triageSummary:
+        recovered > 0
+          ? `SuperAgent 已过滤：过程中 ${recovered} 处中间报错已在后续步骤修复并通过验证，无需你介入`
+          : 'SuperAgent 已初筛无阻断异常，Auditor 已自动对拍通过；无需紧急处理，可随时点「已阅确认」归档',
+      auditStage,
+      auditStageLabel,
     };
   }
 
   if (status === 'review' || ticket?.stage === 'person/review') {
-    return {
-      highlighted: true,
-      urgency: 'normal',
-      reasonCode: 'ready_for_acceptance',
-      reasonLabel: '待你验收',
-      actionPrompt:
-        turnDigest && !turnDigest.acknowledged && turnDigest.whatGenerated
-          ? `${turnDigest.whatGenerated}（${latestAudit?.verdict ?? '已汇总'}）`
-          : latestAudit
-            ? `独立审核已完成（${latestAudit.verdict}），请确认外部待验项并批准收口`
-            : '已递交阶段汇总，待触发对拍审核并最终验收',
-    };
+    return makeEscalated(
+      'normal',
+      'ready_for_acceptance',
+      '待你验收',
+      turnDigest && !turnDigest.acknowledged && turnDigest.whatGenerated
+        ? `${turnDigest.whatGenerated}（${latestAudit?.verdict ?? '已汇总'}）`
+        : latestAudit
+          ? `独立审核已完成（${latestAudit.verdict}），请确认外部待验项并批准收口`
+          : '已递交阶段汇总，待触发对拍审核并最终验收',
+    );
   }
 
   if (summaryPacket.ready && !latestAudit && status !== 'idle') {
-    return {
-      highlighted: true,
-      urgency: 'normal',
-      reasonCode: 'summary_awaiting_audit',
-      reasonLabel: '汇总待审',
-      actionPrompt: '已形成阶段汇总包，可交由右侧独立审核官交叉对拍',
-    };
+    return makeEscalated(
+      'normal',
+      'summary_awaiting_audit',
+      '汇总待审',
+      '已形成阶段汇总包，可交由右侧独立审核官交叉对拍',
+    );
   }
 
+  const recovered = turnDigest?.recoveredErrorCount ?? 0;
   return {
     highlighted: false,
     urgency: 'none',
     reasonCode: 'none',
     reasonLabel: status === 'working' ? '执行中' : '空闲',
     actionPrompt: '',
+    triageSummary:
+      status === 'working'
+        ? 'SuperAgent 持续盯盘中：子会话正常推进，暂无需你介入'
+        : recovered > 0
+          ? `SuperAgent 已过滤：上轮过程中 ${recovered} 处中间报错已修复并通过，当前空闲`
+          : 'SuperAgent 巡检无异常待办，当前空闲',
+    auditStage,
+    auditStageLabel,
   };
 }
 

@@ -115,6 +115,7 @@ export interface TurnDigest {
   readonly needsUserAction: boolean;
   readonly modifiedFilesCount: number;
   readonly commandsCount: number;
+  readonly recoveredErrorCount?: number;
   readonly finishedAt: string;
   readonly acknowledged: boolean;
 }
@@ -385,12 +386,17 @@ export type UserActionReason =
   | 'summary_awaiting_audit'
   | 'none';
 
+export type AuditStage = 'not_ready' | 'awaiting_audit' | 'auto_audited' | 'deep_audited';
+
 export interface ProjectAttentionAssessment {
   readonly highlighted: boolean;
   readonly urgency: AttentionUrgency;
   readonly reasonCode: UserActionReason;
   readonly reasonLabel: string;
   readonly actionPrompt: string;
+  readonly triageSummary?: string;
+  readonly auditStage?: AuditStage;
+  readonly auditStageLabel?: string;
 }
 
 export interface SuperAgentActionItem {

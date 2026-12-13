@@ -473,6 +473,37 @@ export const App: React.FC<AppProps> = ({
     [liveState?.settings?.models.auditor, refreshLiveState],
   );
 
+  const handleSuperAgentTriage = useCallback(
+    async (card: ProjectDeckCard): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      const convId =
+        card.activeConversations[0]?.conversationId ??
+        card.recentConversations[0]?.conversationId ??
+        card.turnDigest?.conversationId;
+      const superModel = liveState?.settings?.models.superagent ?? 'pro';
+      try {
+        const res = await bridge.sendSuperAgentMessage({
+          role: 'superagent',
+          projectId: card.project.id,
+          model: superModel,
+          message: `请作为 SuperAgent 主大脑先对项目「${card.project.name}」${
+            card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
+          } 进行全面研判与处理：调用 project_inspect / ticket_audit_evidence 核对最新进展、客观证据与已完成内容，自行消化过程已修复的报错，仅提炼真正需要用户确认或拍板的精简结论反馈。`,
+        });
+        await refreshLiveState();
+        setNoticeMsg(
+          res.delivered
+            ? `✓ 已交由 SuperAgent 大脑 (${superModel}) 启动研判 (${res.conversationId?.slice(0, 8) ?? ''})`
+            : `拉起 SuperAgent 研判失败：${res.error ?? 'LS 未连接'}`,
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [liveState?.settings?.models.superagent, refreshLiveState],
+  );
+
   const handleDispatch = useCallback(
     async (params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> => {
       const bridge = bridgeRef.current;
@@ -544,6 +575,12 @@ export const App: React.FC<AppProps> = ({
 
     return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle };
   }, [liveState, filter, idleSearch]);
+
+  const selectedDetailCard = useMemo(() => {
+    if (!detail || !liveState) return null;
+    const pid = detail.project?.id ?? detail.ticket?.projectId;
+    return pid ? (liveState.projects.find((p) => p.project.id === pid) ?? null) : null;
+  }, [detail, liveState]);
 
   const kpis = liveState?.kpis;
   const brief = liveState?.superAgentBrief;
@@ -1031,6 +1068,7 @@ export const App: React.FC<AppProps> = ({
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
                 onQuickAssign={handleQuickAssign}
                 onQuickReply={handleQuickReply}
+                onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
                 onSelect={(c, convId) => void handleSelectCard(c, convId)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
@@ -1083,6 +1121,7 @@ export const App: React.FC<AppProps> = ({
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
             onQuickAssign={handleQuickAssign}
             onQuickReply={handleQuickReply}
+            onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
             onSelect={(c, convId) => void handleSelectCard(c, convId)}
             onControl={(action, c, note) => void handleControl(action, c, note)}
             onSendMessage={(t) => void handleSendMessage(t)}
@@ -1222,6 +1261,9 @@ export const App: React.FC<AppProps> = ({
         <DetailDrawer
           detail={detail}
           loading={detailLoading}
+          assessment={selectedDetailCard?.attentionAssessment}
+          superagentModelLabel={liveState?.settings?.models.superagent}
+          auditorModelLabel={liveState?.settings?.models.auditor}
           onClose={() => {
             setDetail(null);
             setSelectedCardKey(null);
@@ -1229,6 +1271,12 @@ export const App: React.FC<AppProps> = ({
           onControl={(action, note) => void handleControl(action, null, note)}
           onMemoryControl={handleMemoryControl}
           onQuickReply={handleQuickReply}
+          onSuperAgentTriage={
+            selectedDetailCard ? () => void handleSuperAgentTriage(selectedDetailCard) : undefined
+          }
+          onDeepAudit={
+            selectedDetailCard ? () => void handleDeepAudit(selectedDetailCard) : undefined
+          }
         />
       )}
 

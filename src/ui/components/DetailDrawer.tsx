@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import type {
   MemoryKind,
   MessageAttachmentInput,
+  ProjectAttentionAssessment,
   TicketControlAction,
   TicketDetailPayload,
 } from '../../core/types.js';
@@ -11,6 +12,9 @@ import { formatLocalClockTime } from '../time';
 export interface DetailDrawerProps {
   readonly detail: TicketDetailPayload | null;
   readonly loading: boolean;
+  readonly assessment?: ProjectAttentionAssessment | null;
+  readonly superagentModelLabel?: string;
+  readonly auditorModelLabel?: string;
   readonly onClose: () => void;
   readonly onControl: (action: TicketControlAction, note?: string) => void;
   readonly onMemoryControl?: (params: UiMemoryControlInput) => Promise<void> | void;
@@ -20,15 +24,22 @@ export interface DetailDrawerProps {
     projectId: string,
     attachments?: readonly MessageAttachmentInput[],
   ) => Promise<void>;
+  readonly onSuperAgentTriage?: () => void;
+  readonly onDeepAudit?: () => void;
 }
 
 export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   detail,
   loading,
+  assessment,
+  superagentModelLabel,
+  auditorModelLabel,
   onClose,
   onControl,
   onMemoryControl,
   onQuickReply,
+  onSuperAgentTriage,
+  onDeepAudit,
 }) => {
   const [memKind, setMemKind] = useState<MemoryKind>('user_note');
   const [memText, setMemText] = useState('');
@@ -63,6 +74,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     evidence,
     reports,
     attentions,
+    audits = [],
     events,
     summaryPacket,
     turnDigest,
@@ -163,12 +175,96 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
           </div>
         )}
 
+        <section className="drawer-status-grid" data-testid="drawer-triage-status">
+          <div className="drawer-status-card">
+            <div className="card-head">
+              <strong style={{ fontSize: 12 }}>🧭 SuperAgent 主控研判</strong>
+              <span className="card-meta mono">{superagentModelLabel ?? 'pro'}</span>
+            </div>
+            <div className="card-meta" style={{ marginTop: 4 }}>
+              {assessment?.triageSummary ||
+                ((turnDigest?.recoveredErrorCount ?? 0) > 0 && !turnDigest?.actionNeeded
+                  ? `已过滤：过程中 ${turnDigest?.recoveredErrorCount} 处中间报错已在后续步骤修复并通过验证，无需人工介入`
+                  : turnDigest?.needsUserAction
+                    ? `待你确认：${turnDigest.actionNeeded}`
+                    : audits[0] && (audits[0].verdict === 'contradiction' || audits[0].verdict === 'failed')
+                      ? 'Auditor 检出异常/矛盾，建议人工核查或退回重跑'
+                      : summaryPacket?.ready && audits.length > 0
+                        ? 'SuperAgent 已初筛无阻断异常，已核对对拍结论'
+                        : '持续跟踪中，汇总包尚未就绪')}
+            </div>
+            {onSuperAgentTriage && (
+              <div className="card-actions" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-compact"
+                  data-testid="drawer-superagent-triage-btn"
+                  onClick={onSuperAgentTriage}
+                >
+                  🧭 交 SuperAgent 大脑先研判
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="drawer-status-card">
+            <div className="card-head">
+              <strong style={{ fontSize: 12 }}>◇ Auditor 独立审核状态</strong>
+              <span className="card-meta mono">{auditorModelLabel ?? 'pro'}</span>
+            </div>
+            <div className="card-meta" style={{ marginTop: 4 }}>
+              {audits.length > 0 ? (
+                <>
+                  <strong>
+                    {audits[0]!.notes.includes('[自动对拍')
+                      ? '已完成方案 A 自动对拍'
+                      : '已完成深度独立审核'}
+                  </strong>
+                  {' · '}
+                  {formatLocalClockTime(audits[0]!.auditedAt)} · 结论 {audits[0]!.verdict} ·{' '}
+                  {audits[0]!.notes}
+                </>
+              ) : summaryPacket?.ready ? (
+                '阶段汇总包已就绪，尚未写入 audits 正式裁决，可立即触发对拍或深度复核。'
+              ) : (
+                `尚未正式审核（门禁拦截）：${
+                  summaryPacket?.blockedReason || '子会话仍在运行或未产出汇总，仅右栏提供实时初检预览。'
+                }`
+              )}
+            </div>
+            <div className="card-actions" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => onControl('reaudit')}
+              >
+                执行对拍审核
+              </button>
+              {onDeepAudit && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  data-testid="drawer-deep-audit-btn"
+                  onClick={onDeepAudit}
+                >
+                  用审核模型深度复核
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
         {turnDigest && (
           <div className="digest-box" style={{ marginTop: 10 }} data-testid="drawer-turn-digest">
             <div>
               <strong>生成了什么：</strong>
               <span>{turnDigest.whatGenerated}</span>
             </div>
+            {(turnDigest.recoveredErrorCount ?? 0) > 0 && !turnDigest.actionNeeded && (
+              <div className="recovered-note">
+                ✓ 执行中 {turnDigest.recoveredErrorCount} 处中间报错已自动修复并通过验证，已过滤不打扰
+              </div>
+            )}
             {turnDigest.actionNeeded && (
               <div className="digest-action">
                 <strong>需你确认：</strong>
@@ -266,13 +362,36 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 
           {/* 右栏：客观轨迹证据 */}
           <section className="drawer-section">
-            <strong style={{ fontSize: 12.5 }}>右栏 · 客观轨迹证据 (transcript.jsonl)</strong>
+            <strong style={{ fontSize: 12.5 }}>右栏 · 正式 Audit 记录与客观轨迹证据</strong>
+            <div style={{ marginTop: 6 }} data-testid="drawer-audit-records">
+              <div style={{ fontWeight: 700, fontSize: 12 }}>
+                正式 Auditor 审核记录 ({audits.length})
+              </div>
+              {audits.length === 0 ? (
+                <div className="card-meta" style={{ marginTop: 3 }}>
+                  尚无持久化审核记录（尚未触发正式 Audit，下方仅作实时轨迹初检参考）。
+                </div>
+              ) : (
+                audits.slice(0, 3).map((a) => (
+                  <div key={a.id} className="audit-record-row">
+                    <div>
+                      <strong>
+                        [{a.notes.includes('[自动对拍') ? '方案 A 自动对拍' : '深度复核'}]
+                      </strong>{' '}
+                      <span className="card-meta mono">{formatLocalClockTime(a.auditedAt)}</span> ·{' '}
+                      <strong>{a.verdict}</strong>
+                    </div>
+                    <div className="card-meta">{a.notes}</div>
+                  </div>
+                ))
+              )}
+            </div>
             {evidence ? (
               <>
-                <div className="card-meta" style={{ marginTop: 4 }}>
-                  建议裁决：<strong>{evidence.suggestedVerdict}</strong> · 步骤 {evidence.totalSteps} ·
-                  命令 {evidence.commands.length} · 改动 {evidence.modifiedFiles.length} · 截断{' '}
-                  {evidence.truncatedStepsCount}
+                <div className="card-meta" style={{ marginTop: 6 }}>
+                  实时轨迹初检预览（非正式审核记录）：<strong>{evidence.suggestedVerdict}</strong> · 步骤{' '}
+                  {evidence.totalSteps} · 命令 {evidence.commands.length} · 改动{' '}
+                  {evidence.modifiedFiles.length} · 截断 {evidence.truncatedStepsCount}
                 </div>
 
                 {evidence.claimRisks.length > 0 && (

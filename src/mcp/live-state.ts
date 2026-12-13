@@ -348,6 +348,7 @@ export function buildLiveState(
                   modifiedFiles: latestAudit!.evidence.modifiedFiles,
                   commands: latestAudit!.evidence.commands,
                   errors: latestAudit!.evidence.errors,
+                  suggestedVerdict: latestAudit!.verdict,
                 }
               : { title: targetDigestConv.title },
           );
@@ -359,6 +360,7 @@ export function buildLiveState(
             needsUserAction: parsed.needsUserAction,
             modifiedFilesCount: auditFreshForTurn ? latestAudit!.evidence.modifiedFiles.length : 0,
             commandsCount: auditFreshForTurn ? latestAudit!.evidence.commands.length : 0,
+            recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: targetDigestConv.lastModifiedTime,
             acknowledged: ackMs >= targetDigestConv.lastModifiedMs,
           };
@@ -630,6 +632,7 @@ export function buildTicketDetail(
               modifiedFiles: evidence.modifiedFiles,
               commands: evidence.commands,
               errors: evidence.errors,
+              suggestedVerdict: audits[0]?.verdict ?? evidence.suggestedVerdict,
             },
           );
           const ackMs = Number(store.getMetaValue(`ack_conv:${primaryConvId}`) ?? 0) || 0;
@@ -641,6 +644,7 @@ export function buildTicketDetail(
             needsUserAction: parsed.needsUserAction,
             modifiedFilesCount: evidence.modifiedFiles.length,
             commandsCount: evidence.commands.length,
+            recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: convSummary?.lastModifiedTime ?? new Date(nowMs).toISOString(),
             acknowledged: Boolean(convSummary && ackMs >= convSummary.lastModifiedMs),
           };
