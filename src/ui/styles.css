@@ -1024,6 +1024,8 @@ select {
 
 /* 空闲项目索引区 */
 .idle-index {
+  position: relative;
+  z-index: 1;
   margin-top: 20px;
   padding-top: 14px;
   border-top: 1px solid var(--line);

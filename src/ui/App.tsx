@@ -1402,12 +1402,10 @@ export const App: React.FC<AppProps> = ({
               {renderOwnerNode()}
               {renderHubNode()}
               <section className="tree-branches">
-                <div>
-                  {renderProjectBranches()}
-                  {renderIdleSection()}
-                </div>
+                {renderProjectBranches()}
                 {renderAuditorBranch()}
               </section>
+              {renderIdleSection()}
             </div>
           </section>
         </main>
