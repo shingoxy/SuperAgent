@@ -5,6 +5,7 @@ import type {
   TicketControlAction,
 } from '../../core/types.js';
 import type { HostCapabilitiesSummary } from '../bridge.js';
+import { formatLocalClockTime } from '../time';
 
 export interface AuditorColumnProps {
   readonly cards: readonly ProjectDeckCard[];
@@ -153,7 +154,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   <span className={`stamp ${meta.cls}`}>{meta.label}</span>
                 </div>
                 <div className="card-meta" style={{ marginTop: 3 }}>
-                  {audit.notes}
+                  {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
                 </div>
               </button>
             </div>

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { MemoryKind, TicketControlAction, TicketDetailPayload } from '../../core/types.js';
 import type { UiMemoryControlInput } from '../bridge.js';
+import { formatLocalClockTime } from '../time';
 
 export interface DetailDrawerProps {
   readonly detail: TicketDetailPayload | null;
@@ -163,7 +164,10 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                 {reports.slice(0, 6).map((r) => (
                   <div key={r.id} className="cmd-row" style={{ fontFamily: 'inherit' }}>
                     <div>
-                      <strong>[{r.kind}]</strong>{' '}
+                      <strong>[{r.kind}]</strong>
+                      <span className="card-meta mono" style={{ marginLeft: 6 }}>
+                        {formatLocalClockTime(r.createdAt)}
+                      </span>{' '}
                       {typeof r.progressPct === 'number' ? `(${r.progressPct}%) ` : ''}
                       {r.summary}
                     </div>
@@ -373,7 +377,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                 <strong style={{ fontSize: 12 }}>近期生命周期事件</strong>
                 {events.slice(0, 6).map((ev) => (
                   <div key={ev.id} className="card-meta">
-                    • {ev.eventType} ({ev.createdAt.slice(11, 19)})
+                    • {ev.eventType} ({formatLocalClockTime(ev.createdAt)})
                   </div>
                 ))}
               </div>

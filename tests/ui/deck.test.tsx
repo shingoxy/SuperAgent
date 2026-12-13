@@ -19,6 +19,7 @@ import type {
   TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
+import { formatLocalClockTime } from '../../src/ui/time';
 import type {
   DeckBridge,
   DeckSurface,
@@ -1101,5 +1102,119 @@ describe('SuperAgent Deck UI', () => {
       action: 'archive',
       memoryId: 'mem_demo_1',
     });
+  });
+
+  it('formats timestamps using computer local timezone, deduplicates feed reports, sorts newest-first, and displays audit verdicts', async () => {
+    const toExpectedLocal = (iso: string): string => {
+      const d = new Date(iso);
+      return [
+        String(d.getHours()).padStart(2, '0'),
+        String(d.getMinutes()).padStart(2, '0'),
+        String(d.getSeconds()).padStart(2, '0'),
+      ].join(':');
+    };
+
+    const isoReport = '2026-12-13T04:00:51.000Z';
+    const isoAudit = '2026-12-13T04:05:10.000Z';
+    const isoEventAudit = '2026-12-13T04:08:00.000Z';
+
+    expect(formatLocalClockTime(isoReport)).toBe(toExpectedLocal(isoReport));
+    expect(formatLocalClockTime('not-a-date')).toBe('--:--:--');
+
+    const baseCard = makeCard('proj_concrete', 'ProjConcrete', 'review', { withAudit: true });
+    const sharedReport: ReportRecord = {
+      ...baseCard.latestReport!,
+      id: 'rpt_shared_1',
+      summary: '离线构建通过，等待审核',
+      createdAt: isoReport,
+    };
+    const concreteAudit: AuditRecord = {
+      ...baseCard.latestAudit!,
+      id: 'aud_concrete_1',
+      verdict: 'pass_offline',
+      notes: '交叉对拍确认通过',
+      auditedAt: isoAudit,
+    };
+
+    const concreteCard: ProjectDeckCard = {
+      ...baseCard,
+      latestReport: sharedReport,
+      latestAudit: concreteAudit,
+    };
+    const dupOutsideCard: ProjectDeckCard = {
+      ...makeCard('outside-of-project', '未归属项目', 'working', { withAudit: false }),
+      project: {
+        id: 'outside-of-project',
+        name: '未归属项目',
+        folderPaths: [],
+        folderUris: [],
+        isSystem: true,
+        isOutsideProject: true,
+      },
+      latestReport: sharedReport,
+    };
+
+    const state: DeckLiveState = {
+      ...makeMockState([dupOutsideCard, concreteCard], 'global'),
+      recentEvents: [
+        {
+          id: 1,
+          conversationId: 'conv_proj_concrete',
+          projectId: 'proj_concrete',
+          eventType: 'report',
+          payload: { reportId: 'rpt_shared_1', summary: '重复事件应过滤' },
+          createdAt: '2026-12-13T04:00:52.000Z',
+        },
+        {
+          id: 2,
+          conversationId: 'conv_other',
+          projectId: 'proj_concrete',
+          eventType: 'audit',
+          payload: {
+            auditId: 'aud_event_extra',
+            verdict: 'pass_with_pending',
+            notes: '待真机上板实测',
+          },
+          createdAt: isoEventAudit,
+        },
+      ],
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const feedRows = [...container.querySelectorAll('[data-testid="report-feed"] .feed-row')];
+    expect(feedRows).toHaveLength(3);
+
+    // 按最新倒序排列：aud_event_extra (04:08) -> aud_concrete_1 (04:05) -> rpt_shared_1 (04:00)
+    expect(feedRows[0]?.textContent).toContain(toExpectedLocal(isoEventAudit));
+    expect(feedRows[0]?.textContent).toContain('◇ 审核裁决 [真机待验] · 待真机上板实测');
+    expect(feedRows[1]?.textContent).toContain(toExpectedLocal(isoAudit));
+    expect(feedRows[1]?.textContent).toContain('◇ 审核裁决 [离线验证通过] · 交叉对拍确认通过');
+    expect(feedRows[2]?.textContent).toContain(toExpectedLocal(isoReport));
+    expect(feedRows[2]?.textContent).toContain('ProjConcrete');
+
+    // 确认共享汇报已去重（只保留具体项目 ProjConcrete，不重复展示未归属项目）
+    const feedText = container.querySelector('[data-testid="report-feed"]')?.textContent ?? '';
+    expect(feedText).not.toContain('未归属项目');
+    expect(feedText).not.toContain('重复事件应过滤');
+
+    // 独立审核列中的已出裁决也显示本机时区时间
+    expect(container.querySelector('[data-testid="auditor-column"]')?.textContent).toContain(
+      toExpectedLocal(isoAudit),
+    );
   });
 });

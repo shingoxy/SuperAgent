@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AuditVerdict,
   DeckLiveState,
   ProjectDeckCard,
   TicketControlAction,
@@ -23,6 +24,7 @@ import { DetailDrawer } from './components/DetailDrawer';
 import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
 import { TaskComposer, type ComposerMode } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
+import { formatLocalClockTime } from './time';
 
 export type FilterKey = 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
 
@@ -48,12 +50,13 @@ function isDeckLiveState(
   return Boolean(raw && Array.isArray(raw.projects) && raw.kpis && typeof raw.kpis === 'object');
 }
 
-function formatClockTime(isoOrMs: string | number | undefined): string {
-  if (!isoOrMs) return '--:--:--';
-  const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
-  if (Number.isNaN(d.getTime())) return '--:--:--';
-  return d.toISOString().slice(11, 19);
-}
+const AUDIT_VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
+  pass_offline: '离线验证通过',
+  pass_with_pending: '真机待验',
+  incomplete: '证据不足',
+  contradiction: '证据矛盾',
+  failed: '验证失败',
+};
 
 interface FeedItem {
   readonly id: string;
@@ -482,21 +485,76 @@ export const App: React.FC<AppProps> = ({
       colorById.set(p.project.id, BRANCH_COLORS[idx % BRANCH_COLORS.length]!);
     });
 
-    const items: FeedItem[] = [];
-    for (const card of liveState.projects) {
-      if (!card.latestReport) continue;
-      items.push({
-        id: `rpt_${card.latestReport.id}`,
-        time: formatClockTime(card.latestReport.createdAt),
-        projectName: card.project.name,
-        color: colorById.get(card.project.id) ?? 'var(--c-blue)',
-        text: `${card.latestReport.kind} · ${card.latestReport.summary}`,
-      });
+    const items: Array<FeedItem & { readonly sortMs: number }> = [];
+    const seenReportIds = new Set<string>();
+    const seenAuditIds = new Set<string>();
+
+    // 具体项目优先于虚拟「未归属项目」，避免同一对话的汇报在底部上报栏重复出现两次
+    const orderedProjects = [...liveState.projects].sort(
+      (a, b) => Number(a.project.isOutsideProject) - Number(b.project.isOutsideProject),
+    );
+
+    for (const card of orderedProjects) {
+      if (card.latestReport && !seenReportIds.has(card.latestReport.id)) {
+        seenReportIds.add(card.latestReport.id);
+        items.push({
+          id: `rpt_${card.latestReport.id}`,
+          time: formatLocalClockTime(card.latestReport.createdAt),
+          sortMs: Date.parse(card.latestReport.createdAt) || 0,
+          projectName: card.project.name,
+          color: colorById.get(card.project.id) ?? 'var(--c-blue)',
+          text: `${card.latestReport.kind} · ${card.latestReport.summary}`,
+        });
+      }
+      if (card.latestAudit && !seenAuditIds.has(card.latestAudit.id)) {
+        seenAuditIds.add(card.latestAudit.id);
+        const verdictLabel =
+          AUDIT_VERDICT_LABELS[card.latestAudit.verdict] ?? card.latestAudit.verdict;
+        items.push({
+          id: `aud_${card.latestAudit.id}`,
+          time: formatLocalClockTime(card.latestAudit.auditedAt),
+          sortMs: Date.parse(card.latestAudit.auditedAt) || 0,
+          projectName: card.project.name,
+          color: 'var(--c-audit)',
+          text: `◇ 审核裁决 [${verdictLabel}] · ${card.latestAudit.notes}`,
+        });
+      }
     }
 
     for (const ev of liveState.recentEvents) {
-      if (items.length >= 4) break;
+      if (
+        ev.eventType === 'report' &&
+        typeof ev.payload.reportId === 'string' &&
+        seenReportIds.has(ev.payload.reportId)
+      ) {
+        continue;
+      }
+      if (
+        ev.eventType === 'audit' &&
+        typeof ev.payload.auditId === 'string' &&
+        seenAuditIds.has(ev.payload.auditId)
+      ) {
+        continue;
+      }
+
       const pName = (ev.projectId && projNameById.get(ev.projectId)) || '控制面';
+      const sortMs = Date.parse(ev.createdAt) || 0;
+      if (ev.eventType === 'audit') {
+        const verdictKey =
+          typeof ev.payload.verdict === 'string' ? (ev.payload.verdict as AuditVerdict) : null;
+        const verdictLabel = verdictKey ? (AUDIT_VERDICT_LABELS[verdictKey] ?? verdictKey) : '完成';
+        const notes = typeof ev.payload.notes === 'string' ? ev.payload.notes.trim() : '';
+        items.push({
+          id: `ev_${ev.id}`,
+          time: formatLocalClockTime(ev.createdAt),
+          sortMs,
+          projectName: pName,
+          color: 'var(--c-audit)',
+          text: `◇ 审核裁决 [${verdictLabel}]${notes ? ` · ${notes}` : ''}`,
+        });
+        continue;
+      }
+
       const payloadSummary =
         typeof ev.payload.summary === 'string'
           ? ev.payload.summary
@@ -505,14 +563,16 @@ export const App: React.FC<AppProps> = ({
             : ev.eventType;
       items.push({
         id: `ev_${ev.id}`,
-        time: formatClockTime(ev.createdAt),
+        time: formatLocalClockTime(ev.createdAt),
+        sortMs,
         projectName: pName,
         color: (ev.projectId && colorById.get(ev.projectId)) ?? 'var(--c-teal)',
         text: payloadSummary,
       });
     }
 
-    return items.slice(0, 4);
+    items.sort((a, b) => b.sortMs - a.sortMs);
+    return items.slice(0, 5).map(({ sortMs: _ignored, ...rest }) => rest);
   }, [liveState]);
 
   const ownerBadgeText = useMemo(() => {
@@ -538,7 +598,7 @@ export const App: React.FC<AppProps> = ({
 
       <div className="tree-controls">
         <time className="tree-clock" title="最近同步时间">
-          {formatClockTime(liveState?.generatedAt)}
+          {formatLocalClockTime(liveState?.generatedAt)}
         </time>
         <select
           className="tree-select"

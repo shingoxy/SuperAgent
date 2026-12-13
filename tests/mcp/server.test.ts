@@ -454,6 +454,15 @@ describe('SuperAgent MCP Server', () => {
 
       await client.callTool({
         name: 'ui_ticket_control',
+        arguments: { action: 'reaudit', ticketId: rpcSc.ticket.id, note: 'UI触发对拍' },
+      });
+      const auditEvents = srv.store
+        .listActivityEvents({ projectId: 'proj-1' })
+        .filter((ev) => ev.eventType === 'audit');
+      expect(auditEvents.some((ev) => ev.payload.notes === 'UI触发对拍')).toBe(true);
+
+      await client.callTool({
+        name: 'ui_ticket_control',
         arguments: { action: 'approve', ticketId: rpcSc.ticket.id },
       });
       expect(srv.store.getTicket(rpcSc.ticket.id)?.stage).toBe('completed');

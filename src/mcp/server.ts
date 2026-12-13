@@ -493,6 +493,7 @@ export function createSuperAgentServer(
         store.insertActivityEvent(convId, ticketId ? store.getTicket(ticketId)?.projectId ?? null : null, 'audit', {
           auditId: auditRecord.id,
           verdict: auditRecord.verdict,
+          notes: auditRecord.notes,
         });
       }
 
@@ -808,6 +809,11 @@ export function createSuperAgentServer(
           verdict: evidence.suggestedVerdict,
           evidence,
           notes: args.note?.trim() || '看板触发重新抽证',
+        });
+        store.insertActivityEvent(convId, ticket?.projectId ?? null, 'audit', {
+          auditId: audit.id,
+          verdict: audit.verdict,
+          notes: audit.notes,
         });
         return {
           content: [{ type: 'text', text: 'reaudited' }],
