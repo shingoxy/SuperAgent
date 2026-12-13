@@ -10,6 +10,7 @@ import {
 } from '../../src/core/state-machine.js';
 import type {
   AuditRecord,
+  ConversationThreadPayload,
   DeckLiveState,
   LiveActionSnapshot,
   ProjectDeckCard,
@@ -297,6 +298,7 @@ function createMockBridge(opts: {
   surfaceHint: DeckSurface;
   state: DeckLiveState;
   detail?: TicketDetailPayload;
+  threadById?: Readonly<Record<string, ConversationThreadPayload>>;
   dispatchTicketImpl?: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
   sendSuperAgentMessageImpl?: (params: UiSendChatInput) => Promise<UiSendChatResult>;
 }) {
@@ -486,11 +488,32 @@ function createMockBridge(opts: {
       },
   );
 
+  const getConversationThread = vi.fn(
+    async (params: { readonly conversationId: string }): Promise<ConversationThreadPayload> => {
+      const hit = opts.threadById?.[params.conversationId];
+      if (hit) return hit;
+      return {
+        conversationId: params.conversationId,
+        title: `会话 ${params.conversationId.slice(0, 8)}`,
+        role: 'superagent',
+        primaryProjectId: null,
+        primaryProjectName: null,
+        linkedProjectIds: [],
+        linkedProjectNames: [],
+        isRunning: false,
+        fileExists: true,
+        messages: [],
+        dispatchLinks: [],
+      };
+    },
+  );
+
   const bridge: DeckBridge = {
     connect: async () => ({ capabilities: opts.capabilities, surfaceHint: opts.surfaceHint }),
     disconnect: () => {},
     getLiveState: async () => ({ ...opts.state, settings: currentSettings }),
     getTicketDetail,
+    getConversationThread,
     controlTicket,
     dispatchTicket,
     sendSuperAgentMessage,
@@ -511,6 +534,7 @@ function createMockBridge(opts: {
     controlMemory,
     controlSettings,
     getTicketDetail,
+    getConversationThread,
   };
 }
 
@@ -1830,5 +1854,160 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('[data-testid="drawer-audit-records"]')?.textContent).toContain(
       '正式 Auditor 审核记录 (1)',
     );
+  });
+
+  it('renders left-right split layout, conversation context dispatch chain, and linked project highlight', async () => {
+    const p1 = makeCard('p1', 'AlphaProject', 'working');
+    const p2 = makeCard('p2', 'BetaProject', 'review');
+    const baseState = makeMockState([p1, p2], 'global');
+    const state: DeckLiveState = {
+      ...baseState,
+      superAgentThreads: [
+        {
+          conversationId: 'conv-sa-main',
+          title: 'SuperAgent 统筹修复',
+          role: 'superagent',
+          primaryProjectId: 'p1',
+          primaryProjectName: 'AlphaProject',
+          linkedProjectIds: ['p1'],
+          linkedProjectNames: ['AlphaProject'],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 4,
+          lastModifiedTime: '2026-12-13T07:00:00Z',
+          lastModifiedMs: 1797145200000,
+          preview: '已派给 AlphaProject',
+          dispatchedCount: 1,
+        },
+        {
+          conversationId: 'conv_p2',
+          title: 'Beta 代码审查',
+          role: 'project',
+          primaryProjectId: 'p2',
+          primaryProjectName: 'BetaProject',
+          linkedProjectIds: ['p2'],
+          linkedProjectNames: ['BetaProject'],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 2,
+          lastModifiedTime: '2026-12-13T06:50:00Z',
+          lastModifiedMs: 1797144600000,
+          preview: 'Beta 已提交审查',
+          dispatchedCount: 0,
+        },
+      ],
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      threadById: {
+        'conv-sa-main': {
+          conversationId: 'conv-sa-main',
+          title: 'SuperAgent 统筹修复',
+          role: 'superagent',
+          primaryProjectId: 'p1',
+          primaryProjectName: 'AlphaProject',
+          linkedProjectIds: ['p1'],
+          linkedProjectNames: ['AlphaProject'],
+          isRunning: false,
+          fileExists: true,
+          messages: [
+            {
+              id: 'u-0',
+              role: 'user',
+              text: '帮我协调修复 AlphaProject 的超时问题',
+              stepIndex: 0,
+              timestamp: '2026-12-13T07:00:00Z',
+            },
+            {
+              id: 'a-1',
+              role: 'assistant',
+              text: '已分析超时原因并派工单给 AlphaProject 执行。',
+              stepIndex: 1,
+              timestamp: '2026-12-13T07:00:05Z',
+            },
+            {
+              id: 'd-2',
+              role: 'dispatch',
+              text: '修复超时重试（目标：AlphaProject）',
+              stepIndex: 2,
+              timestamp: '2026-12-13T07:00:08Z',
+              dispatchLink: {
+                ticketId: 'tkt_alpha_9',
+                projectId: 'p1',
+                projectName: 'AlphaProject',
+                title: '修复超时重试',
+                targetConversationId: 'conv_p1',
+                mode: 'direct_rpc',
+                stepIndex: 2,
+                timestamp: '2026-12-13T07:00:08Z',
+              },
+            },
+          ],
+          dispatchLinks: [],
+        },
+        conv_p2: {
+          conversationId: 'conv_p2',
+          title: 'Beta 代码审查',
+          role: 'project',
+          primaryProjectId: 'p2',
+          primaryProjectName: 'BetaProject',
+          linkedProjectIds: ['p2'],
+          linkedProjectNames: ['BetaProject'],
+          isRunning: false,
+          fileExists: true,
+          messages: [
+            {
+              id: 'u-0',
+              role: 'user',
+              text: '复核 BetaProject 交付说明',
+              stepIndex: 0,
+              timestamp: '2026-12-13T06:50:00Z',
+            },
+          ],
+          dispatchLinks: [],
+        },
+      },
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="deck-split-shell"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="superagent-chat-pane"]')).not.toBeNull();
+    const timeline = container.querySelector('[data-testid="chat-context-timeline"]');
+    expect(timeline?.textContent).toContain('帮我协调修复 AlphaProject 的超时问题');
+    expect(container.querySelector('[data-testid="dispatch-link-card"]')?.textContent).toContain(
+      'tkt_alpha_9',
+    );
+
+    const alphaCard = container.querySelector('[data-node-id="proj-p1"]');
+    const betaCard = container.querySelector('[data-node-id="proj-p2"]');
+    expect(alphaCard?.getAttribute('data-thread-linked')).toBe('true');
+    expect(alphaCard?.querySelector('[data-testid="thread-linked-badge"]')).not.toBeNull();
+    expect(betaCard?.getAttribute('data-thread-linked')).toBe('false');
+
+    const betaThreadBtn = betaCard?.querySelector(
+      '[data-testid="open-project-thread-btn"]',
+    ) as HTMLButtonElement;
+    expect(betaThreadBtn).not.toBeNull();
+    await act(async () => {
+      betaThreadBtn.click();
+    });
+
+    expect(container.querySelector('[data-testid="chat-context-timeline"]')?.textContent).toContain(
+      '复核 BetaProject 交付说明',
+    );
+    expect(betaCard?.getAttribute('data-thread-linked')).toBe('true');
+    expect(alphaCard?.getAttribute('data-thread-linked')).toBe('false');
   });
 });

@@ -6,6 +6,7 @@ import {
   extractAuditEvidence,
   extractLiveActionSnapshot,
   extractTurnDigestFromReply,
+  readConversationThreadMessages,
   readTailSummary,
   readTranscriptIncremental,
   unwrapTranscriptArg,
@@ -432,5 +433,78 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(digest.needsUserAction).toBe(false);
     expect(digest.actionNeeded).toBe('');
     expect(digest.recoveredErrorCount).toBe(20);
+  });
+
+  it('extracts multi-turn conversation messages and dispatch project links cleanly', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T07:00:00Z',
+        content: [
+          '<USER_REQUEST>',
+          '[SuperAgent 自由沟通模式 · 请自主判断用户意图]',
+          '规则：先判断聊天还是派活。',
+          '关联背景项目：DemoApp (projectId=proj-1)',
+          '',
+          '---',
+          '请帮我把 DemoApp 的登录按钮对齐一下',
+          '</USER_REQUEST>',
+        ].join('\n'),
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T07:00:05Z',
+        content: '收到，已拆单派给 DemoApp 执行修复。',
+        tool_calls: [
+          {
+            name: 'mcp_superagent-deck_core_ticket_dispatch',
+            args: {
+              projectId: '"proj-1"',
+              title: '"修复登录按钮对齐"',
+            },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T07:00:08Z',
+        content: JSON.stringify({
+          mode: 'direct_rpc',
+          ticketId: 'tkt_demo_1',
+          projectId: 'proj-1',
+          projectName: 'DemoApp',
+          title: '修复登录按钮对齐',
+          conversationId: 'conv-worker-8888',
+        }),
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const res = readConversationThreadMessages(file, {
+      resolveProjectName: (id) => (id === 'proj-1' ? 'DemoApp' : null),
+    });
+
+    expect(res.fileExists).toBe(true);
+    expect(res.inferredRole).toBe('superagent');
+    expect(res.linkedProjectIds).toEqual(['proj-1']);
+    expect(res.dispatchLinks).toHaveLength(1);
+    expect(res.dispatchLinks[0]).toMatchObject({
+      ticketId: 'tkt_demo_1',
+      projectId: 'proj-1',
+      projectName: 'DemoApp',
+      targetConversationId: 'conv-worker-8888',
+    });
+    expect(res.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'dispatch']);
+    expect(res.messages[0]?.text).toBe('请帮我把 DemoApp 的登录按钮对齐一下');
   });
 });

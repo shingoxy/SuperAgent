@@ -13,7 +13,7 @@
 | :--- | :--- | :--- | :--- |
 | **M0** 工程骨架与运行时验证 | pnpm + TypeScript 严格模式、Node 24 内置 `node:sqlite`、验证 `ConversationService` 派单通路与 LS 发现 | `1e56b9e`、`00758b4`（自动探测 `daemon/hub_*.json` + `SendUserCascadeMessage` 定向投递） | ✅ 已完成 |
 | **M1** 核心账本与只读适配 | `superagent.db` WAL 账本、Windows `file:///...` 解码、`conversation_summaries.db` 只读查询与 `conversations_fts`、增量 `transcript.jsonl` 游标与证据抽取 | `1e56b9e`、`d939a8a`（Schema 升级至 `v3`）、`08e6cd8`（改后未重测校验） | ✅ 已完成 |
-| **M2** 本地 stdio MCP Server | 注册 `ui://superagent-deck/deck.html`、入口工具（`open_deck` / `deck_overview`）、主控与 Worker 协同工具、App-only 零 Token 工具 | `1e56b9e`、`8090d6c`、`d939a8a`、`08e6cd8` 及本轮配置扩展（共注册 **17** 个工具） | ✅ 已完成 |
+| **M2** 本地 stdio MCP Server | 注册 `ui://superagent-deck/deck.html`、入口工具（`open_deck` / `deck_overview`）、主控与 Worker 协同工具、App-only 零 Token 工具 | `1e56b9e`、`8090d6c`、`d939a8a`、`08e6cd8` 及本轮扩展（共注册 **18** 个工具） | ✅ 已完成 |
 | **M3** 轻量生命周期 Hook | 仅挂载低频 `SessionStart` 与 `Stop`，严格 `< 50ms` 预算与 Fail-Open（`exit 0` 输出 `{}`），兜底生成摘要汇报而不阻塞业务对话 | `1e56b9e`、`a333385`（修复 symlink/junction 入口判定） | ✅ 已完成 |
 | **M4** 流光实时指挥台 UI | 自包含单文件 `dist/deck.html`、CSS `@property` 流光动效、亮/暗主题同步、`global` / `aux_pane` / `inline` 三态适配、双栏对照抽屉 | `1e56b9e`、`47c386b`、`b6986c9`（4 层组织汇报树 + SVG 连线）、`9872204`（本机时区与反馈去重） | ✅ 已完成 |
 | **M5** 插件打包、校验与部署 | `plugin-template/`（Agent/Skill/Hook/MCP/SVG 徽标）、`build-plugin.mjs`、`deploy-local.mjs`、`agy plugin validate --strict` | `1e56b9e` ~ `08e6cd8`（每次改动均经严格校验并热重启同步至 `~/.gemini/config/plugins/superagent-deck`） | ✅ 已完成 |
@@ -25,7 +25,7 @@
 | `40ac364` / `8090d6c` | **双模式沟通窗口 + 自由对话意图自判**（`ui_send_message`） | 区分「日常沟通 / 项目背景说明 / 进度询问」与「显式建工单派活」，不强行建单打扰执行层 |
 | `d939a8a` | **长期工程记忆库 + 全机项目/会话冷启动落库**（`project_memories`、`project_memories_fts`、`session_catalog` + 只读导入 `~/.codex/memories_v2/rollout_summaries/`） | 解决新对话“失忆”，支持受控字符预算注入与安全路由（项目级高置信定位，会话级仅唯一命中才复用） |
 | `08e6cd8` | **方案 A：零 Token 确定性自动对拍**（`auto-audit.ts`） | 受管工单到达 `ready`（`worker_report` 或 `Stop Hook` 兜底）后自动抽证并出具裁决，检出改后未重跑矛盾时高亮告警 |
-| 本轮热修（Phase 1 收口补丁） | **普通会话自动对拍/产出提炼 + 记忆首开授权与盘符迁移 + 三角色可选模型**（`settings.ts`、`SettingsPanel.tsx`、`ui_settings_control`） | 无需手动建单即可自动审核普通已完成对话（只读方案归 `info_only`）、卡片直展「生成了什么 / 需你确认」与原地回复；首次打开先授权并自选非 C 盘存储路径；支持为 SuperAgent 大脑 / Worker / Auditor 分别配置可选模型 |
+| 本轮热修（Phase 1 收口补丁） | **普通会话自动对拍/产出提炼 + 记忆首开授权/迁盘 + 三角色模型 + 左右分栏 SuperAgent 对话上下文工作台**（`settings.ts`、`ui_settings_control`、`ui_get_conversation_thread`、`SuperAgentChatPane.tsx`） | 无需建单即可对普通对话自动对拍与过滤过程已修复报错；首次打开授权并可自选存储路径；支持三角色配置；`global` 主视图升级为左侧多轮对话上下文/派活链路工作台 + 右侧项目分支与独立审核双向联动高亮 |
 
 ---
 
@@ -50,23 +50,23 @@
 * **Hook 层 `src/hooks/`**：
   * [lifecycle.ts](../src/hooks/lifecycle.ts)：读取当前激活 `activeDbPath`，低开销处理 `SessionStart` / `Stop`（含普通对话尾读摘要）并严格 `exit 0` 输出 `{}`。
 * **MCP 服务层 `src/mcp/`**：
-  * [server.ts](../src/mcp/server.ts)：按授权状态冷启动记忆同步、`ui://superagent-deck/deck.html` 资源、**17 个 MCP 工具**注册与热切库管理。
+  * [server.ts](../src/mcp/server.ts)：按授权状态冷启动记忆同步、`ui://superagent-deck/deck.html` 资源、**18 个 MCP 工具**注册与热切库管理。
   * [dispatch.ts](../src/mcp/dispatch.ts)：`ticket_dispatch`（`direct_rpc` / `shell_fallback` / `bound`）与 `sendSuperAgentMessage`（支持 `superagent` / `auditor` 模型与长期记忆注入）。
-  * [live-state.ts](../src/mcp/live-state.ts)：聚合全机实时态势、补跑方案 A 自动对拍与 `turnDigest` 产出/确认提炼、组装抽屉详情与记忆/会话列表。
+  * [live-state.ts](../src/mcp/live-state.ts)：聚合全机实时态势、`superAgentThreads` 会话关联列表与按需多轮上下文 `buildConversationThread`、补跑方案 A 自动对拍与 `turnDigest` 产出/确认提炼。
 * **UI 层 `src/ui/`**：
-  * [App.tsx](../src/ui/App.tsx)、[bridge.ts](../src/ui/bridge.ts)、[time.ts](../src/ui/time.ts)（本地 24h 时钟）、[styles.css](../src/ui/styles.css) 与组件（[AuditorColumn.tsx](../src/ui/components/AuditorColumn.tsx)、[DetailDrawer.tsx](../src/ui/components/DetailDrawer.tsx)、[ProjectCard.tsx](../src/ui/components/ProjectCard.tsx)、[SettingsPanel.tsx](../src/ui/components/SettingsPanel.tsx)、[TaskComposer.tsx](../src/ui/components/TaskComposer.tsx)、[TreeConnectors.tsx](../src/ui/components/TreeConnectors.tsx)）。
+  * [App.tsx](../src/ui/App.tsx)、[bridge.ts](../src/ui/bridge.ts)、[time.ts](../src/ui/time.ts)（本地 24h 时钟）、[styles.css](../src/ui/styles.css) 与组件（[SuperAgentChatPane.tsx](../src/ui/components/SuperAgentChatPane.tsx)、[AuditorColumn.tsx](../src/ui/components/AuditorColumn.tsx)、[DetailDrawer.tsx](../src/ui/components/DetailDrawer.tsx)、[ProjectCard.tsx](../src/ui/components/ProjectCard.tsx)、[SettingsPanel.tsx](../src/ui/components/SettingsPanel.tsx)、[TaskComposer.tsx](../src/ui/components/TaskComposer.tsx)、[TreeConnectors.tsx](../src/ui/components/TreeConnectors.tsx)）。
 * **插件模板与脚本**：`plugin-template/`（含 `agents/superagent.md`、`agents/auditor.md`、`skills/superagent/SKILL.md`）及 `scripts/build-bundles.mjs`、`scripts/build-plugin.mjs`、`scripts/deploy-local.mjs`。
 
 ### 2.2 SQLite Schema v3 数据表（11 张表/虚表）
 
 `schema_meta` · `tickets` · `assignments` · `reports` · `attentions` · `audits` · `activity_events` · `transcript_cursors` · `project_memories` · `project_memories_fts`（FTS5） · `session_catalog`
 
-### 2.3 已注册的 17 个 MCP 工具
+### 2.3 已注册的 18 个 MCP 工具
 
 * **模型可见（11 个，`visibility: ["model", "app"]`）**：
   `open_deck` · `deck_overview` · `project_inspect` · `ticket_dispatch` · `ticket_audit_evidence` · `attention_resolve` · `worker_report` · `worker_ask_attention` · `memory_recall` · `memory_save` · `memory_sync`
-* **纯前端零 Token（6 个，`visibility: ["app"]`）**：
-  `ui_get_live_state` · `ui_get_ticket_detail` · `ui_ticket_control` · `ui_send_message` · `ui_memory_control` · `ui_settings_control`
+* **纯前端零 Token（7 个，`visibility: ["app"]`）**：
+  `ui_get_live_state` · `ui_get_ticket_detail` · `ui_ticket_control` · `ui_send_message` · `ui_memory_control` · `ui_settings_control` · `ui_get_conversation_thread`
 
 ---
 
@@ -74,10 +74,10 @@
 
 ### ✅ 已完成离线测试、构建与本机运行态校验
 * **TypeScript 类型检查**：`pnpm typecheck`（`tsconfig.json` + `tsconfig.ui.json`）退出 `0`。
-* **自动化测试套件**：`pnpm test` → **9 个测试文件 / 49 项测试全部通过**（`0` 失败、`0` 跳过），覆盖状态机、Schema v3、FTS5/2-gram 记忆与首开授权/跨盘迁库、Hook 降级与 `Stop` 尾读摘要、增量轨迹与改后未重测/只读方案 `info_only` 对拍、普通已完成对话自动出卡与 `ack` 收口、运行中续派清旧摘要与末轮防误判确认、过程已修复报错过滤与 SuperAgent 研判/Auditor 审核状态直显、并发/已完成子会话区分与摘要归属、图片/附件原生投递、三角色模型路由，以及 UI 授权引导条/设置弹窗/原地快捷回复与本地时区逻辑。
-* **单文件构建与资源体检**：`pnpm run build:plugin` 生成 `dist/mcp-server.mjs`（`1272.5 KB`）、`dist/hook-lifecycle.mjs`（`62.5 KB`）、`dist/deck.html`（`481.0 KB` `< 500 KB`，静态扫描外链资源标签及 CSS `url()` 引用 **`0`**）。
+* **自动化测试套件**：`pnpm test` → **9 个测试文件 / 52 项测试全部通过**（`0` 失败、`0` 跳过），覆盖状态机、Schema v3、FTS5/2-gram 记忆与首开授权/跨盘迁库、Hook 降级与 `Stop` 尾读摘要、增量轨迹与多轮上下文/派单链路提取、普通已完成对话自动出卡与 `ack` 收口、运行中续派清旧摘要与末轮防误判确认、过程已修复报错过滤与 SuperAgent 研判/Auditor 审核状态直显、并发/已完成子会话区分与摘要归属、图片/附件原生投递、三角色模型路由，以及左右分栏工作台、关联项目双向高亮、授权引导条/设置弹窗/原地快捷回复与本地时区逻辑。
+* **单文件构建与资源体检**：`pnpm run build:plugin` 生成 `dist/mcp-server.mjs`（`1289.5 KB`）、`dist/hook-lifecycle.mjs`（`62.5 KB`）、`dist/deck.html`（`492.9 KB` / `504,710` bytes `< 500 KB`，静态扫描外链资源标签及 CSS `url()` 引用 **`0`**）。
 * **官方严格校验与部署**：`agy plugin validate --strict --json ./dist-plugin` 退出 `0`（`findings: []`，`skills: 1 · agents: 2 · hooks: 1 · mcpServers: 1`）；`pnpm run deploy:local` 已同步至本机插件目录。
-* **本机 MCP Server 运行态 RPC**：`RefreshMcpServers` + `GetMcpServerStates` 实测 `superagent-deck_core` 状态为 **`MCP_SERVER_STATUS_READY`**、`error: ""`、注册工具数 **`17`**。
+* **本机 MCP Server 运行态 RPC**：`RefreshMcpServers` + `GetMcpServerStates` 实测 `superagent-deck_core` 状态为 **`MCP_SERVER_STATUS_READY`**、`error: ""`、注册工具数 **`18`**（含 `ui_get_conversation_thread`）。
 
 ### ⏳ 待在 Antigravity App 中人工实机点检项（非阻塞，可在用前或二期顺带确认）
 1. 重开 **`SuperAgent Deck`**，核验顶部时钟与底部 `最新上报 ↑` 已显示本机时区时间、相同 `reportId` 已去重，且 Hub 展示 `🧠 记忆 / 会话` 计数与「同步记忆」按钮。

@@ -28,6 +28,10 @@ export interface TaskComposerProps {
   readonly projects: readonly ProjectDeckCard[];
   readonly selectedProjectId: string;
   readonly onSelectedProjectIdChange: (id: string) => void;
+  readonly selectedConversationId?: string | null;
+  readonly onSelectedConversationIdChange?: (convId: string | null) => void;
+  readonly onConversationSent?: (conversationId: string) => void;
+  readonly embedded?: boolean;
   readonly runtimeEnv: DeckLiveState['runtimeEnv'];
   readonly availableModels?: readonly ModelOption[];
   readonly defaultModels?: RoleModelSettings;
@@ -66,6 +70,10 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   projects,
   selectedProjectId,
   onSelectedProjectIdChange,
+  selectedConversationId,
+  onSelectedConversationIdChange,
+  onConversationSent,
+  embedded = false,
   runtimeEnv,
   availableModels,
   defaultModels,
@@ -166,7 +174,19 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   }, [projects, selectedProjectId]);
 
   useEffect(() => {
+    if (selectedConversationId === undefined) return;
+    setSelectedSessionId((prev) =>
+      selectedConversationId === null && prev === CUSTOM_SESSION_VALUE
+        ? prev
+        : selectedConversationId || NEW_SESSION_VALUE,
+    );
+  }, [selectedConversationId]);
+
+  useEffect(() => {
     if (selectedSessionId === NEW_SESSION_VALUE || selectedSessionId === CUSTOM_SESSION_VALUE) {
+      return;
+    }
+    if (selectedConversationId && selectedSessionId === selectedConversationId) {
       return;
     }
     if (mode === 'chat' && lastChatSession && selectedSessionId === lastChatSession.conversationId) {
@@ -175,7 +195,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     if (!availableSessions.some((s) => s.conversationId === selectedSessionId)) {
       setSelectedSessionId(NEW_SESSION_VALUE);
     }
-  }, [availableSessions, lastChatSession, mode, selectedSessionId]);
+  }, [availableSessions, lastChatSession, mode, selectedConversationId, selectedSessionId]);
 
   useEffect(() => {
     if (modelTouched) return;
@@ -257,6 +277,10 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       if (res.mode === 'created_conversation' && res.conversationId) {
         setLastChatSession({ conversationId: res.conversationId, title: res.title });
         setSelectedSessionId(res.conversationId);
+        onSelectedConversationIdChange?.(res.conversationId);
+      }
+      if (res.conversationId) {
+        onConversationSent?.(res.conversationId);
       }
       if (res.delivered) {
         setPromptText('');
@@ -303,6 +327,9 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       });
       setLastTargetedExisting(Boolean(target.id));
       setLastDispatchResult(result);
+      if (result.conversationId) {
+        onConversationSent?.(result.conversationId);
+      }
       setPromptText('');
       setTitleText('');
       setCustomConvId('');
@@ -411,26 +438,34 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       lastChatSession &&
       !availableSessions.some((s) => s.conversationId === lastChatSession.conversationId),
   );
+  const showExternalSessionOption = Boolean(
+    selectedConversationId &&
+      !availableSessions.some((s) => s.conversationId === selectedConversationId) &&
+      (!showLastChatOption || lastChatSession?.conversationId !== selectedConversationId),
+  );
+  const isBodyOpen = embedded || open;
 
   return (
     <section
-      className="task-composer"
+      className={`task-composer${embedded ? ' is-embedded' : ''}`}
       data-testid="task-composer"
       aria-label="与 SuperAgent 对话 / 安排工作"
     >
-      <div className="composer-head">
-        <div className="composer-title-group">
-          <strong>与 SuperAgent 对话 / 安排工作</strong>
-          <span className={`stamp ${directReady ? 'st-green' : 'st-muted'}`}>
-            {directReady ? '● 直连就绪' : '○ 离线队列'}
-          </span>
+      {!embedded && (
+        <div className="composer-head">
+          <div className="composer-title-group">
+            <strong>与 SuperAgent 对话 / 安排工作</strong>
+            <span className={`stamp ${directReady ? 'st-green' : 'st-muted'}`}>
+              {directReady ? '● 直连就绪' : '○ 离线队列'}
+            </span>
+          </div>
+          <button type="button" className="btn" onClick={onToggleOpen}>
+            {open ? '收起' : '展开沟通窗口'}
+          </button>
         </div>
-        <button type="button" className="btn" onClick={onToggleOpen}>
-          {open ? '收起' : '展开沟通窗口'}
-        </button>
-      </div>
+      )}
 
-      {open && (
+      {isBodyOpen && (
         <div
           className={`composer-body${dragActive ? ' composer-drop-active' : ''}`}
           onDragOver={(e) => {
@@ -522,12 +557,22 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               aria-label="目标会话"
               data-testid="composer-session-select"
               value={selectedSessionId}
-              onChange={(e) => setSelectedSessionId(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSelectedSessionId(nextVal);
+                if (onSelectedConversationIdChange) {
+                  if (nextVal === NEW_SESSION_VALUE) {
+                    onSelectedConversationIdChange(null);
+                  } else if (nextVal !== CUSTOM_SESSION_VALUE) {
+                    onSelectedConversationIdChange(nextVal);
+                  }
+                }
+              }}
             >
               <option value={NEW_SESSION_VALUE}>
                 {mode === 'chat' ? '✨ 新建 SuperAgent 对话' : '✨ 自动新建会话并开始执行'}
               </option>
-              {(showLastChatOption || availableSessions.length > 0) && (
+              {(showLastChatOption || showExternalSessionOption || availableSessions.length > 0) && (
                 <optgroup
                   label={
                     mode === 'chat'
@@ -535,6 +580,11 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                       : '直接派到已有会话（实时推送指令）'
                   }
                 >
+                  {showExternalSessionOption && selectedConversationId && (
+                    <option value={selectedConversationId}>
+                      ↪ 当前会话 ({selectedConversationId.slice(0, 8)})
+                    </option>
+                  )}
                   {showLastChatOption && lastChatSession && (
                     <option value={lastChatSession.conversationId}>
                       ↪ 继续对话：

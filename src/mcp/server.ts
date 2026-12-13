@@ -47,7 +47,7 @@ import type {
   TicketStage,
 } from '../core/types.js';
 import { dispatchTicket, sendSuperAgentMessage } from './dispatch.js';
-import { buildLiveState, buildTicketDetail } from './live-state.js';
+import { buildConversationThread, buildLiveState, buildTicketDetail } from './live-state.js';
 
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
 const MAX_MODEL_TEXT_CHARS = 180_000;
@@ -1395,6 +1395,45 @@ export function createSuperAgentServer(
         return {
           isError: true,
           content: [{ type: 'text', text: `ui_settings_control 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
+  // 19. ui_get_conversation_thread — 纯前端读取多轮对话上下文与派单关联链路（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_get_conversation_thread',
+    {
+      title: '读取对话上下文与派单关联',
+      description: 'App-only 读取指定对话的多轮上下文消息与 SuperAgent 跨项目派单关联链路',
+      inputSchema: {
+        conversationId: z.string().min(1).describe('对话 ID'),
+        maxMessages: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('最多返回消息条数，默认 40'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const thread = buildConversationThread(store, paths, args.conversationId.trim(), {
+          maxMessages: args.maxMessages,
+        });
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: thread as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_get_conversation_thread 失败: ${message}` }],
         };
       }
     },

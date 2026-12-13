@@ -229,6 +229,7 @@ describe('SuperAgent MCP Server', () => {
           'ui_send_message',
           'ui_memory_control',
           'ui_settings_control',
+          'ui_get_conversation_thread',
         ].sort(),
       );
 
@@ -249,6 +250,7 @@ describe('SuperAgent MCP Server', () => {
         'ui_send_message',
         'ui_memory_control',
         'ui_settings_control',
+        'ui_get_conversation_thread',
       ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
@@ -1599,6 +1601,144 @@ describe('SuperAgent MCP Server', () => {
       expect(projDone.attentionAssessment.reasonLabel).toBe('已完成 · 已初筛');
       expect(projDone.attentionAssessment.auditStage).toBe('auto_audited');
       expect(projDone.attentionAssessment.triageSummary).toMatch(/已初筛|已过滤/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('lists superAgentThreads with dispatch links and serves ui_get_conversation_thread', async () => {
+    const fx = createTestFixtureEnv();
+    const saConvId = 'conv-sa-thread-1';
+    const workerConvId = 'conv-worker-9999';
+    const tsIso = new Date().toISOString();
+
+    const saTxDir = path.join(fx.brainDir, saConvId, '.system_generated', 'logs');
+    fs.mkdirSync(saTxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(saTxDir, 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: tsIso,
+          content: '<USER_REQUEST>\n[SuperAgent 自由沟通模式 · 请自主判断用户意图]\n\n---\n排查 DemoProject 构建失败\n</USER_REQUEST>',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: tsIso,
+          content: '已派发工单给 DemoProject 排查构建问题。',
+          tool_calls: [
+            {
+              name: 'mcp_superagent-deck_core_ticket_dispatch',
+              args: { projectId: '"proj-1"', title: '"排查构建失败"' },
+            },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: tsIso,
+          content: JSON.stringify({
+            ticketId: 'tkt_bld_1',
+            projectId: 'proj-1',
+            projectName: 'DemoProject',
+            title: '排查构建失败',
+            conversationId: workerConvId,
+          }),
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+      )
+      .run(
+        saConvId,
+        'SuperAgent 构建协调',
+        '已派发工单',
+        4,
+        tsIso,
+        '[]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'antigravity',
+        'outside-of-project',
+        'SuperAgent',
+        tsIso,
+      );
+    sumDb.close();
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+    srv.store.insertActivityEvent(saConvId, null, 'chat', {
+      mode: 'created_conversation',
+      title: 'SuperAgent 构建协调',
+      delivered: true,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const liveRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const threads = (
+        liveRes.structuredContent as {
+          superAgentThreads?: Array<{
+            conversationId: string;
+            role: string;
+            linkedProjectIds: string[];
+            dispatchedCount: number;
+          }>;
+        }
+      ).superAgentThreads ?? [];
+      const saThread = threads.find((t) => t.conversationId === saConvId);
+      expect(saThread).toBeDefined();
+      expect(saThread?.role).toBe('superagent');
+      expect(saThread?.linkedProjectIds).toContain('proj-1');
+      expect(saThread?.dispatchedCount).toBe(1);
+
+      const threadRes = await client.callTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { conversationId: saConvId },
+      });
+      const payload = threadRes.structuredContent as {
+        conversationId: string;
+        role: string;
+        linkedProjectIds: string[];
+        messages: Array<{ role: string; text: string }>;
+        dispatchLinks: Array<{ projectId: string; ticketId: string }>;
+      };
+      expect(payload.conversationId).toBe(saConvId);
+      expect(payload.role).toBe('superagent');
+      expect(payload.linkedProjectIds).toEqual(['proj-1']);
+      expect(payload.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'dispatch']);
+      expect(payload.messages[0]?.text).toBe('排查 DemoProject 构建失败');
+      expect(payload.dispatchLinks[0]).toMatchObject({
+        projectId: 'proj-1',
+        ticketId: 'tkt_bld_1',
+      });
     } finally {
       await client.close();
       await srv.close();

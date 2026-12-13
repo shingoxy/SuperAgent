@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AuditVerdict,
+  ConversationThreadPayload,
   DeckLiveState,
   MessageAttachmentInput,
   ProjectDeckCard,
@@ -26,6 +27,7 @@ import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
 import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
+import { SuperAgentChatPane } from './components/SuperAgentChatPane';
 import { TaskComposer, type ComposerMode } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 import { formatLocalClockTime } from './time';
@@ -104,25 +106,57 @@ export const App: React.FC<AppProps> = ({
   const [syncingMemory, setSyncingMemory] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeThread, setActiveThread] = useState<ConversationThreadPayload | null>(null);
+  const [threadLoading, setThreadLoading] = useState(false);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
   surfaceRef.current = surface;
+  const activeThreadIdRef = useRef<string | null>(activeThreadId);
+  activeThreadIdRef.current = activeThreadId;
+  const userClearedThreadRef = useRef(false);
+  const activeThreadReqRef = useRef(0);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const refreshLiveState = useCallback(async (hint?: DeckSurface) => {
+  const loadConversationThread = useCallback(async (conversationId: string, silent = false) => {
     const bridge = bridgeRef.current;
-    if (!bridge) return;
+    if (!bridge || !conversationId) return;
+    const reqId = (activeThreadReqRef.current += 1);
+    if (!silent) setThreadLoading(true);
     try {
-      const next = await bridge.getLiveState(hint ?? surfaceRef.current);
-      setLiveState(next);
-      setPulseNonce((n) => n + 1);
-      setErrorMsg(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const payload = await bridge.getConversationThread({ conversationId, maxMessages: 40 });
+      if (activeThreadReqRef.current === reqId && activeThreadIdRef.current === conversationId) {
+        setActiveThread(payload);
+      }
+    } catch {
+      // 上下文查询异常时保留既有展示，待下次同步重试
+    } finally {
+      if (!silent && activeThreadReqRef.current === reqId) {
+        setThreadLoading(false);
+      }
     }
   }, []);
+
+  const refreshLiveState = useCallback(
+    async (hint?: DeckSurface) => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      try {
+        const next = await bridge.getLiveState(hint ?? surfaceRef.current);
+        setLiveState(next);
+        setPulseNonce((n) => n + 1);
+        setErrorMsg(null);
+        if (surfaceRef.current === 'global' && activeThreadIdRef.current) {
+          void loadConversationThread(activeThreadIdRef.current, true);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [loadConversationThread],
+  );
 
   useEffect(() => {
     let active = true;
@@ -218,6 +252,19 @@ export const App: React.FC<AppProps> = ({
     }, refreshSec * 1000);
     return () => window.clearInterval(timer);
   }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, refreshSec, refreshLiveState]);
+
+  useEffect(() => {
+    if (surface !== 'global' || activeThreadId !== null || userClearedThreadRef.current) return;
+    const threads = liveState?.superAgentThreads ?? [];
+    if (threads.length === 0) return;
+    const preferred = threads.find((t) => t.role === 'superagent') ?? threads[0]!;
+    setActiveThreadId(preferred.conversationId);
+  }, [activeThreadId, liveState?.superAgentThreads, surface]);
+
+  useEffect(() => {
+    if (surface !== 'global' || !activeThreadId || !capabilities.canCallTools) return;
+    void loadConversationThread(activeThreadId, false);
+  }, [activeThreadId, capabilities.canCallTools, loadConversationThread, surface]);
 
   const handleSelectCard = useCallback(async (card: ProjectDeckCard, overrideConvId?: string) => {
     const bridge = bridgeRef.current;
@@ -461,6 +508,10 @@ export const App: React.FC<AppProps> = ({
           } 调用 ticket_audit_evidence 核对 transcript 轨迹证据、命令退出码、修改文件与矛盾风险，并给出清晰复核裁决。`,
         });
         await refreshLiveState();
+        if (res.delivered && res.conversationId) {
+          userClearedThreadRef.current = false;
+          setActiveThreadId(res.conversationId);
+        }
         setNoticeMsg(
           res.delivered
             ? `已按模型 ${auditorModel} 拉起独立审核会话 (${res.conversationId?.slice(0, 8) ?? ''})`
@@ -492,6 +543,10 @@ export const App: React.FC<AppProps> = ({
           } 进行全面研判与处理：调用 project_inspect / ticket_audit_evidence 核对最新进展、客观证据与已完成内容，自行消化过程已修复的报错，仅提炼真正需要用户确认或拍板的精简结论反馈。`,
         });
         await refreshLiveState();
+        if (res.delivered && res.conversationId) {
+          userClearedThreadRef.current = false;
+          setActiveThreadId(res.conversationId);
+        }
         setNoticeMsg(
           res.delivered
             ? `✓ 已交由 SuperAgent 大脑 (${superModel}) 启动研判 (${res.conversationId?.slice(0, 8) ?? ''})`
@@ -575,6 +630,57 @@ export const App: React.FC<AppProps> = ({
 
     return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle };
   }, [liveState, filter, idleSearch]);
+
+  const handleFocusThread = useCallback(
+    (conversationId: string) => {
+      if (!conversationId) return;
+      userClearedThreadRef.current = false;
+      setActiveThreadId(conversationId);
+      setComposerMode('chat');
+      const matched = liveState?.superAgentThreads?.find((t) => t.conversationId === conversationId);
+      if (matched?.primaryProjectId) {
+        setComposerTargetId(matched.primaryProjectId);
+      }
+      void loadConversationThread(conversationId, false);
+    },
+    [liveState?.superAgentThreads, loadConversationThread],
+  );
+
+  const handleFocusLinkedProject = useCallback(
+    (projectId: string) => {
+      if (!projectId) return;
+      setFilter('all');
+      if (idleCards.some((c) => c.project.id === projectId)) {
+        setShowIdle(true);
+      }
+      setSelectedCardKey(projectId);
+      window.setTimeout(() => {
+        const el = treeRef.current?.querySelector(`[data-node-id="proj-${projectId}"]`);
+        el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }, 30);
+    },
+    [idleCards],
+  );
+
+  const { linkedProjectIdSet, linkedThreadTitle } = useMemo(() => {
+    const ids = new Set<string>();
+    const summary = activeThreadId
+      ? liveState?.superAgentThreads?.find((t) => t.conversationId === activeThreadId)
+      : undefined;
+    if (summary) {
+      for (const pid of summary.linkedProjectIds) ids.add(pid);
+    }
+    if (activeThread && activeThread.conversationId === activeThreadId) {
+      for (const pid of activeThread.linkedProjectIds) ids.add(pid);
+    }
+    return {
+      linkedProjectIdSet: ids,
+      linkedThreadTitle:
+        activeThread && activeThread.conversationId === activeThreadId
+          ? activeThread.title
+          : summary?.title,
+    };
+  }, [activeThread, activeThreadId, liveState?.superAgentThreads]);
 
   const selectedDetailCard = useMemo(() => {
     if (!detail || !liveState) return null;
@@ -841,6 +947,44 @@ export const App: React.FC<AppProps> = ({
     </section>
   );
 
+  const renderTaskComposer = (embedded: boolean) => (
+    <TaskComposer
+      mode={composerMode}
+      onModeChange={setComposerMode}
+      projects={liveState?.projects ?? []}
+      selectedProjectId={composerTargetId}
+      onSelectedProjectIdChange={setComposerTargetId}
+      selectedConversationId={embedded ? (composerMode === 'chat' ? activeThreadId : null) : undefined}
+      onSelectedConversationIdChange={
+        embedded && composerMode === 'chat'
+          ? (convId) => {
+              userClearedThreadRef.current = convId === null;
+              setActiveThreadId(convId);
+              if (!convId) setActiveThread(null);
+            }
+          : undefined
+      }
+      onConversationSent={(convId) => {
+        userClearedThreadRef.current = false;
+        setActiveThreadId(convId);
+        if (surfaceRef.current === 'global') {
+          void loadConversationThread(convId, false);
+        }
+      }}
+      embedded={embedded}
+      runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
+      availableModels={liveState?.availableModels}
+      defaultModels={liveState?.settings?.models}
+      capabilities={capabilities}
+      open={composerOpen}
+      onToggleOpen={() => setComposerOpen((prev) => !prev)}
+      onSendSuperAgentChat={handleSendSuperAgentChat}
+      onDispatch={handleDispatch}
+      onSendToChat={handleSendMessage}
+      textareaRef={composerInputRef}
+    />
+  );
+
   const renderHubNode = () => (
     <section
       className="tree-hub"
@@ -890,7 +1034,7 @@ export const App: React.FC<AppProps> = ({
         </div>
       </div>
 
-      {noticeMsg && (
+      {surface === 'aux_pane' && noticeMsg && (
         <div className="notice-banner" data-testid="deck-notice-banner" role="status">
           <span>{noticeMsg}</span>
           <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
@@ -899,7 +1043,7 @@ export const App: React.FC<AppProps> = ({
         </div>
       )}
 
-      {surface !== 'inline' && liveState?.settings?.memoryConsent === 'pending' && (
+      {surface === 'aux_pane' && liveState?.settings?.memoryConsent === 'pending' && (
         <MemoryConsentBanner
           settings={liveState.settings}
           busy={settingsBusy}
@@ -951,25 +1095,7 @@ export const App: React.FC<AppProps> = ({
         </div>
       )}
 
-      {surface !== 'inline' && (
-        <TaskComposer
-          mode={composerMode}
-          onModeChange={setComposerMode}
-          projects={liveState?.projects ?? []}
-          selectedProjectId={composerTargetId}
-          onSelectedProjectIdChange={setComposerTargetId}
-          runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
-          availableModels={liveState?.availableModels}
-          defaultModels={liveState?.settings?.models}
-          capabilities={capabilities}
-          open={composerOpen}
-          onToggleOpen={() => setComposerOpen((prev) => !prev)}
-          onSendSuperAgentChat={handleSendSuperAgentChat}
-          onDispatch={handleDispatch}
-          onSendToChat={handleSendMessage}
-          textareaRef={composerInputRef}
-        />
-      )}
+      {surface === 'aux_pane' && renderTaskComposer(false)}
 
       {brief && brief.actionItems.length > 0 && surface !== 'inline' && (
         <div className="highlight-strip" data-testid="superagent-highlight-strip">
@@ -1066,6 +1192,9 @@ export const App: React.FC<AppProps> = ({
                 capabilities={capabilities}
                 selected={selectedCardKey === card.project.id}
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+                threadLinked={linkedProjectIdSet.has(card.project.id)}
+                linkedThreadTitle={linkedThreadTitle}
+                onFocusThread={handleFocusThread}
                 onQuickAssign={handleQuickAssign}
                 onQuickReply={handleQuickReply}
                 onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
@@ -1119,6 +1248,9 @@ export const App: React.FC<AppProps> = ({
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+            threadLinked={linkedProjectIdSet.has(card.project.id)}
+            linkedThreadTitle={linkedThreadTitle}
+            onFocusThread={handleFocusThread}
             onQuickAssign={handleQuickAssign}
             onQuickReply={handleQuickReply}
             onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
@@ -1186,43 +1318,89 @@ export const App: React.FC<AppProps> = ({
         </div>
       )}
 
-      <main className="tree-canvas">
-        <div className="tree-stage" ref={treeRef}>
-          {surface === 'global' && (
-            <TreeConnectors
-              containerRef={treeRef}
-              edges={treeEdges}
-              pulseNonce={pulseNonce}
-              paused={isHidden || isPaused}
-            />
-          )}
-
-          {renderOwnerNode()}
-          {renderHubNode()}
-
-          {surface === 'aux_pane' ? (
-            <>
-              <div className="aux-tabs">
-                <button
-                  type="button"
-                  className={`btn${auxTab === 'workers' ? ' btn-primary' : ''}`}
-                  onClick={() => setAuxTab('workers')}
-                >
-                  项目部门 ({activeCards.length})
-                </button>
-                <button
-                  type="button"
-                  className={`btn${auxTab === 'auditor' ? ' btn-emerald' : ''}`}
-                  onClick={() => setAuxTab('auditor')}
-                >
-                  独立审核部 ({kpis?.auditPending ?? 0})
+      {surface === 'aux_pane' ? (
+        <main className="tree-canvas">
+          <div className="tree-stage" ref={treeRef}>
+            {renderOwnerNode()}
+            {renderHubNode()}
+            <div className="aux-tabs">
+              <button
+                type="button"
+                className={`btn${auxTab === 'workers' ? ' btn-primary' : ''}`}
+                onClick={() => setAuxTab('workers')}
+              >
+                项目部门 ({activeCards.length})
+              </button>
+              <button
+                type="button"
+                className={`btn${auxTab === 'auditor' ? ' btn-emerald' : ''}`}
+                onClick={() => setAuxTab('auditor')}
+              >
+                独立审核部 ({kpis?.auditPending ?? 0})
+              </button>
+            </div>
+            {auxTab === 'workers' ? renderProjectBranches() : renderAuditorBranch()}
+            {auxTab === 'workers' && renderIdleSection()}
+          </div>
+        </main>
+      ) : (
+        <main className="deck-split-shell" data-testid="deck-split-shell">
+          <section className="deck-left-col" aria-label="SuperAgent 对话工作台">
+            {noticeMsg && (
+              <div className="notice-banner" data-testid="deck-notice-banner" role="status">
+                <span>{noticeMsg}</span>
+                <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
+                  知道了
                 </button>
               </div>
-              {auxTab === 'workers' ? renderProjectBranches() : renderAuditorBranch()}
-              {auxTab === 'workers' && renderIdleSection()}
-            </>
-          ) : (
-            <>
+            )}
+            {liveState?.settings?.memoryConsent === 'pending' && (
+              <MemoryConsentBanner
+                settings={liveState.settings}
+                busy={settingsBusy}
+                onSubmit={handleSettingsControl}
+              />
+            )}
+            <SuperAgentChatPane
+              threads={liveState?.superAgentThreads ?? []}
+              activeThreadId={activeThreadId}
+              activeThread={activeThread}
+              threadLoading={threadLoading}
+              onSelectThread={(convId) => {
+                userClearedThreadRef.current = convId === null;
+                setActiveThreadId(convId);
+                if (convId) {
+                  const matched = liveState?.superAgentThreads?.find(
+                    (t) => t.conversationId === convId,
+                  );
+                  if (matched?.primaryProjectId) {
+                    setComposerTargetId(matched.primaryProjectId);
+                  }
+                }
+              }}
+              onNewThread={() => {
+                userClearedThreadRef.current = true;
+                setActiveThreadId(null);
+                setActiveThread(null);
+                setComposerMode('chat');
+                setComposerTargetId('__superagent__');
+                window.setTimeout(() => composerInputRef.current?.focus(), 0);
+              }}
+              onSelectLinkedProject={handleFocusLinkedProject}
+              composer={renderTaskComposer(true)}
+            />
+          </section>
+
+          <section className="deck-right-col tree-canvas" aria-label="右侧项目与审核全景">
+            <div className="tree-stage" ref={treeRef}>
+              <TreeConnectors
+                containerRef={treeRef}
+                edges={treeEdges}
+                pulseNonce={pulseNonce}
+                paused={isHidden || isPaused}
+              />
+              {renderOwnerNode()}
+              {renderHubNode()}
               <section className="tree-branches">
                 <div>
                   {renderProjectBranches()}
@@ -1230,10 +1408,10 @@ export const App: React.FC<AppProps> = ({
                 </div>
                 {renderAuditorBranch()}
               </section>
-            </>
-          )}
-        </div>
-      </main>
+            </div>
+          </section>
+        </main>
+      )}
 
       <footer className="tree-footer" data-testid="report-feed">
         <strong>最新上报 ↑</strong>

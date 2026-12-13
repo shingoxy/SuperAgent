@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
 import type {
+  ConversationThreadPayload,
   DeckLiveState,
   DeckUserSettings,
   MemoryKind,
@@ -129,6 +130,10 @@ export interface DeckBridge {
     readonly conversationId?: string;
     readonly projectId?: string;
   }): Promise<TicketDetailPayload>;
+  getConversationThread(params: {
+    readonly conversationId: string;
+    readonly maxMessages?: number;
+  }): Promise<ConversationThreadPayload>;
   controlTicket(params: {
     readonly action: TicketControlAction;
     readonly ticketId?: string;
@@ -253,6 +258,17 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error('ui_get_ticket_detail 返回异常');
       }
       return res.structuredContent as unknown as TicketDetailPayload;
+    },
+
+    async getConversationThread(params): Promise<ConversationThreadPayload> {
+      const res = await app.callServerTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        throw new Error('ui_get_conversation_thread 返回异常');
+      }
+      return res.structuredContent as unknown as ConversationThreadPayload;
     },
 
     async controlTicket(params): Promise<Record<string, unknown>> {

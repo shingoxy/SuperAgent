@@ -457,6 +457,57 @@ export interface DeckKpis {
   readonly reportOverdue: number;
 }
 
+export interface ConversationDispatchLink {
+  readonly ticketId: string | null;
+  readonly projectId: string | null;
+  readonly projectName: string | null;
+  readonly title: string;
+  readonly targetConversationId: string | null;
+  readonly mode: string | null;
+  readonly stepIndex: number;
+  readonly timestamp: string | null;
+}
+
+export interface ConversationThreadSummary {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly role: 'superagent' | 'auditor' | 'project';
+  readonly primaryProjectId: string | null;
+  readonly primaryProjectName: string | null;
+  readonly linkedProjectIds: readonly string[];
+  readonly linkedProjectNames: readonly string[];
+  readonly status: string;
+  readonly isRunning: boolean;
+  readonly stepCount: number;
+  readonly lastModifiedTime: string;
+  readonly lastModifiedMs: number;
+  readonly preview: string;
+  readonly dispatchedCount: number;
+}
+
+export interface ConversationMessageItem {
+  readonly id: string;
+  readonly role: 'user' | 'assistant' | 'dispatch';
+  readonly text: string;
+  readonly stepIndex: number;
+  readonly timestamp: string | null;
+  readonly dispatchLink?: ConversationDispatchLink;
+}
+
+export interface ConversationThreadPayload {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly role: 'superagent' | 'auditor' | 'project';
+  readonly primaryProjectId: string | null;
+  readonly primaryProjectName: string | null;
+  readonly linkedProjectIds: readonly string[];
+  readonly linkedProjectNames: readonly string[];
+  readonly isRunning: boolean;
+  readonly fileExists: boolean;
+  readonly messages: readonly ConversationMessageItem[];
+  readonly dispatchLinks: readonly ConversationDispatchLink[];
+}
+
 export interface DeckLiveState {
   readonly generatedAt: string;
   readonly viewHint?: 'global' | 'aux_pane' | 'inline';
@@ -472,6 +523,7 @@ export interface DeckLiveState {
   readonly attentionQueue: readonly AttentionRecord[];
   readonly projects: readonly ProjectDeckCard[];
   readonly recentEvents: readonly ActivityEventRecord[];
+  readonly superAgentThreads?: readonly ConversationThreadSummary[];
 }
 
 export interface ProjectMemoryRecord {

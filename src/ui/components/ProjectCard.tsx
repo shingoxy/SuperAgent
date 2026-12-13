@@ -23,6 +23,9 @@ export interface ProjectCardProps {
   readonly selected: boolean;
   readonly compact?: boolean;
   readonly branchColor?: string;
+  readonly threadLinked?: boolean;
+  readonly linkedThreadTitle?: string;
+  readonly onFocusThread?: (conversationId: string) => void;
   readonly onQuickAssign?: (projectId: string) => void;
   readonly onSuperAgentTriage?: (card: ProjectDeckCard) => void;
   readonly onQuickReply?: (
@@ -333,6 +336,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   selected,
   compact = false,
   branchColor,
+  threadLinked = false,
+  linkedThreadTitle,
+  onFocusThread,
   onQuickAssign,
   onSuperAgentTriage,
   onQuickReply,
@@ -396,6 +402,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   };
 
   const primaryConv = card.activeConversations[0] ?? card.recentConversations[0] ?? null;
+  const primaryConvId =
+    primaryConv?.conversationId ??
+    turnDigest?.conversationId ??
+    card.latestReport?.conversationId ??
+    card.liveSnapshots[0]?.conversationId ??
+    null;
   const fxClass = `fx-${status}`;
   const doneSteps = countDoneSteps(card);
   const workers = compact ? [] : extractProjectWorkers(card);
@@ -445,11 +457,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
       <article
         className={`branch-project ${fxClass}${issueCls}${decisionCls}${highlightCls}${
           selected ? ' is-selected' : ''
-        }`}
+        }${threadLinked ? ' is-thread-linked' : ''}`}
         data-node-id={`proj-${project.id}`}
         data-project-id={project.id}
         data-status={status}
         data-highlighted={attentionAssessment.highlighted ? 'true' : 'false'}
+        data-thread-linked={threadLinked ? 'true' : 'false'}
       >
         <div className="branch-title-row">
           <strong className="branch-name">
@@ -460,6 +473,16 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             <small className="card-meta">
               {progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
             </small>
+            {!compact && onFocusThread && primaryConvId && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                data-testid="open-project-thread-btn"
+                onClick={() => onFocusThread(primaryConvId)}
+              >
+                💬 看上下文
+              </button>
+            )}
             {!compact && onQuickAssign && (
               <button
                 type="button"
@@ -471,6 +494,16 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             )}
           </div>
         </div>
+
+        {threadLinked && (
+          <div
+            className="thread-link-badge"
+            data-testid="thread-linked-badge"
+            title={linkedThreadTitle}
+          >
+            🔗 关联当前对话{linkedThreadTitle ? `：${linkedThreadTitle}` : ''}
+          </div>
+        )}
 
         <div className="branch-meta">
           {heartbeatOverdue ? '汇报逾期' : STATUS_LABELS[status]} ·{' '}

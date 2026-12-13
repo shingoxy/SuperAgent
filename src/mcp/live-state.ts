@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import {
   getConversationSummary,
   listConversationSummaries,
@@ -25,14 +26,19 @@ import {
   extractAuditEvidence,
   extractLiveActionSnapshot,
   extractTurnDigestFromReply,
+  readConversationThreadMessages,
   readTranscriptIncremental,
+  type ReadConversationThreadResult,
 } from '../core/transcript.js';
 import type {
+  ActivityEventRecord,
   AssignmentRecord,
   AttentionRecord,
   AuditEvidence,
   AuditRecord,
   ConversationSummary,
+  ConversationThreadPayload,
+  ConversationThreadSummary,
   DeckLiveState,
   DeckUserSettings,
   LiveActionSnapshot,
@@ -62,6 +68,205 @@ export interface TicketDetailQuery {
 }
 
 const RECENT_TAIL_WINDOW_MS = 30 * 60 * 1000;
+const MAX_THREAD_CACHE_SIZE = 64;
+
+const threadParseCache = new Map<
+  string,
+  { readonly size: number; readonly mtimeMs: number; readonly result: ReadConversationThreadResult }
+>();
+
+function readThreadCached(
+  txPath: string,
+  resolveProjectName: (projectId: string) => string | null,
+): ReadConversationThreadResult {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(txPath);
+  } catch {
+    threadParseCache.delete(txPath);
+    return {
+      fileExists: false,
+      messages: [],
+      dispatchLinks: [],
+      linkedProjectIds: [],
+      inferredRole: null,
+    };
+  }
+  const cached = threadParseCache.get(txPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.result;
+  }
+  const result = readConversationThreadMessages(txPath, {
+    maxMessages: 40,
+    resolveProjectName,
+  });
+  if (threadParseCache.size >= MAX_THREAD_CACHE_SIZE) {
+    const oldestKey = threadParseCache.keys().next().value;
+    if (oldestKey) threadParseCache.delete(oldestKey);
+  }
+  threadParseCache.set(txPath, {
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    result,
+  });
+  return result;
+}
+
+function buildSuperAgentThreads(
+  paths: ResolvedPaths,
+  projectMap: ReadonlyMap<string, ProjectInfo>,
+  activeConvs: readonly ConversationSummary[],
+  recentConvs: readonly ConversationSummary[],
+  allEvents: readonly ActivityEventRecord[],
+): readonly ConversationThreadSummary[] {
+  const resolveName = (projectId: string): string | null =>
+    projectMap.get(projectId)?.name ?? null;
+
+  const convById = new Map<string, ConversationSummary>();
+  for (const c of recentConvs) convById.set(c.conversationId, c);
+  for (const c of activeConvs) convById.set(c.conversationId, c);
+
+  const chatEventsByConv = new Map<string, ActivityEventRecord[]>();
+  const dispatchEventsByConv = new Map<string, ActivityEventRecord[]>();
+  for (const ev of allEvents) {
+    if (!ev.conversationId) continue;
+    if (ev.eventType === 'chat') {
+      const list = chatEventsByConv.get(ev.conversationId) ?? [];
+      list.push(ev);
+      chatEventsByConv.set(ev.conversationId, list);
+    } else if (ev.eventType === 'dispatch') {
+      const list = dispatchEventsByConv.get(ev.conversationId) ?? [];
+      list.push(ev);
+      dispatchEventsByConv.set(ev.conversationId, list);
+    }
+  }
+
+  const candidateIds: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (id: string): void => {
+    const clean = id.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    candidateIds.push(clean);
+  };
+
+  for (const convId of chatEventsByConv.keys()) {
+    pushCandidate(convId);
+  }
+  for (const c of activeConvs) {
+    if (c.nestingDepth === 0 || c.projectId === 'outside-of-project') {
+      pushCandidate(c.conversationId);
+    }
+  }
+  for (const c of recentConvs) {
+    if (c.projectId === 'outside-of-project') {
+      pushCandidate(c.conversationId);
+    }
+  }
+  for (const c of recentConvs) {
+    if (candidateIds.length >= 24) break;
+    if (c.nestingDepth === 0) {
+      pushCandidate(c.conversationId);
+    }
+  }
+
+  const summaries: ConversationThreadSummary[] = [];
+  for (const convId of candidateIds) {
+    const conv = convById.get(convId) ?? getConversationSummary(paths.summariesDbPath, convId);
+    const chatEvs = chatEventsByConv.get(convId) ?? [];
+    const dispatchEvs = dispatchEventsByConv.get(convId) ?? [];
+    if (!conv && chatEvs.length === 0) continue;
+
+    const txPath = getTranscriptPath(paths.brainDir, convId);
+    const parsed = readThreadCached(txPath, resolveName);
+
+    const chatTitle = chatEvs
+      .map((e) => (typeof e.payload.title === 'string' ? e.payload.title.trim() : ''))
+      .find(Boolean);
+    const title = conv?.title || chatTitle || `会话 ${convId.slice(0, 8)}`;
+
+    let role: 'superagent' | 'auditor' | 'project' = 'project';
+    if (
+      parsed.inferredRole === 'auditor' ||
+      title.includes('深度审核') ||
+      chatEvs.some((e) => e.payload.role === 'auditor')
+    ) {
+      role = 'auditor';
+    } else if (
+      parsed.inferredRole === 'superagent' ||
+      chatEvs.length > 0 ||
+      conv?.projectId === 'outside-of-project'
+    ) {
+      role = 'superagent';
+    }
+
+    const linkedSet = new Set<string>();
+    if (role === 'project' && conv?.projectId && conv.projectId !== 'outside-of-project') {
+      linkedSet.add(conv.projectId);
+    }
+    for (const pid of parsed.linkedProjectIds) {
+      if (pid && (pid !== 'outside-of-project' || role === 'project')) {
+        linkedSet.add(pid);
+      }
+    }
+    for (const ev of chatEvs) {
+      if (ev.projectId && ev.projectId !== 'outside-of-project') {
+        linkedSet.add(ev.projectId);
+      }
+    }
+    for (const ev of dispatchEvs) {
+      if (ev.projectId && ev.projectId !== 'outside-of-project') {
+        linkedSet.add(ev.projectId);
+      }
+    }
+
+    const linkedProjectIds = [...linkedSet];
+    const linkedProjectNames = linkedProjectIds.map((pid) => resolveName(pid) ?? pid);
+    const primaryProjectId =
+      conv?.projectId && conv.projectId !== 'outside-of-project'
+        ? conv.projectId
+        : linkedProjectIds[0] ?? null;
+    const primaryProjectName = primaryProjectId ? resolveName(primaryProjectId) ?? primaryProjectId : null;
+
+    const lastMsg = parsed.messages[parsed.messages.length - 1];
+    const latestChatEv = chatEvs[0];
+    const chatPreview =
+      typeof latestChatEv?.payload.preview === 'string' ? latestChatEv.payload.preview : '';
+    const preview = (lastMsg?.text || conv?.preview || chatPreview || '').slice(0, 140);
+
+    const lastModifiedTime = conv?.lastModifiedTime ?? latestChatEv?.createdAt ?? '';
+    const lastModifiedMs =
+      conv?.lastModifiedMs ?? (lastModifiedTime ? Date.parse(lastModifiedTime) || 0 : 0);
+    const isRunning = Boolean(
+      conv && (conv.notFullyIdle || conv.status === 'CASCADE_RUN_STATUS_RUNNING'),
+    );
+
+    summaries.push({
+      conversationId: convId,
+      title,
+      role,
+      primaryProjectId,
+      primaryProjectName,
+      linkedProjectIds,
+      linkedProjectNames,
+      status: conv?.status ?? 'CREATED',
+      isRunning,
+      stepCount: conv?.stepCount ?? parsed.messages.length,
+      lastModifiedTime,
+      lastModifiedMs,
+      preview,
+      dispatchedCount: Math.max(parsed.dispatchLinks.length, dispatchEvs.length),
+    });
+  }
+
+  summaries.sort((a, b) => {
+    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+    if (b.lastModifiedMs !== a.lastModifiedMs) return b.lastModifiedMs - a.lastModifiedMs;
+    return a.conversationId.localeCompare(b.conversationId);
+  });
+
+  return summaries.slice(0, 20);
+}
 
 function syncConversationSnapshot(
   store: LedgerStore,
@@ -470,6 +675,14 @@ export function buildLiveState(
   });
 
   const superAgentBrief = buildSuperAgentBrief(cards);
+  const allRecentEvents = store.listActivityEvents({ limit: 80 });
+  const superAgentThreads = buildSuperAgentThreads(
+    paths,
+    projectMap,
+    activeConvs,
+    recentConvs,
+    allRecentEvents,
+  );
   const kpis = {
     attention: cards.filter((c) => c.status === 'attention').length,
     blockedOrStalled: cards.filter((c) => c.status === 'blocked' || c.status === 'stalled').length,
@@ -497,7 +710,8 @@ export function buildLiveState(
     ...(opts.availableModels ? { availableModels: opts.availableModels } : {}),
     attentionQueue: pendingAttentions,
     projects: cards,
-    recentEvents: store.listActivityEvents({ limit: 30 }),
+    recentEvents: allRecentEvents.slice(0, 30),
+    superAgentThreads,
   };
 }
 
@@ -666,5 +880,98 @@ export function buildTicketDetail(
     turnDigest,
     memories,
     catalogSessions,
+  };
+}
+
+// 按需读取单个对话的多轮上下文消息与跨项目派单关联链路
+export function buildConversationThread(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  conversationId: string,
+  opts: { readonly maxMessages?: number } = {},
+): ConversationThreadPayload {
+  const loadedProjects = loadProjects(paths.projectsDir);
+  const outside = createOutsideProject();
+  const projectMap = new Map<string, ProjectInfo>();
+  for (const p of loadedProjects) {
+    projectMap.set(p.id, p);
+  }
+  projectMap.set(outside.id, outside);
+  const resolveName = (pid: string): string | null => projectMap.get(pid)?.name ?? null;
+
+  const conv = getConversationSummary(paths.summariesDbPath, conversationId);
+  const convEvents = store
+    .listActivityEvents({ limit: 80 })
+    .filter((e) => e.conversationId === conversationId);
+  const txPath = getTranscriptPath(paths.brainDir, conversationId);
+  const maxMessages = opts.maxMessages ?? 40;
+  const parsed =
+    maxMessages === 40
+      ? readThreadCached(txPath, resolveName)
+      : readConversationThreadMessages(txPath, {
+          maxMessages,
+          resolveProjectName: resolveName,
+        });
+
+  const chatTitle = convEvents
+    .filter((e) => e.eventType === 'chat')
+    .map((e) => (typeof e.payload.title === 'string' ? e.payload.title.trim() : ''))
+    .find(Boolean);
+  const title = conv?.title || chatTitle || `会话 ${conversationId.slice(0, 8)}`;
+
+  let role: 'superagent' | 'auditor' | 'project' = 'project';
+  if (
+    parsed.inferredRole === 'auditor' ||
+    title.includes('深度审核') ||
+    convEvents.some((e) => e.payload.role === 'auditor')
+  ) {
+    role = 'auditor';
+  } else if (
+    parsed.inferredRole === 'superagent' ||
+    convEvents.some((e) => e.eventType === 'chat') ||
+    conv?.projectId === 'outside-of-project'
+  ) {
+    role = 'superagent';
+  }
+
+  const linkedSet = new Set<string>();
+  if (role === 'project' && conv?.projectId && conv.projectId !== 'outside-of-project') {
+    linkedSet.add(conv.projectId);
+  }
+  for (const pid of parsed.linkedProjectIds) {
+    if (pid && (pid !== 'outside-of-project' || role === 'project')) {
+      linkedSet.add(pid);
+    }
+  }
+  for (const ev of convEvents) {
+    if (ev.projectId && ev.projectId !== 'outside-of-project') {
+      linkedSet.add(ev.projectId);
+    }
+  }
+
+  const linkedProjectIds = [...linkedSet];
+  const linkedProjectNames = linkedProjectIds.map((pid) => resolveName(pid) ?? pid);
+  const primaryProjectId =
+    conv?.projectId && conv.projectId !== 'outside-of-project'
+      ? conv.projectId
+      : linkedProjectIds[0] ?? null;
+  const primaryProjectName = primaryProjectId
+    ? resolveName(primaryProjectId) ?? primaryProjectId
+    : null;
+
+  return {
+    conversationId,
+    title,
+    role,
+    primaryProjectId,
+    primaryProjectName,
+    linkedProjectIds,
+    linkedProjectNames,
+    isRunning: Boolean(
+      conv && (conv.notFullyIdle || conv.status === 'CASCADE_RUN_STATUS_RUNNING'),
+    ),
+    fileExists: parsed.fileExists,
+    messages: parsed.messages,
+    dispatchLinks: parsed.dispatchLinks,
   };
 }

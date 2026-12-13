@@ -3,6 +3,8 @@ import type {
   AuditEvidence,
   AuditVerdict,
   CommandEvidence,
+  ConversationDispatchLink,
+  ConversationMessageItem,
   ErrorEvidence,
   LiveActionSnapshot,
   TranscriptCursorRecord,
@@ -931,5 +933,265 @@ export function extractAuditEvidence(
     lastAssistantReply: lastAssistantReply.slice(0, 1600),
     claimRisks,
     suggestedVerdict,
+  };
+}
+
+export interface ReadConversationThreadResult {
+  readonly fileExists: boolean;
+  readonly messages: readonly ConversationMessageItem[];
+  readonly dispatchLinks: readonly ConversationDispatchLink[];
+  readonly linkedProjectIds: readonly string[];
+  readonly inferredRole: 'superagent' | 'auditor' | null;
+}
+
+interface PendingThreadCall {
+  readonly call: TranscriptToolCall;
+  readonly stepIndex: number;
+  readonly timestamp: string | null;
+}
+
+const DISPATCH_TOOL_RE = /(?:^|_)(?:ticket_dispatch|ui_send_message)$/;
+
+function stripThreadPromptWrappers(raw: string): string {
+  let body = cleanUserRequestText(raw);
+  body = body.replace(/^\[背景项目：[^\]]*\]\s*\r?\n?/, '').trim();
+  if (body.startsWith('[SuperAgent 自由沟通模式')) {
+    const sepMatch = body.match(/\r?\n---\r?\n([\s\S]*)$/);
+    if (sepMatch) {
+      body = sepMatch[1]!.trim();
+    }
+  } else if (body.startsWith('[独立只读证据审核模式')) {
+    body = body
+      .replace(/^\[独立只读证据审核模式[^\n]*\](?:\r?\n目标项目：[^\n]*)?(?:\r?\n){1,2}/, '')
+      .trim();
+  }
+  body = body.replace(/\r?\n---\r?\n\[SuperAgent (?:总控统筹工单|Deck 工单契约)[\s\S]*$/, '').trim();
+  const attachMatch = body.match(/\r?\n\r?\n\[附带图片\/附件\]\r?\n([\s\S]*)$/);
+  if (attachMatch) {
+    const lines = attachMatch[1]!
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const base = body.slice(0, attachMatch.index).trim();
+    body = lines.length > 0 ? `${base}\n📎 附带 ${lines.length} 个图片/文件` : base;
+  }
+  return body.trim();
+}
+
+function tryParseToolOutputJson(content: string | undefined): Record<string, unknown> | null {
+  if (!content) return null;
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function asNullableString(val: unknown): string | null {
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+function buildDispatchLinkFromCall(
+  pending: PendingThreadCall,
+  resultObj: Record<string, unknown> | null,
+  resultStepIndex: number,
+  resultTimestamp: string | null,
+  resolveProjectName?: (projectId: string) => string | null,
+): ConversationDispatchLink {
+  const args = pending.call.args;
+  const isTicketDispatch = pending.call.name.endsWith('ticket_dispatch');
+  const projectId =
+    asNullableString(resultObj?.projectId) ?? asNullableString(args.projectId) ?? null;
+  const ticketId =
+    asNullableString(resultObj?.ticketId) ??
+    asNullableString(args.ticketId) ??
+    asNullableString(args.bindTicketId) ??
+    null;
+  const targetConversationId =
+    asNullableString(resultObj?.conversationId) ??
+    asNullableString(args.targetConversationId) ??
+    asNullableString(args.conversationId) ??
+    null;
+  const mode =
+    asNullableString(resultObj?.mode) ??
+    asNullableString(args.mode) ??
+    (isTicketDispatch ? 'ticket_dispatch' : 'ui_send_message');
+  const title =
+    asNullableString(resultObj?.title) ??
+    asNullableString(args.title) ??
+    (isTicketDispatch
+      ? '跨项目派发工单'
+      : mode === 'new_superagent_chat'
+        ? '新建 SuperAgent 对话'
+        : '继续投递消息');
+  const projectName =
+    asNullableString(resultObj?.projectName) ??
+    (projectId ? resolveProjectName?.(projectId) ?? null : null);
+
+  return {
+    ticketId,
+    projectId,
+    projectName,
+    title,
+    targetConversationId,
+    mode,
+    stepIndex: resultStepIndex,
+    timestamp: resultTimestamp ?? pending.timestamp,
+  };
+}
+
+// 从完整 transcript.jsonl 抽取清晰的多轮对话上下文与 SuperAgent 派单关联链路
+export function readConversationThreadMessages(
+  filePath: string,
+  opts: {
+    readonly maxMessages?: number;
+    readonly resolveProjectName?: (projectId: string) => string | null;
+  } = {},
+): ReadConversationThreadResult {
+  if (!fs.existsSync(filePath)) {
+    return {
+      fileExists: false,
+      messages: [],
+      dispatchLinks: [],
+      linkedProjectIds: [],
+      inferredRole: null,
+    };
+  }
+
+  const rawText = fs.readFileSync(filePath, 'utf8');
+  const messages: ConversationMessageItem[] = [];
+  const dispatchLinks: ConversationDispatchLink[] = [];
+  const linkedProjectIdSet = new Set<string>();
+  let inferredRole: 'superagent' | 'auditor' | null = null;
+  let pendingCalls: PendingThreadCall[] = [];
+
+  const pushDispatchLink = (link: ConversationDispatchLink): void => {
+    if (link.projectId) {
+      linkedProjectIdSet.add(link.projectId);
+    }
+    dispatchLinks.push(link);
+    const targetLabel = link.projectName || link.projectId || '全局/跨项目';
+    const refParts = [
+      `目标：${targetLabel}`,
+      link.ticketId ? `工单：${link.ticketId}` : null,
+      link.targetConversationId ? `会话：${link.targetConversationId.slice(0, 8)}` : null,
+    ].filter(Boolean);
+    messages.push({
+      id: `d-${link.stepIndex}-${dispatchLinks.length}`,
+      role: 'dispatch',
+      text: `${link.title}${refParts.length > 0 ? `（${refParts.join(' · ')}）` : ''}`,
+      stepIndex: link.stepIndex,
+      timestamp: link.timestamp,
+      dispatchLink: link,
+    });
+  };
+
+  const flushUnmatchedDispatches = (): void => {
+    for (const pending of pendingCalls) {
+      if (DISPATCH_TOOL_RE.test(pending.call.name)) {
+        pushDispatchLink(
+          buildDispatchLinkFromCall(
+            pending,
+            null,
+            pending.stepIndex,
+            pending.timestamp,
+            opts.resolveProjectName,
+          ),
+        );
+      }
+    }
+    pendingCalls = [];
+  };
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const step = parseTranscriptLine(line);
+    if (!step) continue;
+
+    if (step.type === 'USER_INPUT') {
+      flushUnmatchedDispatches();
+      const rawContent = step.content ?? '';
+      if (rawContent.includes('[独立只读证据审核模式')) {
+        inferredRole = inferredRole ?? 'auditor';
+      } else if (
+        rawContent.includes('[SuperAgent 自由沟通模式') ||
+        rawContent.includes('[SuperAgent 总控统筹工单')
+      ) {
+        inferredRole = 'superagent';
+      }
+      const cleaned = stripThreadPromptWrappers(rawContent);
+      if (cleaned) {
+        messages.push({
+          id: `u-${step.stepIndex}`,
+          role: 'user',
+          text: cleaned.slice(0, 1600),
+          stepIndex: step.stepIndex,
+          timestamp: step.createdAt || null,
+        });
+      }
+      continue;
+    }
+
+    if (step.type === 'PLANNER_RESPONSE') {
+      flushUnmatchedDispatches();
+      const calls = step.toolCalls ?? [];
+      for (const call of calls) {
+        if (DISPATCH_TOOL_RE.test(call.name)) {
+          inferredRole = 'superagent';
+        }
+      }
+      pendingCalls = calls.map((call) => ({
+        call,
+        stepIndex: step.stepIndex,
+        timestamp: step.createdAt || null,
+      }));
+      const reply = (step.content ?? '').trim();
+      if (reply) {
+        messages.push({
+          id: `a-${step.stepIndex}`,
+          role: 'assistant',
+          text: reply.slice(0, 2400),
+          stepIndex: step.stepIndex,
+          timestamp: step.createdAt || null,
+        });
+      }
+      continue;
+    }
+
+    if (step.type === 'GENERIC') {
+      const matched = pendingCalls.shift();
+      if (matched && DISPATCH_TOOL_RE.test(matched.call.name)) {
+        const resultObj = tryParseToolOutputJson(step.content);
+        const link = buildDispatchLinkFromCall(
+          matched,
+          resultObj,
+          step.stepIndex,
+          step.createdAt || null,
+          opts.resolveProjectName,
+        );
+        pushDispatchLink(link);
+      }
+    }
+  }
+
+  flushUnmatchedDispatches();
+
+  const maxMessages = Math.max(1, opts.maxMessages ?? 40);
+  const trimmedMessages =
+    messages.length > maxMessages ? messages.slice(messages.length - maxMessages) : messages;
+
+  return {
+    fileExists: true,
+    messages: trimmedMessages,
+    dispatchLinks,
+    linkedProjectIds: [...linkedProjectIdSet],
+    inferredRole,
   };
 }
