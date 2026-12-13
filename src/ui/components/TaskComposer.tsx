@@ -442,7 +442,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   };
 
   const buildTakeoverPrompt = (res: UiDispatchTicketResult): string =>
-    `/superagent 请查看并执行排队工单 ${res.ticket.id}（${res.ticket.title}，项目 ${res.project.name}）：通过 project_inspect 检查详情后用 CreateConversation 启动执行，并调用 ticket_dispatch(bindTicketId="${res.ticket.id}", conversationId=...) 完成绑定。`;
+    `/superagent 请接管工单 ${res.ticket.id}（${res.project.name}：${res.ticket.title}），创建会话后调 ticket_dispatch(bindTicketId="${res.ticket.id}", conversationId=...) 绑定。`;
 
   const boundDeliveryFailed =
     lastDispatchResult?.mode === 'bound' && lastDispatchResult.deliveredToConversation !== true;
@@ -525,8 +525,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
               <div className="composer-hint">
                 {mode === 'chat'
-                  ? '聊天、同步项目情况、问进展或口头交代需求——不会强行建工单，由 SuperAgent 自行判断直接回复还是拆单派活。'
-                  : '明确创建受管工单并跟踪进度：支持指定既有会话直推指令，或自动新建 Worker/统筹会话。'}
+                  ? '聊天、同步近况或交代需求——不强行建单，由 SuperAgent 自行判断回复或派发。'
+                  : '创建受管工单：可指定空闲会话直推或新建 Worker 会话。'}
               </div>
 
               <div className="composer-row">
@@ -704,8 +704,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             rows={2}
             placeholder={
               mode === 'chat'
-                ? '跟 SuperAgent 聊聊、同步项目近况或交代想法（支持 Ctrl+V 粘贴截图 / 拖拽图片或附件）... Ctrl+Enter 发送'
-                : '写下要立即执行的工单目标与验收要求（支持 Ctrl+V 粘贴截图 / 拖拽图片或附件）... Ctrl+Enter 建单下达'
+                ? '跟 SuperAgent 聊近况或交代任务（支持贴图/拖文件，Ctrl+Enter 发送）'
+                : '写下工单目标与验收要求（支持贴图/拖文件，Ctrl+Enter 建单）'
             }
             value={promptText}
             onChange={(e) => setPromptText(e.target.value)}

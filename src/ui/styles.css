@@ -578,13 +578,23 @@ select {
 }
 
 /* 第 3 & 4 层：项目分支网格 + 右侧平行独立审核 Agent */
+.surface-global .tree-owner {
+  padding: 4px 14px;
+  font-size: 12px;
+}
+
+.surface-global .tree-hub {
+  margin-top: 16px;
+  padding: 10px 14px;
+}
+
 .tree-branches {
   position: relative;
   z-index: 1;
-  margin-top: 42px;
+  margin-top: 28px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(275px, 345px);
-  gap: 18px;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 250px);
+  gap: 14px;
   align-items: start;
 }
 
@@ -596,8 +606,8 @@ select {
 
 .project-branches-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fit, minmax(275px, 1fr));
+  gap: 14px;
   align-items: start;
 }
 
@@ -615,12 +625,14 @@ select {
 
 .branch-project {
   position: relative;
-  width: 94%;
+  width: 96%;
+  min-width: 0;
   margin: 0 auto;
-  padding: 11px 14px;
+  padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--branch-c) 45%, var(--line));
   background: color-mix(in srgb, var(--branch-c) 9%, var(--node-bg));
+  overflow-wrap: anywhere;
   isolation: isolate;
 }
 
@@ -719,29 +731,23 @@ select {
 
 /* 第 4 层：项目下辖 Child Worker 卡片 */
 .branch-workers {
-  margin-top: 28px;
+  margin-top: 22px;
   display: grid;
   grid-template-columns: 1fr;
   gap: 10px;
 }
 
-.branch-workers.is-multi {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.surface-aux_pane .branch-workers.is-multi {
-  grid-template-columns: 1fr;
-}
-
 .worker-node {
   position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px;
+  gap: 7px;
+  padding: 11px 12px;
   border-radius: 11px;
   background: var(--node-bg);
   border: 1px solid var(--line-strong);
+  overflow-wrap: anywhere;
   isolation: isolate;
 }
 
@@ -899,11 +905,13 @@ select {
 }
 
 .audit-queue {
-  margin-top: 28px;
+  margin-top: 22px;
+  min-width: 0;
   background: var(--c-audit-well);
   border: 1px solid var(--c-audit-border);
   border-radius: 12px;
-  padding: 10px 12px;
+  padding: 9px 10px;
+  overflow-wrap: anywhere;
 }
 
 .hold-box {
@@ -1614,6 +1622,49 @@ select {
 .thread-link-badge.is-active {
   background: var(--c-blue);
   color: #ffffff;
+}
+
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.left-decision-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--c-amber-bg) 55%, var(--node-bg));
+  flex-shrink: 0;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.decision-queue-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--c-amber);
+}
+
+.decision-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--question-border);
+  background: var(--node-bg);
+}
+
+.decision-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
 }
 
 .chat-dispatch-card {

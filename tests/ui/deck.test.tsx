@@ -449,6 +449,7 @@ function createMockBridge(opts: {
         },
         conversations: [],
         summaryPacket: opts.state.projects[0]?.summaryPacket ?? null,
+        turnDigest: opts.state.projects[0]?.turnDigest ?? null,
         memories: [
           {
             id: 'mem_demo_1',
@@ -699,8 +700,9 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelectorAll('.worker-node').length).toBeGreaterThanOrEqual(5);
     expect(container.querySelector('.step-track')?.querySelectorAll('.seg')).toHaveLength(4);
 
-    // Hub 内联待拍板卡片（.hub-question）直接拍板恢复
-    const hubDecisionBox = container.querySelector('[data-testid="hub-decision-box"]');
+    // Hub 内联待拍板卡片（.hub-question）统一汇流到左侧决策队列中直接拍板恢复
+    const leftChatPane = container.querySelector('[data-testid="superagent-chat-pane"]');
+    const hubDecisionBox = leftChatPane?.querySelector('[data-testid="hub-decision-box"]');
     expect(hubDecisionBox?.textContent).toContain('是否合并 PR？');
     const hubApproveBtn = [...(hubDecisionBox?.querySelectorAll('button') ?? [])].find((b) =>
       b.textContent?.includes('立即合并'),
@@ -718,8 +720,13 @@ describe('SuperAgent Deck UI', () => {
       }),
     );
 
-    // 顶层 SuperAgent 高亮待办条 + 心跳逾期指示 + 右翼审核门禁与收件箱
-    expect(container.querySelector('[data-testid="superagent-highlight-strip"]')).not.toBeNull();
+    // 左侧统一裁决队列 + 右侧心跳逾期指示 + 右翼审核门禁与收件箱
+    expect(container.querySelector('[data-testid="left-decision-queue"]')).not.toBeNull();
+    expect(
+      container
+        .querySelector('[data-testid="superagent-hub"]')
+        ?.querySelector('[data-testid="hub-decision-box"]'),
+    ).toBeNull();
     expect(container.querySelector('[data-testid="heartbeat-indicator"]')?.textContent).toContain(
       '汇报已逾期',
     );
@@ -1431,12 +1438,37 @@ describe('SuperAgent Deck UI', () => {
       }),
     );
 
-    // 3) 卡片内直接展示「生成了什么 / 需你确认」并支持原地回复原会话与已阅确认
+    // 3) 右侧卡片只展精简重点输出，不含重型输入框；裁决按钮汇流到左侧队列，打开对照抽屉仍支持回复原会话
     expect(container.querySelector('[data-testid="turn-digest-box"]')?.textContent).toContain(
       '已产出 Phase 2 三套草案对比',
     );
-    const quickInput = container.querySelector('[data-testid="quick-reply-input"]') as HTMLInputElement;
-    const quickSendBtn = container.querySelector('[data-testid="quick-reply-send-btn"]') as HTMLButtonElement;
+    expect(container.querySelector('[data-testid="quick-reply-input"]')).toBeNull();
+
+    const ackBtn = container.querySelector(
+      '[data-testid="left-decision-queue"] [data-testid="ack-turn-btn"]',
+    ) as HTMLButtonElement;
+    expect(ackBtn).not.toBeNull();
+    await act(async () => {
+      ackBtn.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'ack',
+        conversationId: 'conv-plan-ui',
+      }),
+    );
+
+    const inspectBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === '查看对照',
+    )!;
+    await act(async () => {
+      inspectBtn.click();
+    });
+    const drawerDigest = container.querySelector('[data-testid="drawer-turn-digest"]');
+    const quickInput = drawerDigest?.querySelector('input') as HTMLInputElement;
+    const quickSendBtn = [...(drawerDigest?.querySelectorAll('button') ?? [])].find((b) =>
+      b.textContent?.includes('回复原会话'),
+    ) as HTMLButtonElement;
     await act(async () => {
       setNativeValue(quickInput, '我选方案 1，请直接展开细节');
     });
@@ -1448,17 +1480,6 @@ describe('SuperAgent Deck UI', () => {
       projectId: 'p_plan',
       message: '我选方案 1，请直接展开细节',
     });
-
-    const ackBtn = container.querySelector('[data-testid="ack-turn-btn"]') as HTMLButtonElement;
-    await act(async () => {
-      ackBtn.click();
-    });
-    expect(mock.controlTicket).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: 'ack',
-        conversationId: 'conv-plan-ui',
-      }),
-    );
   });
 
   it('distinguishes finished child conversations from working siblings and anchors turnDigest accurately', async () => {

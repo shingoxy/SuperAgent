@@ -385,9 +385,11 @@ export function buildLiveState(
   }
 
   // 2) 扫描打开工单绑定的对话
+  const openTicketConvIds = new Set<string>();
   for (const t of allTickets) {
     if (!isOpenStage(t.stage)) continue;
     for (const asg of store.listAssignmentsByTicket(t.id)) {
+      openTicketConvIds.add(asg.conversationId);
       if (!convsToScan.has(asg.conversationId)) {
         convsToScan.set(asg.conversationId, activeConvIdSet.has(asg.conversationId));
       }
@@ -411,6 +413,17 @@ export function buildLiveState(
     }
   }
 
+  // 先提取左侧 SuperAgent 主控篇章列表，避免其无工单时在右侧重复渲染成「未归属项目」列并触发假门禁
+  const allRecentEvents = store.listActivityEvents({ limit: 80 });
+  const superAgentThreads = buildSuperAgentThreads(
+    paths,
+    projectMap,
+    activeConvs,
+    recentConvs,
+    allRecentEvents,
+  );
+  const superAgentMainConvIds = new Set(superAgentThreads.map((t) => t.conversationId));
+
   // 将工单、对话与快照按 projectId 聚合
   const ticketsByProject = new Map<string, TicketRecord[]>();
   for (const t of allTickets) {
@@ -423,6 +436,13 @@ export function buildLiveState(
   const activeByProject = new Map<string, ConversationSummary[]>();
   for (const c of activeConvs) {
     const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
+    if (
+      key === outsideProject.id &&
+      superAgentMainConvIds.has(c.conversationId) &&
+      !openTicketConvIds.has(c.conversationId)
+    ) {
+      continue;
+    }
     const list = activeByProject.get(key) ?? [];
     list.push(c);
     activeByProject.set(key, list);
@@ -431,6 +451,13 @@ export function buildLiveState(
   const recentByProject = new Map<string, ConversationSummary[]>();
   for (const c of recentConvs) {
     const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
+    if (
+      key === outsideProject.id &&
+      superAgentMainConvIds.has(c.conversationId) &&
+      !openTicketConvIds.has(c.conversationId)
+    ) {
+      continue;
+    }
     const list = recentByProject.get(key) ?? [];
     if (list.length < 5) {
       list.push(c);
@@ -705,14 +732,6 @@ export function buildLiveState(
   });
 
   const superAgentBrief = buildSuperAgentBrief(cards);
-  const allRecentEvents = store.listActivityEvents({ limit: 80 });
-  const superAgentThreads = buildSuperAgentThreads(
-    paths,
-    projectMap,
-    activeConvs,
-    recentConvs,
-    allRecentEvents,
-  );
   const kpis = {
     attention: cards.filter((c) => c.status === 'attention').length,
     blockedOrStalled: cards.filter((c) => c.status === 'blocked' || c.status === 'stalled').length,
@@ -740,7 +759,7 @@ export function buildLiveState(
     ...(opts.availableModels ? { availableModels: opts.availableModels } : {}),
     attentionQueue: pendingAttentions,
     projects: cards,
-    recentEvents: allRecentEvents.slice(0, 30),
+    recentEvents: store.listActivityEvents({ limit: 30 }),
     superAgentThreads,
   };
 }

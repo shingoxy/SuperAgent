@@ -74,59 +74,47 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
         <div className="hold-box" data-testid="audit-gate-notice">
           {blockedProjectNames.length > 0 ? (
             <>
-              <strong>门禁拦截中：</strong>
-              {blockedProjectNames.map((n) => `「${n}」`).join('、')} 尚未产出阶段汇总包，暂不进入审稿队列。
+              <strong>门禁拦截：</strong>
+              {blockedProjectNames.map((n) => `「${n}」`).join('、')} 尚未产出阶段汇总包。
             </>
           ) : (
             <>
               <strong>准入门禁：</strong>
-              仅已产出阶段汇总包的项目可在此触发交叉对拍，裁决直接上报顶层 SuperAgent。
+              汇总就绪后对拍并上报 SuperAgent。
             </>
           )}
         </div>
 
         {/* 1. 已具备汇总包的待审核项目 */}
         {inboxCards.map((card) => {
-          const { project, summaryPacket, liveSnapshots, activeTicket } = card;
+          const { project, summaryPacket, activeTicket } = card;
           const convId =
             card.activeConversations[0]?.conversationId ??
             card.recentConversations[0]?.conversationId;
-          const sourceLabel =
-            summaryPacket.source === 'worker_report' ? 'Worker 主动汇总' : '自动汇聚汇总';
           return (
             <div key={project.id} className="audit-item">
               <div className="card-head">
-                <div>
-                  <strong>{project.name}</strong>
-                  <span className="card-meta" style={{ marginLeft: 6 }}>
-                    ({sourceLabel})
-                  </span>
-                </div>
+                <strong>{project.name}</strong>
                 <span className="stamp st-audit">待审核</span>
               </div>
-              <div className="card-meta" style={{ marginTop: 4 }}>
+              <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
                 {summaryPacket.summary}
               </div>
-              {liveSnapshots[0]?.summary && (
-                <div className="card-meta" style={{ marginTop: 2 }}>
-                  轨迹初检：{liveSnapshots[0].summary}
-                </div>
-              )}
-              <div className="card-actions" style={{ marginTop: 6 }}>
+              <div className="card-actions" style={{ marginTop: 5 }}>
                 <button
                   type="button"
-                  className="btn btn-emerald"
+                  className="btn btn-emerald btn-compact"
                   onClick={() => onControl('reaudit', card, '审核部触发交叉对拍')}
                 >
                   执行对拍审核
                 </button>
-                <button type="button" className="btn" onClick={() => onSelect(card)}>
-                  打开双栏对照
+                <button type="button" className="btn btn-compact" onClick={() => onSelect(card)}>
+                  对照
                 </button>
                 {capabilities.canMessage && (
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="btn btn-primary btn-compact"
                     onClick={() =>
                       onSendMessage(
                         `请委托 auditor 子 Agent 对 ${
@@ -135,7 +123,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                       )
                     }
                   >
-                    委派 auditor 深度审核
+                    委派审核
                   </button>
                 )}
                 {onDeepAudit && (
@@ -145,7 +133,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     data-testid={`deep-audit-${project.id}`}
                     onClick={() => onDeepAudit(card)}
                   >
-                    用审核模型深度复核
+                    深度复核
                   </button>
                 )}
               </div>
@@ -168,7 +156,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   <strong>{card.project.name}</strong>
                   <span className={`stamp ${meta.cls}`}>{meta.label}</span>
                 </div>
-                <div className="card-meta" style={{ marginTop: 3 }}>
+                <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
                   {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
                 </div>
               </button>
@@ -179,7 +167,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     className="btn btn-compact"
                     onClick={() => onDeepAudit(card)}
                   >
-                    用审核模型深度复核
+                    深度复核
                   </button>
                 </div>
               )}
@@ -194,8 +182,8 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
               <strong>{card.project.name}</strong>
               <span className="stamp st-muted">跟踪中</span>
             </div>
-            <div className="card-meta" style={{ marginTop: 3 }}>
-              {card.summaryPacket.blockedReason || '等待汇报与阶段汇总包'}
+            <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
+              {card.summaryPacket.blockedReason || '等待阶段汇总'}
             </div>
           </div>
         ))}

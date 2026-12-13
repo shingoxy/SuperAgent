@@ -506,9 +506,9 @@ export const App: React.FC<AppProps> = ({
           role: 'auditor',
           projectId: card.project.id,
           model: auditorModel,
-          message: `请作为独立只读审核员（Auditor）对项目「${card.project.name}」${
+          message: `请作为独立只读审核员对项目「${card.project.name}」${
             card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
-          } 调用 ticket_audit_evidence 核对 transcript 轨迹证据、命令退出码、修改文件与矛盾风险，并给出清晰复核裁决。`,
+          } 调 ticket_audit_evidence 核对轨迹证据并出具裁决。`,
         });
         await refreshLiveState();
         if (res.delivered && res.conversationId) {
@@ -542,9 +542,9 @@ export const App: React.FC<AppProps> = ({
           ...(activeThreadIdRef.current ? { conversationId: activeThreadIdRef.current } : {}),
           projectId: card.project.id,
           model: superModel,
-          message: `请作为 SuperAgent 主大脑先对项目「${card.project.name}」${
+          message: `请研判项目「${card.project.name}」${
             card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
-          } 进行全面研判与处理：调用 project_inspect / ticket_audit_evidence 核对最新进展、客观证据与已完成内容，自行消化过程已修复的报错，仅提炼真正需要用户确认或拍板的精简结论反馈。`,
+          }：调 project_inspect / ticket_audit_evidence 核对进展，过滤已修报错，仅提炼待确认结论。`,
         });
         await refreshLiveState();
         if (res.delivered && res.conversationId) {
@@ -708,6 +708,21 @@ export const App: React.FC<AppProps> = ({
           p.activeTicket?.id === primaryAttention.ticketId,
       ) ?? null
     );
+  }, [liveState, primaryAttention]);
+
+  const leftDecisionCards = useMemo(() => {
+    if (!liveState) return [];
+    return liveState.projects.filter((card) => {
+      if (!card.attentionAssessment.highlighted) return false;
+      if (
+        primaryAttention &&
+        (card.pendingAttention?.id === primaryAttention.id ||
+          card.activeTicket?.id === primaryAttention.ticketId)
+      ) {
+        return false;
+      }
+      return true;
+    });
   }, [liveState, primaryAttention]);
 
   const treeEdges = useMemo<TreeEdge[]>(() => {
@@ -995,6 +1010,26 @@ export const App: React.FC<AppProps> = ({
     />
   );
 
+  const renderNoticeAndConsent = () => (
+    <>
+      {noticeMsg && (
+        <div className="notice-banner" data-testid="deck-notice-banner" role="status">
+          <span>{noticeMsg}</span>
+          <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
+            知道了
+          </button>
+        </div>
+      )}
+      {liveState?.settings?.memoryConsent === 'pending' && (
+        <MemoryConsentBanner
+          settings={liveState.settings}
+          busy={settingsBusy}
+          onSubmit={handleSettingsControl}
+        />
+      )}
+    </>
+  );
+
   const renderHubNode = () => (
     <section
       className="tree-hub"
@@ -1044,22 +1079,7 @@ export const App: React.FC<AppProps> = ({
         </div>
       </div>
 
-      {surface === 'aux_pane' && noticeMsg && (
-        <div className="notice-banner" data-testid="deck-notice-banner" role="status">
-          <span>{noticeMsg}</span>
-          <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
-            知道了
-          </button>
-        </div>
-      )}
-
-      {surface === 'aux_pane' && liveState?.settings?.memoryConsent === 'pending' && (
-        <MemoryConsentBanner
-          settings={liveState.settings}
-          busy={settingsBusy}
-          onSubmit={handleSettingsControl}
-        />
-      )}
+      {surface === 'aux_pane' && renderNoticeAndConsent()}
 
       <p className="hub-stats">
         {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
@@ -1107,7 +1127,7 @@ export const App: React.FC<AppProps> = ({
 
       {surface === 'aux_pane' && renderTaskComposer(false)}
 
-      {brief && brief.actionItems.length > 0 && surface !== 'inline' && (
+      {brief && brief.actionItems.length > 0 && surface === 'aux_pane' && (
         <div className="highlight-strip" data-testid="superagent-highlight-strip">
           <strong style={{ fontSize: 12 }}>高亮待办：</strong>
           {brief.actionItems.slice(0, 6).map((item) => {
@@ -1132,7 +1152,7 @@ export const App: React.FC<AppProps> = ({
         ◇ 独立审核 · {brief?.subheadline ?? '先汇总后审核，裁决直报总控'}
       </p>
 
-      {primaryAttention && (
+      {surface === 'aux_pane' && primaryAttention && (
         <div className="hub-question" data-testid="hub-decision-box">
           <strong>
             待你决策 · {attentionCard?.project.name ?? '受管工单'}
@@ -1358,21 +1378,7 @@ export const App: React.FC<AppProps> = ({
       ) : (
         <main className="deck-split-shell" data-testid="deck-split-shell">
           <section className="deck-left-col" aria-label="SuperAgent 对话工作台">
-            {noticeMsg && (
-              <div className="notice-banner" data-testid="deck-notice-banner" role="status">
-                <span>{noticeMsg}</span>
-                <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
-                  知道了
-                </button>
-              </div>
-            )}
-            {liveState?.settings?.memoryConsent === 'pending' && (
-              <MemoryConsentBanner
-                settings={liveState.settings}
-                busy={settingsBusy}
-                onSubmit={handleSettingsControl}
-              />
-            )}
+            {renderNoticeAndConsent()}
             <SuperAgentChatPane
               threads={liveState?.superAgentThreads ?? []}
               projects={liveState?.projects ?? []}
@@ -1380,6 +1386,19 @@ export const App: React.FC<AppProps> = ({
               activeThread={activeThread}
               threadLoading={threadLoading}
               activeProjectFilter={chatProjectFilter}
+              primaryAttention={primaryAttention}
+              attentionCard={attentionCard}
+              decisionCards={leftDecisionCards}
+              onResolveAttention={(att, opt, card) =>
+                void handleControl('resume', card, opt, {
+                  attentionId: att.id,
+                  ticketId: att.ticketId,
+                  conversationId: att.conversationId,
+                })
+              }
+              onControlCard={(action, card, note) => void handleControl(action, card, note)}
+              onSuperAgentTriage={(card) => void handleSuperAgentTriage(card)}
+              onInspectCard={(card) => void handleSelectCard(card)}
               onProjectFilterChange={setChatProjectFilter}
               onSelectThread={(convId) => {
                 userClearedThreadRef.current = convId === null;
@@ -1428,11 +1447,7 @@ export const App: React.FC<AppProps> = ({
             ))
           )}
         </div>
-        <small className="card-meta">
-          点击「查看对照」核验声明 vs 客观轨迹
-          <br />
-          汇总未就绪时由门禁自动拦截
-        </small>
+        <small className="card-meta">点击「查看对照」核验轨迹 · 未就绪自动拦截</small>
       </footer>
 
       {(detail || detailLoading) && (

@@ -1759,6 +1759,12 @@ describe('SuperAgent MCP Server', () => {
       expect(saThread?.linkedProjectIds).toContain('proj-1');
       expect(saThread?.dispatchedCount).toBe(1);
       expect(threads.some((t) => t.conversationId === workerConvId)).toBe(false);
+      const outsideProj = (
+        liveRes.structuredContent as {
+          projects: Array<{ project: { id: string } }>;
+        }
+      ).projects.find((p) => p.project.id === 'outside-of-project');
+      expect(outsideProj).toBeUndefined();
 
       const threadRes = await client.callTool({
         name: 'ui_get_conversation_thread',

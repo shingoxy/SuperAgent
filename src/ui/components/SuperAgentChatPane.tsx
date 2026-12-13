@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AttentionRecord,
   ConversationThreadPayload,
   ConversationThreadSummary,
   ProjectDeckCard,
   ProjectStatus,
+  TicketControlAction,
 } from '../../core/types.js';
 import { formatLocalClockTime } from '../time';
 
@@ -14,6 +16,21 @@ export interface SuperAgentChatPaneProps {
   readonly activeThread: ConversationThreadPayload | null;
   readonly threadLoading: boolean;
   readonly activeProjectFilter: string | null;
+  readonly primaryAttention?: AttentionRecord | null;
+  readonly attentionCard?: ProjectDeckCard | null;
+  readonly decisionCards?: readonly ProjectDeckCard[];
+  readonly onResolveAttention?: (
+    attention: AttentionRecord,
+    option: string,
+    card: ProjectDeckCard | null,
+  ) => void;
+  readonly onControlCard?: (
+    action: TicketControlAction,
+    card: ProjectDeckCard,
+    note?: string,
+  ) => void;
+  readonly onSuperAgentTriage?: (card: ProjectDeckCard) => void;
+  readonly onInspectCard?: (card: ProjectDeckCard) => void;
   readonly onProjectFilterChange: (projectId: string | null) => void;
   readonly onSelectThread: (conversationId: string | null) => void;
   readonly onStartNewChapter: (fromConvId: string | null) => void;
@@ -90,6 +107,13 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   activeThread,
   threadLoading,
   activeProjectFilter,
+  primaryAttention,
+  attentionCard,
+  decisionCards = [],
+  onResolveAttention,
+  onControlCard,
+  onSuperAgentTriage,
+  onInspectCard,
   onProjectFilterChange,
   onSelectThread,
   onStartNewChapter,
@@ -205,7 +229,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
 
       {activeThread && turnCount >= 30 && (
         <div className="notice-banner chat-handoff-banner" data-testid="chapter-handoff-banner">
-          <span>当前篇章已对话 {turnCount} 轮，建议开启新篇章以保持上下文清晰与响应速度。</span>
+          <span>已对话 {turnCount} 轮，建议开启新篇章（自动带记忆接力）。</span>
           <button
             type="button"
             className="btn btn-primary btn-compact"
@@ -216,20 +240,109 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
         </div>
       )}
 
+      {(primaryAttention || decisionCards.length > 0) && (
+        <div className="left-decision-queue" data-testid="left-decision-queue">
+          <div className="decision-queue-title">
+            ⚡ 待你裁决 ({(primaryAttention ? 1 : 0) + decisionCards.length})
+          </div>
+          {primaryAttention && (
+            <div className="hub-question" data-testid="hub-decision-box">
+              <strong>待你决策 · {attentionCard?.project.name ?? '受管工单'}</strong>
+              <div className="hub-question-body">{primaryAttention.question}</div>
+              <div className="card-actions">
+                {(primaryAttention.options.length > 0
+                  ? primaryAttention.options
+                  : ['批准继续', '暂停等待']
+                ).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className="btn btn-yes btn-compact"
+                    onClick={() =>
+                      onResolveAttention?.(primaryAttention, opt, attentionCard ?? null)
+                    }
+                  >
+                    {opt}
+                  </button>
+                ))}
+                {attentionCard && onSuperAgentTriage && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => onSuperAgentTriage(attentionCard)}
+                  >
+                    💬 交 SuperAgent 讨论
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {decisionCards.map((card) => (
+            <div key={card.project.id} className="decision-card" data-testid="left-decision-card">
+              <div className="decision-card-head">
+                <strong>{card.project.name}</strong>
+                <span className="stamp st-amber">{card.attentionAssessment.reasonLabel}</span>
+              </div>
+              <div className="card-meta line-clamp-2">
+                {card.turnDigest?.actionNeeded || card.attentionAssessment.actionPrompt}
+              </div>
+              <div className="card-actions">
+                {card.activeTicket && card.status === 'review' && onControlCard && (
+                  <button
+                    type="button"
+                    className="btn btn-emerald btn-compact"
+                    onClick={() => onControlCard('approve', card, '左侧裁决批准通过')}
+                  >
+                    批准通过
+                  </button>
+                )}
+                {card.turnDigest && !card.turnDigest.acknowledged && onControlCard && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    data-testid="ack-turn-btn"
+                    onClick={() => onControlCard('ack', card, '左侧已阅确认')}
+                  >
+                    已阅确认
+                  </button>
+                )}
+                {onSuperAgentTriage && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-compact"
+                    onClick={() => onSuperAgentTriage(card)}
+                  >
+                    🧭 交 SuperAgent 处理
+                  </button>
+                )}
+                {onInspectCard && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => onInspectCard(card)}
+                  >
+                    查看对照
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="chat-timeline" data-testid="chat-context-timeline">
         {!activeThreadId ? (
           <div className="chat-empty-hint">
-            直接把想法、项目情况或要做的事告诉 SuperAgent，它会自动结合全机记忆与项目目录决定直接回复或拆单派给右侧项目。
+            直接告诉 SuperAgent 想法、近况或需求，它会自动结合记忆与项目目录答复或拆单派发。
           </div>
         ) : threadLoading && (!activeThread || activeThread.conversationId !== activeThreadId) ? (
-          <div className="chat-empty-hint">正在读取 SuperAgent 对话上下文...</div>
+          <div className="chat-empty-hint">正在读取上下文...</div>
         ) : !activeThread || !activeThread.fileExists ? (
-          <div className="chat-empty-hint">新篇章已就绪，请直接在下方发送消息。</div>
+          <div className="chat-empty-hint">新篇章已就绪，可直接发言。</div>
         ) : visibleMessages.length === 0 ? (
           <div className="chat-empty-hint">
-            {activeProjectFilter
-              ? '当前篇章中暂无命中该项目的筛选消息。'
-              : '暂无可读对话消息，可在下方直接向 SuperAgent 提问。'}
+            {activeProjectFilter ? '暂无命中该项目的消息。' : '暂无消息记录，可直接提问。'}
           </div>
         ) : (
           visibleMessages.map((msg) => {

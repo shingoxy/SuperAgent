@@ -404,6 +404,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   };
 
   const primaryConv = card.activeConversations[0] ?? card.recentConversations[0] ?? null;
+  const isSlimGlobal = surface === 'global';
   const fxClass = `fx-${status}`;
   const doneSteps = countDoneSteps(card);
   const workers = compact ? [] : extractProjectWorkers(card);
@@ -510,11 +511,13 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             }`}
             data-testid="highlight-banner"
           >
-            需你处理（{attentionAssessment.reasonLabel}）：{attentionAssessment.actionPrompt}
+            {isSlimGlobal
+              ? `⚡ ${attentionAssessment.reasonLabel} · 已汇流左侧待裁决`
+              : `需你处理（${attentionAssessment.reasonLabel}）：${attentionAssessment.actionPrompt}`}
           </div>
         ) : (
           attentionAssessment.triageSummary && (
-            <div className="triage-note" data-testid="triage-note">
+            <div className="triage-note line-clamp-2" data-testid="triage-note">
               🧭 {attentionAssessment.triageSummary}
             </div>
           )
@@ -545,7 +548,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
 
       {/* 第 4 层：项目下辖 Child Worker 卡片 */}
       {workers.length > 0 && (
-        <div className={`branch-workers${workers.length > 1 ? ' is-multi' : ''}`}>
+        <div className="branch-workers">
           {workers.map((worker, idx) => {
             const hasMatchingAudit = Boolean(
               latestAudit &&
@@ -565,6 +568,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               : idx === 0
                 ? fxClass
                 : `fx-${worker.workerStatus}`;
+            const showDigestBox = Boolean(
+              turnDigest && !turnDigest.acknowledged && idx === digestWorkerIdx,
+            );
 
             return (
               <article
@@ -586,7 +592,18 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                 </div>
 
                 <div className="worker-title">{worker.title}</div>
-                <p className="worker-summary">{worker.summary}</p>
+                {isSlimGlobal && showDigestBox ? (
+                  <div className="card-meta">
+                    {turnDigest!.modifiedFilesCount > 0
+                      ? `改 ${turnDigest!.modifiedFilesCount} 文件 · `
+                      : ''}
+                    执行 {turnDigest!.commandsCount} 命令
+                  </div>
+                ) : (
+                  <p className={`worker-summary${isSlimGlobal ? ' line-clamp-2' : ''}`}>
+                    {worker.summary}
+                  </p>
+                )}
 
                 <div className="step-track" aria-label="阶段进度轨道">
                   <i className={stepSegClass(workerSteps.execute)} title="① 执行" />
@@ -612,7 +629,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                   <span>{formatRelativeTime(worker.lastActivityMs)}</span>
                 </div>
 
-                {idx === 0 && pendingAttention && pendingAttention.options.length > 0 && (
+                {!isSlimGlobal && idx === 0 && pendingAttention && pendingAttention.options.length > 0 && (
                   <div className="card-actions">
                     {pendingAttention.options.map((opt) => (
                       <button
@@ -627,10 +644,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                   </div>
                 )}
 
-                {turnDigest && !turnDigest.acknowledged && idx === digestWorkerIdx && (
+                {showDigestBox && turnDigest && (
                   <div className="digest-box" data-testid="turn-digest-box">
-                    <div>
-                      <strong>生成了什么：</strong>
+                    <div className={isSlimGlobal ? 'line-clamp-2' : undefined}>
+                      <strong>重点输出：</strong>
                       <span>{turnDigest.whatGenerated}</span>
                     </div>
                     {(turnDigest.recoveredErrorCount ?? 0) > 0 && !turnDigest.actionNeeded && (
@@ -639,12 +656,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       </div>
                     )}
                     {turnDigest.actionNeeded && (
-                      <div className="digest-action">
+                      <div className={`digest-action${isSlimGlobal ? ' line-clamp-2' : ''}`}>
                         <strong>需你确认：</strong>
                         <span>{turnDigest.actionNeeded}</span>
                       </div>
                     )}
-                    {onQuickReply && (
+                    {!isSlimGlobal && onQuickReply && (
                       <>
                         {replyAttachments.length > 0 && (
                           <div className="attachment-strip" data-testid="quick-reply-attachments">
@@ -756,7 +773,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                   <div className="card-actions">
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className={`btn btn-primary${isSlimGlobal ? ' btn-compact' : ''}`}
                       onClick={() => onSelect(card, worker.conversationId)}
                     >
                       查看对照
@@ -765,15 +782,15 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                     {onSuperAgentTriage && (
                       <button
                         type="button"
-                        className="btn"
+                        className={`btn${isSlimGlobal ? ' btn-compact' : ''}`}
                         data-testid="superagent-triage-btn"
                         onClick={() => onSuperAgentTriage(card)}
                       >
-                        🧭 交 SuperAgent 研判
+                        {isSlimGlobal ? '→ 交左侧裁决' : '🧭 交 SuperAgent 研判'}
                       </button>
                     )}
 
-                    {activeTicket && status === 'review' && (
+                    {!isSlimGlobal && activeTicket && status === 'review' && (
                       <button
                         type="button"
                         className="btn btn-emerald"
@@ -783,7 +800,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       </button>
                     )}
 
-                    {summaryPacket.ready && !latestAudit && (activeTicket || primaryConv) && (
+                    {!isSlimGlobal && summaryPacket.ready && !latestAudit && (activeTicket || primaryConv) && (
                       <button
                         type="button"
                         className="btn btn-emerald"
@@ -793,7 +810,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       </button>
                     )}
 
-                    {activeTicket && (
+                    {!isSlimGlobal && activeTicket && (
                       <button
                         type="button"
                         className="btn"
