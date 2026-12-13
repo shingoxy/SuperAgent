@@ -786,7 +786,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                         data-testid="superagent-triage-btn"
                         onClick={() => onSuperAgentTriage(card)}
                       >
-                        {isSlimGlobal ? '→ 交左侧裁决' : '🧭 交 SuperAgent 研判'}
+                        {isSlimGlobal ? '← 交左侧裁决' : '🧭 交 SuperAgent 研判'}
                       </button>
                     )}
 
