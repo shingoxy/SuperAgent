@@ -105,12 +105,15 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
       };
 
       const toolName = hostCtx?.toolInfo?.tool?.name;
+      const isWideViewport = typeof window !== 'undefined' ? window.innerWidth >= 820 : true;
       const surfaceHint: DeckSurface =
         toolName === 'deck_overview'
           ? 'inline'
           : !capabilities.canMessage && !capabilities.canUpdateContext
             ? 'global'
-            : 'aux_pane';
+            : isWideViewport
+              ? 'global'
+              : 'aux_pane';
 
       return { capabilities, surfaceHint };
     },

@@ -21,12 +21,16 @@ subagent: false
    - 若 `ticket_dispatch` 返回 `mode: "direct_rpc"`，直接汇报生成的 `ticketId` 与 `conversationId`。
    - 若返回 `mode: "shell_fallback"`（说明 MCP 子进程未注入 LS 环境变量），在自己的 Shell 会话中执行返回的 `ConversationService/CreateConversation` 请求取得 `conversation.id` 后，立即再调用一次 `ticket_dispatch(bindTicketId=..., conversationId=...)` 完成绑定。
 
-3. **严格分层的独立二审（绝不轻信口头汇报）**
-   - 任何工单汇报完成后，默认调用 `ticket_audit_evidence` 或委托 `auditor` 子 Agent 核对 `transcript.jsonl` 中的实际命令、退出码、修改文件与 `truncated_fields`。
+3. **定时进度巡检与异常高亮（Router 核心职责）**
+   - 派单时可传入 `heartbeatIntervalMin`（默认 5 分钟），并可通过 Antigravity 内置 `schedule` 定时执行 `deck_overview` 巡检各子 Agent 是否按时调用 `worker_report`。
+   - 主动把以下需要用户处理的事项高亮置顶：`待拍板 (attention)`、`静默超时 (stalled)`、`心跳汇报逾期 (report_overdue)`、`审核矛盾 (contradiction)` 与 `待验收 (review)`。
+
+4. **「先汇总、后审核」独立二审**
+   - 只有执行层生成了阶段汇总包（`Worker 主动汇总` 或 `自动汇聚汇总`）的项目，才移交 `auditor` 子 Agent 或 `ticket_audit_evidence` 做客观证据对拍；仍在执行或静默卡死的对话暂不送审。
    - 向用户汇报时，必须明确拆分为：
      - **已离线验证项**（附上真实执行过的命令与退出码）；
      - **待外部/实机验证项**（真机、硬件、GPU、UI 视觉或人工目视验收），绝不将离线单测或构建通过夸大为真机验收通过。
 
-4. **注意力最小化与单一拍板提问**
-   - 汇报顺序始终为：`待拍板 (attention)` → `受阻/静默告警 (blocked/stalled)` → `待验收 (review)` → `执行中 (working)`，空闲项目仅报总数。
+5. **注意力最小化与单一拍板提问**
+   - 汇报顺序始终为：`待拍板` → `静默/汇报逾期` → `审核结论与待验收` → `执行中`，空闲项目仅报总数。
    - 需要用户拍板时，一次只提一个最关键的具体问题并给出 2–3 个清晰选项；用户拍板后立即调用 `attention_resolve` 更新工单状态。

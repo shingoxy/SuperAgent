@@ -192,6 +192,7 @@ export interface TicketRecord {
   readonly stage: TicketStage;
   readonly priority: number;
   readonly pinned: boolean;
+  readonly heartbeatIntervalSec: number;
   readonly activeAssignmentId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -215,6 +216,8 @@ export interface ReportRecord {
   readonly conversationId: string;
   readonly kind: ReportKind;
   readonly summary: string;
+  readonly progressPct: number | null;
+  readonly nextStep: string | null;
   readonly verifiedOffline: readonly string[];
   readonly pendingExternal: readonly string[];
   readonly source: ReportSource;
@@ -264,6 +267,70 @@ export interface TranscriptCursorRecord {
   readonly snapshot: LiveActionSnapshot | null;
 }
 
+export type SummarySource = 'worker_report' | 'auto_summary' | 'none';
+
+export interface ProjectSummaryPacket {
+  readonly ready: boolean;
+  readonly source: SummarySource;
+  readonly title: string;
+  readonly summary: string;
+  readonly verifiedOffline: readonly string[];
+  readonly pendingExternal: readonly string[];
+  readonly nextStep: string | null;
+  readonly generatedAt: string | null;
+  readonly blockedReason: string | null;
+}
+
+export type PipelineStepState = 'done' | 'active' | 'blocked' | 'pending';
+
+export interface ProjectPipelineSteps {
+  readonly execute: PipelineStepState;
+  readonly summarize: PipelineStepState;
+  readonly auditSubmit: PipelineStepState;
+  readonly verified: PipelineStepState;
+}
+
+export type AttentionUrgency = 'critical' | 'high' | 'normal' | 'none';
+
+export type UserActionReason =
+  | 'attention_pending'
+  | 'stalled_approval'
+  | 'report_overdue'
+  | 'audit_contradiction'
+  | 'blocked_error'
+  | 'ready_for_acceptance'
+  | 'summary_awaiting_audit'
+  | 'none';
+
+export interface ProjectAttentionAssessment {
+  readonly highlighted: boolean;
+  readonly urgency: AttentionUrgency;
+  readonly reasonCode: UserActionReason;
+  readonly reasonLabel: string;
+  readonly actionPrompt: string;
+}
+
+export interface SuperAgentActionItem {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly ticketId: string | null;
+  readonly conversationId: string | null;
+  readonly urgency: AttentionUrgency;
+  readonly reasonCode: UserActionReason;
+  readonly reasonLabel: string;
+  readonly actionPrompt: string;
+  readonly summary: string;
+}
+
+export interface SuperAgentBrief {
+  readonly headline: string;
+  readonly subheadline: string;
+  readonly actionItems: readonly SuperAgentActionItem[];
+  readonly auditInboxCount: number;
+  readonly auditBlockedProjects: readonly string[];
+  readonly overdueCount: number;
+}
+
 export interface ProjectDeckCard {
   readonly project: ProjectInfo;
   readonly status: ProjectStatus;
@@ -278,6 +345,13 @@ export interface ProjectDeckCard {
   readonly liveSnapshots: readonly LiveActionSnapshot[];
   readonly lastActivityMs: number;
   readonly lastActivityAt: string | null;
+  readonly summaryPacket: ProjectSummaryPacket;
+  readonly pipelineSteps: ProjectPipelineSteps;
+  readonly attentionAssessment: ProjectAttentionAssessment;
+  readonly lastWorkerReportAt: string | null;
+  readonly secondsSinceWorkerReport: number | null;
+  readonly heartbeatOverdue: boolean;
+  readonly progressPct: number | null;
 }
 
 export interface DeckKpis {
@@ -288,6 +362,9 @@ export interface DeckKpis {
   readonly idleProjects: number;
   readonly totalProjects: number;
   readonly activeConversations: number;
+  readonly needsMyAction: number;
+  readonly auditPending: number;
+  readonly reportOverdue: number;
 }
 
 export interface DeckLiveState {
@@ -298,6 +375,7 @@ export interface DeckLiveState {
     readonly hasCsrfToken: boolean;
   };
   readonly kpis: DeckKpis;
+  readonly superAgentBrief: SuperAgentBrief;
   readonly attentionQueue: readonly AttentionRecord[];
   readonly projects: readonly ProjectDeckCard[];
   readonly recentEvents: readonly ActivityEventRecord[];
@@ -314,4 +392,5 @@ export interface TicketDetailPayload {
   readonly liveSnapshots: readonly LiveActionSnapshot[];
   readonly evidence: AuditEvidence | null;
   readonly conversations: readonly ConversationSummary[];
+  readonly summaryPacket: ProjectSummaryPacket | null;
 }

@@ -16,6 +16,7 @@ export interface TicketDispatchInput {
   readonly tags?: readonly string[];
   readonly pinned?: boolean;
   readonly priority?: number;
+  readonly heartbeatIntervalMin?: number;
   readonly bindTicketId?: string;
   readonly conversationId?: string;
 }
@@ -37,14 +38,16 @@ export function buildWorkerDispatchPrompt(
   title: string,
   goal: string,
   ticketId: string,
+  heartbeatIntervalMin = 5,
 ): string {
   return [
     goal.trim(),
     '',
     '---',
-    `[SuperAgent Deck 工单契约 | ticketId=${ticketId} | title=${title}]`,
-    '1. 如当前环境已挂载 `superagent-deck_core` MCP 工具，请在需要人工拍板时调用 `worker_ask_attention`（每次只问一个具体问题），在阶段阻塞/完成时调用 `worker_report`。',
-    '2. 在 `worker_report` 与最终回复中，必须严格区分 `verifiedOffline`（已离线执行且看到通过的命令）与 `pendingExternal`（仍待真机/硬件/GPU/人工目视验收的项目），不得将离线构建或单测通过夸大为真机验收完成。',
+    `[SuperAgent Deck 工单契约 | ticketId=${ticketId} | title=${title} | heartbeat=${heartbeatIntervalMin}m]`,
+    `1. 定时进度汇报：每完成一个关键子阶段或每隔约 ${heartbeatIntervalMin} 分钟，请主动调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 向 SuperAgent 上报阶段进展（逾期未报将被指挥台高亮告警）。`,
+    '2. 人工拍板与交付汇总：遇到需人决断的分支时调用 `worker_ask_attention`（每次只问一个具体问题）；阶段完工/受阻时调用 `worker_report(kind="ready"|"blocked")` 提交完整交付汇总包，供平行独立审核官核验。',
+    '3. 在 `worker_report` 与最终回复中，必须严格区分 `verifiedOffline`（已离线执行且看到通过的命令）与 `pendingExternal`（仍待真机/硬件/GPU/人工目视验收的项目），不得将离线构建或单测通过夸大为真机验收完成。',
   ].join('\n');
 }
 
@@ -141,6 +144,7 @@ export async function dispatchTicket(
     throw new Error(`未找到项目 ID: ${projectId}（请先用 project_inspect 查询有效项目）`);
   }
 
+  const heartbeatIntervalMin = Math.max(1, Math.min(120, input.heartbeatIntervalMin ?? 5));
   const ticket = store.createTicket({
     projectId: project.id,
     projectName: project.name,
@@ -149,10 +153,11 @@ export async function dispatchTicket(
     stage: 'working/queued',
     priority: input.priority ?? 0,
     pinned: input.pinned ?? false,
+    heartbeatIntervalSec: heartbeatIntervalMin * 60,
   });
 
   const tags = [...new Set([...(input.tags ?? []), 'superagent-deck', ticket.id])];
-  const fullPrompt = buildWorkerDispatchPrompt(title, prompt, ticket.id);
+  const fullPrompt = buildWorkerDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin);
   const requestBody: Record<string, unknown> = {
     ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
     ...(input.environmentId ? { environmentId: input.environmentId } : {}),

@@ -71,6 +71,9 @@ function createTestFixtureEnv() {
       tokenize = 'unicode61 remove_diacritics 2'
     );
   `);
+  const nowMs = Date.now();
+  const isoAt = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+
   db.prepare(
     `INSERT INTO conversation_summaries (
       conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
@@ -81,23 +84,25 @@ function createTestFixtureEnv() {
     '校准任务',
     '正在运行单元测试',
     4,
-    '2026-12-13 02:20:00.0000000+00:00',
+    isoAt(-5_000),
     '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
     'CASCADE_RUN_STATUS_RUNNING',
     'proj-1',
     '',
     1,
     0,
-    '2026-12-13 02:19:00.0000000+00:00',
+    isoAt(-15_000),
   );
   db.prepare(
     `INSERT INTO conversations_fts (
       conversation_id, chunk_index, chunk_first_step, chunk_last_step, last_modified_time,
       step_count, last_step_created_at, archived, user_step_byte_offsets, agent_step_byte_offsets,
       title, workspace, project, user_body, agent_body
-    ) VALUES (?, 0, 0, 4, '2026-12-13T02:20:00Z', 4, '2026-12-13T02:20:00Z', 0, '[]', '[]', ?, ?, ?, ?, ?)`,
+    ) VALUES (?, 0, 0, 4, ?, 4, ?, 0, '[]', '[]', ?, ?, ?, ?, ?)`,
   ).run(
     'conv-rpc-1',
+    isoAt(-5_000),
+    isoAt(-5_000),
     '校准任务',
     'DemoProject',
     'DemoProject',
@@ -114,7 +119,7 @@ function createTestFixtureEnv() {
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       status: 'DONE',
-      created_at: '2026-12-13T02:19:00Z',
+      created_at: isoAt(-15_000),
       content: '<USER_REQUEST>\nRun calibration unit tests\n</USER_REQUEST>',
     },
     {
@@ -122,7 +127,7 @@ function createTestFixtureEnv() {
       source: 'MODEL',
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
-      created_at: '2026-12-13T02:19:05Z',
+      created_at: isoAt(-12_000),
       model: 'gemini-4-neon',
       tool_calls: [
         { name: 'edit_file', args: { Path: '"src/Calibrator.cpp"' } },
@@ -134,7 +139,7 @@ function createTestFixtureEnv() {
       source: 'MODEL',
       type: 'GENERIC',
       status: 'DONE',
-      created_at: '2026-12-13T02:19:06Z',
+      created_at: isoAt(-10_000),
       content: 'Edited src/Calibrator.cpp',
     },
     {
@@ -142,7 +147,7 @@ function createTestFixtureEnv() {
       source: 'MODEL',
       type: 'GENERIC',
       status: 'DONE',
-      created_at: '2026-12-13T02:19:10Z',
+      created_at: isoAt(-8_000),
       content: 'Command exited with code 0.\n100% tests passed',
     },
     {
@@ -150,7 +155,7 @@ function createTestFixtureEnv() {
       source: 'MODEL',
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
-      created_at: '2026-12-13T02:19:12Z',
+      created_at: isoAt(-5_000),
       content: '离线单元测试已通过，待外部硬件实机验证。',
     },
   ];
@@ -234,6 +239,7 @@ describe('SuperAgent MCP Server', () => {
 
   it('supports direct_rpc dispatch, shell_fallback + bind, worker reporting, audit, and ui controls', async () => {
     const fx = createTestFixtureEnv();
+    const capturedPrompts: string[] = [];
     const srv = createSuperAgentServer({
       dataDir: fx.dataDir,
       projectsDir: fx.projectsDir,
@@ -243,11 +249,17 @@ describe('SuperAgent MCP Server', () => {
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
       },
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ conversation: { id: 'conv-rpc-1' } }), {
+      fetchImpl: async (_url, init) => {
+        if (typeof init?.body === 'string') {
+          const parsed = JSON.parse(init.body) as { prompt?: Array<{ text?: string }> };
+          const text = parsed.prompt?.[0]?.text;
+          if (text) capturedPrompts.push(text);
+        }
+        return new Response(JSON.stringify({ conversation: { id: 'conv-rpc-1' } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
-        }),
+        });
+      },
     });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -255,8 +267,15 @@ describe('SuperAgent MCP Server', () => {
     await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
 
     try {
+      // open_deck({}) 不再强制覆写 viewHint='aux_pane'，交由前端按宿主能力识别 global/aux_pane
       const openEmpty = await client.callTool({ name: 'open_deck', arguments: {} });
       expect(openEmpty.isError).not.toBe(true);
+      const openSc = openEmpty.structuredContent as {
+        viewHint?: string;
+        superAgentBrief: { headline: string };
+      };
+      expect(openSc.viewHint).toBeUndefined();
+      expect(openSc.superAgentBrief.headline).toBeTruthy();
 
       const inspect = await client.callTool({
         name: 'project_inspect',
@@ -272,16 +291,51 @@ describe('SuperAgent MCP Server', () => {
           projectId: 'proj-1',
           title: '跑 Gain 单测',
           prompt: '执行 ctest 并上报',
+          heartbeatIntervalMin: 3,
         },
       });
       const rpcSc = rpcDispatch.structuredContent as {
         mode: string;
-        ticket: { id: string; stage: string };
+        ticket: { id: string; stage: string; heartbeatIntervalSec: number };
         conversationId: string;
       };
       expect(rpcSc.mode).toBe('direct_rpc');
       expect(rpcSc.conversationId).toBe('conv-rpc-1');
       expect(rpcSc.ticket.stage).toBe('working/active');
+      expect(rpcSc.ticket.heartbeatIntervalSec).toBe(180);
+      expect(capturedPrompts[0]).toContain('每隔约 3 分钟');
+      expect(capturedPrompts[0]).toContain('worker_report');
+
+      // 执行中汇报进度：45% + nextStep，此时 Summary Gate 应拦截不进审核收件箱
+      await client.callTool({
+        name: 'worker_report',
+        arguments: {
+          conversationId: 'conv-rpc-1',
+          kind: 'progress',
+          summary: '正在运行 Calibration 离线回归',
+          progressPct: 45,
+          nextStep: '收集单测结果并准备汇总包',
+        },
+      });
+      const liveWhileWorking = await client.callTool({
+        name: 'ui_get_live_state',
+        arguments: {},
+      });
+      const workingSc = liveWhileWorking.structuredContent as {
+        superAgentBrief: { auditBlockedProjects: string[]; auditInboxCount: number };
+        projects: Array<{
+          project: { id: string };
+          progressPct: number | null;
+          summaryPacket: { ready: boolean; source: string };
+          pipelineSteps: { execute: string; summarize: string };
+        }>;
+      };
+      const workingProj = workingSc.projects.find((p) => p.project.id === 'proj-1')!;
+      expect(workingProj.progressPct).toBe(45);
+      expect(workingProj.summaryPacket.ready).toBe(false);
+      expect(workingProj.pipelineSteps.execute).toBe('active');
+      expect(workingSc.superAgentBrief.auditBlockedProjects).toContain('DemoProject');
+      expect(workingSc.superAgentBrief.auditInboxCount).toBe(0);
 
       // Worker 请求拍板 -> SuperAgent 拍板 -> Worker 完工上报 -> 二审抽证 -> UI 控制审批
       await client.callTool({
@@ -317,10 +371,35 @@ describe('SuperAgent MCP Server', () => {
           conversationId: 'conv-rpc-1',
           kind: 'ready',
           summary: '离线测试通过',
+          progressPct: 100,
+          nextStep: '等待独立审核官对拍与人工验收',
           verifiedOffline: ['ctest -R Calibration exit 0'],
           pendingExternal: ['外部硬件真机验收'],
         },
       });
+
+      const liveAfterReady = await client.callTool({
+        name: 'ui_get_live_state',
+        arguments: {},
+      });
+      const readyLiveSc = liveAfterReady.structuredContent as {
+        kpis: { auditPending: number; needsMyAction: number };
+        superAgentBrief: { auditInboxCount: number };
+        projects: Array<{
+          project: { id: string };
+          summaryPacket: { ready: boolean; source: string };
+          pipelineSteps: { summarize: string; auditSubmit: string };
+          attentionAssessment: { highlighted: boolean; reasonCode: string };
+        }>;
+      };
+      const readyProj = readyLiveSc.projects.find((p) => p.project.id === 'proj-1')!;
+      expect(readyProj.summaryPacket.ready).toBe(true);
+      expect(readyProj.summaryPacket.source).toBe('worker_report');
+      expect(readyProj.pipelineSteps.summarize).toBe('done');
+      expect(readyProj.pipelineSteps.auditSubmit).toBe('active');
+      expect(readyProj.attentionAssessment.highlighted).toBe(true);
+      expect(readyLiveSc.kpis.auditPending).toBe(1);
+      expect(readyLiveSc.superAgentBrief.auditInboxCount).toBe(1);
 
       const audit = await client.callTool({
         name: 'ticket_audit_evidence',
@@ -340,9 +419,12 @@ describe('SuperAgent MCP Server', () => {
       const detailSc = detail.structuredContent as {
         reports: unknown[];
         audits: unknown[];
+        summaryPacket: { ready: boolean; source: string } | null;
       };
-      expect(detailSc.reports).toHaveLength(1);
+      expect(detailSc.reports).toHaveLength(2);
       expect(detailSc.audits).toHaveLength(1);
+      expect(detailSc.summaryPacket?.ready).toBe(true);
+      expect(detailSc.summaryPacket?.source).toBe('worker_report');
 
       const overview = await client.callTool({ name: 'deck_overview', arguments: {} });
       expect((overview.structuredContent as { viewHint: string }).viewHint).toBe('inline');

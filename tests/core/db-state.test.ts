@@ -1,13 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openLedgerDb } from '../../src/core/db.js';
 import {
+  assessProjectForSuperAgent,
+  buildSuperAgentBrief,
+  computePipelineSteps,
   computeProjectStatus,
   deriveStageFromControlAction,
   deriveStageFromReportKind,
+  evaluateSummaryPacket,
 } from '../../src/core/state-machine.js';
+import type { ProjectDeckCard, TicketRecord } from '../../src/core/types.js';
 
 const tempDirs: string[] = [];
 
@@ -97,14 +103,16 @@ describe('SQLite WAL ledger & state machine', () => {
     expect(deriveStageFromReportKind('failed')).toBe('person/blocked');
     expect(deriveStageFromControlAction('approve')).toBe('completed');
 
-    const baseTicket = {
+    const baseTicket: TicketRecord = {
       id: 't1',
       projectId: 'p1',
       projectName: 'P1',
       title: 'T1',
       goal: 'G1',
+      stage: 'working/active',
       priority: 0,
       pinned: false,
+      heartbeatIntervalSec: 300,
       activeAssignmentId: null,
       createdAt: '2026-12-13T00:00:00Z',
       updatedAt: '2026-12-13T00:00:00Z',
@@ -141,5 +149,320 @@ describe('SQLite WAL ledger & state machine', () => {
         [],
       ),
     ).toBe('attention');
+  });
+
+  it('migrates legacy v1 schema columns idempotently and persists progressPct/nextStep', () => {
+    const dbPath = makeTempDbPath();
+    // 构造缺省新列的旧版 schema_version='1' 数据库
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+      CREATE TABLE tickets (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL DEFAULT '',
+        stage TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        active_assignment_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE assignments (
+        id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        last_heartbeat_at TEXT
+      );
+      CREATE TABLE reports (
+        id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        assignment_id TEXT,
+        conversation_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        verified_offline TEXT NOT NULL DEFAULT '[]',
+        pending_external TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    legacy.close();
+
+    const db = openLedgerDb(dbPath);
+    try {
+      const ticket = db.createTicket({
+        projectId: 'proj-legacy',
+        projectName: 'DemoLegacy',
+        title: '迁移验证工单',
+        goal: '验证旧表迁移',
+        heartbeatIntervalSec: 180,
+      });
+      expect(ticket.heartbeatIntervalSec).toBe(180);
+
+      const progressReport = db.insertReport({
+        ticketId: ticket.id,
+        conversationId: 'conv-legacy-1',
+        kind: 'progress',
+        summary: '已完成模块 A 改造，正在运行离线测试',
+        progressPct: 65,
+        nextStep: '运行 vitest 全量测试并提交 ready 汇总',
+        source: 'worker_tool',
+      });
+      expect(progressReport.progressPct).toBe(65);
+      expect(progressReport.nextStep).toBe('运行 vitest 全量测试并提交 ready 汇总');
+
+      const reports = db.listReportsByTicket(ticket.id);
+      expect(reports[0]?.progressPct).toBe(65);
+      expect(reports[0]?.nextStep).toBe('运行 vitest 全量测试并提交 ready 汇总');
+    } finally {
+      db.close();
+    }
+
+    const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = inspectDb
+        .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
+        .get() as { value: string };
+      expect(row.value).toBe('2');
+    } finally {
+      inspectDb.close();
+    }
+  });
+
+  it('evaluates summary gate, 4-step pipeline, urgency highlight, and SuperAgent brief', () => {
+    const ticket: TicketRecord = {
+      id: 't_eval',
+      projectId: 'proj-eval',
+      projectName: 'DemoEval',
+      title: '完成改造',
+      goal: '验证双轨门禁',
+      stage: 'working/active',
+      priority: 0,
+      pinned: false,
+      heartbeatIntervalSec: 300,
+      activeAssignmentId: 'asg_eval',
+      createdAt: '2026-12-13T00:00:00Z',
+      updatedAt: '2026-12-13T00:05:00Z',
+    };
+
+    // 1. 执行中仅有 progress 汇报时，Summary Gate 拦截不放行审核
+    const workingPacket = evaluateSummaryPacket({
+      ticket,
+      status: 'working',
+      reports: [
+        {
+          id: 'rpt_p',
+          ticketId: ticket.id,
+          assignmentId: 'asg_eval',
+          conversationId: 'conv-eval',
+          kind: 'progress',
+          summary: '进行到 50%',
+          progressPct: 50,
+          nextStep: '完成单测',
+          verifiedOffline: [],
+          pendingExternal: [],
+          source: 'worker_tool',
+          createdAt: '2026-12-13T00:04:00Z',
+        },
+      ],
+      liveSnapshot: null,
+      recentConversation: null,
+    });
+    expect(workingPacket.ready).toBe(false);
+    expect(workingPacket.source).toBe('none');
+    expect(workingPacket.blockedReason).toContain('仍在执行中');
+
+    // 2. Worker 提交 ready 汇报后放行审核，4 段轨道进入送审待核验
+    const readyPacket = evaluateSummaryPacket({
+      ticket: { ...ticket, stage: 'person/review' },
+      status: 'review',
+      reports: [
+        {
+          id: 'rpt_r',
+          ticketId: ticket.id,
+          assignmentId: 'asg_eval',
+          conversationId: 'conv-eval',
+          kind: 'ready',
+          summary: '已完成修改并通过离线测试',
+          progressPct: 100,
+          nextStep: '等待二审与真机验证',
+          verifiedOffline: ['pnpm test pass'],
+          pendingExternal: ['实机 UI 目视'],
+          source: 'worker_tool',
+          createdAt: '2026-12-13T00:06:00Z',
+        },
+      ],
+      liveSnapshot: null,
+      recentConversation: null,
+    });
+    expect(readyPacket.ready).toBe(true);
+    expect(readyPacket.source).toBe('worker_report');
+
+    const reviewSteps = computePipelineSteps({
+      status: 'review',
+      summaryPacket: readyPacket,
+      latestAudit: null,
+      ticket: { ...ticket, stage: 'person/review' },
+    });
+    expect(reviewSteps).toEqual({
+      execute: 'done',
+      summarize: 'done',
+      auditSubmit: 'active',
+      verified: 'pending',
+    });
+
+    // 3. 普通已完成对话自动汇聚汇总包
+    const autoPacket = evaluateSummaryPacket({
+      ticket: null,
+      status: 'idle',
+      reports: [],
+      liveSnapshot: null,
+      recentConversation: {
+        conversationId: 'conv-auto',
+        title: '常规梳理',
+        preview: '已完成文档更新与校对',
+        stepCount: 4,
+        lastModifiedTime: '2026-12-13T01:00:00Z',
+        lastModifiedMs: Date.parse('2026-12-13T01:00:00Z'),
+        workspaceUris: [],
+        workspacePaths: [],
+        status: 'COMPLETED',
+        source: 'desktop',
+        projectId: 'proj-eval',
+        agentName: '',
+        parentConversationId: '',
+        nestingDepth: 0,
+        notFullyIdle: false,
+        killed: false,
+        lastUserInputTime: '2026-12-13T00:59:00Z',
+        lastUserInputMs: Date.parse('2026-12-13T00:59:00Z'),
+        lastUserInputStepIndex: 0,
+        groupId: '',
+      },
+    });
+    expect(autoPacket.ready).toBe(true);
+    expect(autoPacket.source).toBe('auto_summary');
+
+    // 4. 汇报逾期与审核矛盾判定及 SuperAgent 总编简报汇聚
+    const overdueAssessment = assessProjectForSuperAgent({
+      status: 'working',
+      ticket,
+      pendingAttention: null,
+      summaryPacket: workingPacket,
+      latestAudit: null,
+      liveSnapshot: null,
+      heartbeatOverdue: true,
+      secondsSinceWorkerReport: 420,
+    });
+    expect(overdueAssessment.highlighted).toBe(true);
+    expect(overdueAssessment.urgency).toBe('high');
+    expect(overdueAssessment.reasonCode).toBe('report_overdue');
+
+    const contradictionSteps = computePipelineSteps({
+      status: 'blocked',
+      summaryPacket: readyPacket,
+      latestAudit: {
+        id: 'aud_bad',
+        ticketId: ticket.id,
+        conversationId: 'conv-eval',
+        verdict: 'contradiction',
+        evidence: {
+          conversationId: 'conv-eval',
+          fileExists: true,
+          totalSteps: 3,
+          lastStepIndex: 2,
+          commands: [],
+          modifiedFiles: [],
+          errors: [
+            {
+              stepIndex: 2,
+              toolName: 'run_command',
+              status: 'ERROR',
+              message: 'exit 1',
+              createdAt: '2026-12-13T00:06:30Z',
+            },
+          ],
+          truncatedStepsCount: 0,
+          lastUserInput: '请完成改造',
+          lastAssistantReply: '已完成',
+          claimRisks: ['声明与命令结果矛盾'],
+          suggestedVerdict: 'contradiction',
+        },
+        notes: '矛盾',
+        auditedAt: '2026-12-13T00:07:00Z',
+      },
+      ticket,
+    });
+    expect(contradictionSteps.verified).toBe('blocked');
+
+    const cardOverdue: ProjectDeckCard = {
+      project: {
+        id: 'proj-overdue',
+        name: 'DemoOverdue',
+        folderPaths: [],
+        folderUris: [],
+        isSystem: false,
+        isOutsideProject: false,
+      },
+      status: 'working',
+      pinned: false,
+      activeTicket: ticket,
+      tickets: [ticket],
+      pendingAttention: null,
+      latestReport: null,
+      latestAudit: null,
+      activeConversations: [],
+      recentConversations: [],
+      liveSnapshots: [],
+      lastActivityMs: 0,
+      lastActivityAt: null,
+      summaryPacket: workingPacket,
+      pipelineSteps: computePipelineSteps({
+        status: 'working',
+        summaryPacket: workingPacket,
+        latestAudit: null,
+        ticket,
+      }),
+      attentionAssessment: overdueAssessment,
+      lastWorkerReportAt: null,
+      secondsSinceWorkerReport: 420,
+      heartbeatOverdue: true,
+      progressPct: 50,
+    };
+
+    const cardReady: ProjectDeckCard = {
+      ...cardOverdue,
+      project: { ...cardOverdue.project, id: 'proj-ready', name: 'DemoReady' },
+      status: 'review',
+      summaryPacket: readyPacket,
+      pipelineSteps: reviewSteps,
+      attentionAssessment: assessProjectForSuperAgent({
+        status: 'review',
+        ticket: { ...ticket, stage: 'person/review' },
+        pendingAttention: null,
+        summaryPacket: readyPacket,
+        latestAudit: null,
+        liveSnapshot: null,
+        heartbeatOverdue: false,
+        secondsSinceWorkerReport: 10,
+      }),
+      heartbeatOverdue: false,
+      progressPct: 100,
+    };
+
+    const brief = buildSuperAgentBrief([cardOverdue, cardReady]);
+    expect(brief.overdueCount).toBe(1);
+    expect(brief.auditInboxCount).toBe(1);
+    expect(brief.auditBlockedProjects).toEqual(['DemoOverdue']);
+    expect(brief.actionItems.map((x) => x.projectName)).toEqual(['DemoOverdue', 'DemoReady']);
+    expect(brief.headline).toContain('1 项高优异常/拍板');
   });
 });

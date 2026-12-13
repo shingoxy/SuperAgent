@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   stage TEXT NOT NULL,
   priority INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0,
+  heartbeat_interval_sec INTEGER NOT NULL DEFAULT 300,
   active_assignment_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -62,6 +63,8 @@ CREATE TABLE IF NOT EXISTS reports (
   conversation_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   summary TEXT NOT NULL,
+  progress_pct INTEGER,
+  next_step TEXT,
   verified_offline TEXT NOT NULL DEFAULT '[]',
   pending_external TEXT NOT NULL DEFAULT '[]',
   source TEXT NOT NULL,
@@ -143,6 +146,7 @@ function mapTicketRow(row: Record<string, unknown>): TicketRecord {
     stage: String(row.stage) as TicketStage,
     priority: Number(row.priority ?? 0),
     pinned: Boolean(row.pinned),
+    heartbeatIntervalSec: Number(row.heartbeat_interval_sec ?? 300),
     activeAssignmentId: row.active_assignment_id ? String(row.active_assignment_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -163,6 +167,7 @@ function mapAssignmentRow(row: Record<string, unknown>): AssignmentRecord {
 }
 
 function mapReportRow(row: Record<string, unknown>): ReportRecord {
+  const rawPct = row.progress_pct;
   return {
     id: String(row.id),
     ticketId: String(row.ticket_id),
@@ -170,6 +175,8 @@ function mapReportRow(row: Record<string, unknown>): ReportRecord {
     conversationId: String(row.conversation_id),
     kind: String(row.kind) as ReportKind,
     summary: String(row.summary),
+    progressPct: typeof rawPct === 'number' ? rawPct : null,
+    nextStep: row.next_step ? String(row.next_step) : null,
     verifiedOffline: safeParseJson<string[]>(String(row.verified_offline ?? '[]'), []),
     pendingExternal: safeParseJson<string[]>(String(row.pending_external ?? '[]'), []),
     source: String(row.source) as ReportSource,
@@ -252,6 +259,7 @@ export interface CreateTicketInput {
   readonly stage?: TicketStage;
   readonly priority?: number;
   readonly pinned?: boolean;
+  readonly heartbeatIntervalSec?: number;
 }
 
 export interface CreateAssignmentInput {
@@ -269,6 +277,8 @@ export interface InsertReportInput {
   readonly conversationId: string;
   readonly kind: ReportKind;
   readonly summary: string;
+  readonly progressPct?: number | null;
+  readonly nextStep?: string | null;
   readonly verifiedOffline?: readonly string[];
   readonly pendingExternal?: readonly string[];
   readonly source: ReportSource;
@@ -339,6 +349,14 @@ export interface LedgerStore {
   upsertTranscriptCursor(cursor: TranscriptCursorRecord): void;
 }
 
+// 幂等补齐已有数据库缺失列，保障旧版 superagent.db 平滑升级
+function ensureColumn(db: DatabaseSync, table: string, column: string, sqlDef: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${sqlDef}`);
+  }
+}
+
 // 打开并迁移 SuperAgent 插件自有 SQLite WAL 账本
 export function openLedgerDb(
   dbPath: string,
@@ -360,9 +378,12 @@ export function openLedgerDb(
     PRAGMA foreign_keys = ON;
   `);
   db.exec(SCHEMA_SQL);
+  ensureColumn(db, 'tickets', 'heartbeat_interval_sec', 'INTEGER NOT NULL DEFAULT 300');
+  ensureColumn(db, 'reports', 'progress_pct', 'INTEGER');
+  ensureColumn(db, 'reports', 'next_step', 'TEXT');
   db.prepare(
-    'INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)',
-  ).run('schema_version', '1');
+    'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
+  ).run('schema_version', '2');
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db
@@ -396,11 +417,12 @@ export function openLedgerDb(
       const id = input.id ?? createId('tkt');
       const now = nowIso();
       const stage = input.stage ?? 'working/queued';
+      const heartbeatIntervalSec = Math.max(60, input.heartbeatIntervalSec ?? 300);
       db.prepare(
         `INSERT INTO tickets (
           id, project_id, project_name, title, goal, stage, priority, pinned,
-          active_assignment_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          heartbeat_interval_sec, active_assignment_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       ).run(
         id,
         input.projectId,
@@ -410,6 +432,7 @@ export function openLedgerDb(
         stage,
         input.priority ?? 0,
         input.pinned ? 1 : 0,
+        heartbeatIntervalSec,
         now,
         now,
       );
@@ -540,11 +563,15 @@ export function openLedgerDb(
     insertReport(input: InsertReportInput): ReportRecord {
       const id = input.id ?? createId('rpt');
       const now = nowIso();
+      const pct =
+        typeof input.progressPct === 'number'
+          ? Math.max(0, Math.min(100, Math.round(input.progressPct)))
+          : null;
       db.prepare(
         `INSERT INTO reports (
           id, ticket_id, assignment_id, conversation_id, kind, summary,
-          verified_offline, pending_external, source, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          progress_pct, next_step, verified_offline, pending_external, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         input.ticketId,
@@ -552,6 +579,8 @@ export function openLedgerDb(
         input.conversationId,
         input.kind,
         input.summary,
+        pct,
+        input.nextStep ?? null,
         JSON.stringify(input.verifiedOffline ?? []),
         JSON.stringify(input.pendingExternal ?? []),
         input.source,

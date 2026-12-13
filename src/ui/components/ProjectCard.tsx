@@ -1,6 +1,7 @@
 import React from 'react';
 import type {
   AuditVerdict,
+  PipelineStepState,
   ProjectDeckCard,
   ProjectStatus,
   TicketControlAction,
@@ -27,10 +28,19 @@ export interface ProjectCardProps {
 const STATUS_LABELS: Readonly<Record<ProjectStatus, string>> = {
   attention: '待拍板',
   blocked: '受阻告警',
-  stalled: '静默超时',
+  stalled: '静默卡死',
   review: '待验收',
   working: '执行中',
   idle: '空闲',
+};
+
+const STAMP_CLASSES: Readonly<Record<ProjectStatus, string>> = {
+  attention: 'st-amber',
+  blocked: 'st-red',
+  stalled: 'st-red',
+  review: 'st-green',
+  working: 'st-blue',
+  idle: 'st-muted',
 };
 
 const VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
@@ -52,6 +62,13 @@ function formatRelativeTime(ms: number): string {
   return `${Math.floor(diffHour / 24)}d 前`;
 }
 
+function stepClass(st: PipelineStepState): string {
+  if (st === 'done') return 'stage-step done';
+  if (st === 'active') return 'stage-step active';
+  if (st === 'blocked') return 'stage-step blocked';
+  return 'stage-step';
+}
+
 export const ProjectCard: React.FC<ProjectCardProps> = ({
   card,
   surface,
@@ -64,12 +81,26 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   onAttachContext,
   onOpenWorkspace,
 }) => {
-  const { project, status, activeTicket, pendingAttention, latestAudit, liveSnapshots } = card;
+  const {
+    project,
+    status,
+    activeTicket,
+    pendingAttention,
+    latestAudit,
+    liveSnapshots,
+    pipelineSteps,
+    attentionAssessment,
+    summaryPacket,
+    heartbeatOverdue,
+    secondsSinceWorkerReport,
+    progressPct,
+  } = card;
+
   const primarySnap = liveSnapshots[0] ?? null;
   const primaryConv = card.activeConversations[0] ?? card.recentConversations[0] ?? null;
 
-  const statusClass = `card-${status}`;
-  const badgeClass = `badge-${status}`;
+  const fxClass = `fx-${status}`;
+  const highlightClass = attentionAssessment.highlighted ? ' is-highlighted' : '';
 
   const askAuditPrompt = () => {
     const targetRef = activeTicket
@@ -77,7 +108,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
       : primaryConv
         ? `对话 ${primaryConv.conversationId}`
         : `项目 ${project.name}`;
-    return `请调用 ticket_audit_evidence 对 ${targetRef} 进行独立二审，区分离线已验证项与外部真机待验项。`;
+    return `请调用 ticket_audit_evidence 对 ${targetRef} 进行独立二审，核对汇总声明与真实命令退出码。`;
   };
 
   const buildContextPayload = () =>
@@ -87,10 +118,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
         projectName: project.name,
         status,
         ticketId: activeTicket?.id ?? null,
-        ticketTitle: activeTicket?.title ?? null,
-        conversationId: primaryConv?.conversationId ?? primarySnap?.conversationId ?? null,
-        liveSummary: primarySnap?.summary ?? null,
-        auditVerdict: latestAudit?.verdict ?? null,
+        progressPct,
+        heartbeatOverdue,
+        summaryReady: summaryPacket.ready,
+        summarySource: summaryPacket.source,
+        attentionReason: attentionAssessment.reasonCode,
       },
       null,
       2,
@@ -98,9 +130,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
 
   return (
     <article
-      className={`project-card ${statusClass}${selected ? ' is-selected' : ''}`}
+      className={`dept-card ${fxClass}${highlightClass}${selected ? ' is-selected' : ''}`}
       data-project-id={project.id}
       data-status={status}
+      data-highlighted={attentionAssessment.highlighted ? 'true' : 'false'}
     >
       <div className="card-head">
         <div>
@@ -112,13 +145,26 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             {activeTicket
               ? `工单: ${activeTicket.title}`
               : primaryConv
-                ? `近期对话: ${primaryConv.title || primaryConv.conversationId.slice(0, 8)}`
+                ? `对话: ${primaryConv.title || primaryConv.conversationId.slice(0, 8)}`
                 : project.folderPaths[0] || '系统内部项目'}
             {` · ${formatRelativeTime(card.lastActivityMs)}`}
           </div>
         </div>
-        <span className={`status-badge ${badgeClass}`}>{STATUS_LABELS[status]}</span>
+        <span className={`stamp ${STAMP_CLASSES[status]}`}>
+          {heartbeatOverdue ? '汇报逾期' : STATUS_LABELS[status]}
+        </span>
       </div>
+
+      {attentionAssessment.highlighted && (
+        <div
+          className={`action-alert${
+            attentionAssessment.urgency === 'critical' ? ' is-critical' : ''
+          }`}
+          data-testid="highlight-banner"
+        >
+          需你处理（{attentionAssessment.reasonLabel}）：{attentionAssessment.actionPrompt}
+        </div>
+      )}
 
       {primarySnap && (
         <div className="live-capsule">
@@ -131,36 +177,61 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
         </div>
       )}
 
-      {pendingAttention && !compact && (
-        <div className="attention-item" style={{ marginTop: 8 }}>
-          <div style={{ fontWeight: 600, fontSize: 12 }}>待拍板: {pendingAttention.question}</div>
-          {pendingAttention.options.length > 0 && (
-            <div className="card-actions">
-              {pendingAttention.options.map((opt) => (
-                <button
-                  key={opt}
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => onControl('resume', card, opt)}
-                >
-                  {opt}
-                </button>
-              ))}
-            </div>
+      {(progressPct !== null || activeTicket || heartbeatOverdue) && (
+        <div className="progress-row">
+          {progressPct !== null && (
+            <>
+              <span>进度 {progressPct}%</span>
+              <div className="progress-bar-track">
+                <div className="progress-bar-fill" style={{ width: `${progressPct}%` }} />
+              </div>
+            </>
+          )}
+          {secondsSinceWorkerReport !== null && (
+            <span
+              data-testid="heartbeat-indicator"
+              style={{ color: heartbeatOverdue ? 'var(--c-red)' : undefined }}
+            >
+              {heartbeatOverdue
+                ? `汇报已逾期 (${Math.floor(secondsSinceWorkerReport / 60)}m)`
+                : `上次汇报 ${Math.floor(secondsSinceWorkerReport / 60)}m 前`}
+            </span>
           )}
         </div>
       )}
 
+      {pendingAttention && !compact && pendingAttention.options.length > 0 && (
+        <div className="card-actions">
+          {pendingAttention.options.map((opt) => (
+            <button
+              key={opt}
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onControl('resume', card, opt)}
+            >
+              拍板：{opt}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="stage-track" aria-label="阶段进度轨道">
+        <div className={stepClass(pipelineSteps.execute)}>① 执行</div>
+        <div className={stepClass(pipelineSteps.summarize)}>② 汇总</div>
+        <div className={stepClass(pipelineSteps.auditSubmit)}>③ 送审</div>
+        <div className={stepClass(pipelineSteps.verified)}>④ 核验</div>
+      </div>
+
       {latestAudit && (
-        <div className="card-meta" style={{ marginTop: 6 }}>
-          二审结论：<strong data-testid="audit-verdict">{VERDICT_LABELS[latestAudit.verdict]}</strong>
+        <div className="card-meta">
+          审核结论：<strong data-testid="audit-verdict">{VERDICT_LABELS[latestAudit.verdict]}</strong>
         </div>
       )}
 
       {!compact && (
         <div className="card-actions">
           <button type="button" className="btn btn-primary" onClick={() => onSelect(card)}>
-            查看证据
+            查看对照
           </button>
 
           {activeTicket && status === 'review' && (
@@ -173,23 +244,13 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             </button>
           )}
 
-          {activeTicket && (status === 'working' || status === 'blocked' || status === 'stalled') && (
+          {summaryPacket.ready && !latestAudit && (activeTicket || primaryConv) && (
             <button
               type="button"
-              className="btn"
-              onClick={() => onControl('stop', card, '看板手动暂停')}
-            >
-              暂停
-            </button>
-          )}
-
-          {(activeTicket || primaryConv) && (
-            <button
-              type="button"
-              className="btn"
+              className="btn btn-emerald"
               onClick={() => onControl('reaudit', card)}
             >
-              重抽证据
+              送审核对拍
             </button>
           )}
 

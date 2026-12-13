@@ -2,18 +2,191 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  assessProjectForSuperAgent,
+  buildSuperAgentBrief,
+  computePipelineSteps,
+  evaluateSummaryPacket,
+} from '../../src/core/state-machine.js';
 import type {
+  AuditRecord,
   DeckLiveState,
+  LiveActionSnapshot,
   ProjectDeckCard,
   ProjectStatus,
+  ReportRecord,
   TicketDetailPayload,
+  TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
 import type { DeckBridge, DeckSurface, HostCapabilitiesSummary } from '../../src/ui/bridge';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeCard(id: string, name: string, status: ProjectStatus): ProjectDeckCard {
+interface MakeCardOptions {
+  readonly withAudit?: boolean;
+  readonly progressPct?: number | null;
+  readonly heartbeatOverdue?: boolean;
+  readonly secondsSinceWorkerReport?: number | null;
+}
+
+function makeCard(
+  id: string,
+  name: string,
+  status: ProjectStatus,
+  opts: MakeCardOptions = {},
+): ProjectDeckCard {
+  const withAudit = opts.withAudit ?? status === 'review';
+  const progressPct = opts.progressPct ?? (status === 'working' ? 45 : status === 'review' ? 100 : null);
+  const heartbeatOverdue = opts.heartbeatOverdue ?? false;
+  const secondsSinceWorkerReport = opts.secondsSinceWorkerReport ?? (status === 'working' ? 60 : null);
+
+  const activeTicket: TicketRecord | null =
+    status === 'idle'
+      ? null
+      : {
+          id: `tkt_${id}`,
+          projectId: id,
+          projectName: name,
+          title: `${name} 任务`,
+          goal: '完成离线测试',
+          stage:
+            status === 'attention'
+              ? 'person/attention'
+              : status === 'blocked'
+                ? 'person/blocked'
+                : status === 'review'
+                  ? 'person/review'
+                  : 'working/active',
+          priority: 0,
+          pinned: false,
+          heartbeatIntervalSec: 300,
+          activeAssignmentId: `asg_${id}`,
+          createdAt: '2026-12-13T02:00:00Z',
+          updatedAt: '2026-12-13T02:05:00Z',
+        };
+
+  const pendingAttention =
+    status === 'attention'
+      ? {
+          id: `att_${id}`,
+          ticketId: `tkt_${id}`,
+          conversationId: `conv_${id}`,
+          question: '是否合并 PR？',
+          options: ['立即合并', '先保留'],
+          status: 'pending' as const,
+          resolution: null,
+          createdAt: '2026-12-13T02:04:00Z',
+          resolvedAt: null,
+        }
+      : null;
+
+  const latestReport: ReportRecord | null =
+    status === 'review'
+      ? {
+          id: `rpt_${id}`,
+          ticketId: `tkt_${id}`,
+          assignmentId: `asg_${id}`,
+          conversationId: `conv_${id}`,
+          kind: 'ready',
+          summary: `${name} 已完成修改与离线测试`,
+          progressPct: 100,
+          nextStep: '等待独立审核官交叉对拍',
+          verifiedOffline: ['pnpm test pass'],
+          pendingExternal: ['真机视觉验证'],
+          source: 'worker_tool',
+          createdAt: '2026-12-13T02:04:30Z',
+        }
+      : status === 'working' && progressPct !== null
+        ? {
+            id: `rpt_${id}`,
+            ticketId: `tkt_${id}`,
+            assignmentId: `asg_${id}`,
+            conversationId: `conv_${id}`,
+            kind: 'progress',
+            summary: `${name} 进度 ${progressPct}%`,
+            progressPct,
+            nextStep: '执行下一批回归测试',
+            verifiedOffline: [],
+            pendingExternal: [],
+            source: 'worker_tool',
+            createdAt: '2026-12-13T02:04:00Z',
+          }
+        : null;
+
+  const latestAudit: AuditRecord | null = withAudit
+    ? {
+        id: `aud_${id}`,
+        ticketId: `tkt_${id}`,
+        conversationId: `conv_${id}`,
+        verdict: 'pass_offline',
+        evidence: {
+          conversationId: `conv_${id}`,
+          fileExists: true,
+          totalSteps: 5,
+          lastStepIndex: 4,
+          commands: [],
+          modifiedFiles: [],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '',
+          lastAssistantReply: '',
+          claimRisks: [],
+          suggestedVerdict: 'pass_offline',
+        },
+        notes: 'ok',
+        auditedAt: '2026-12-13T02:05:00Z',
+      }
+    : null;
+
+  const liveSnapshots: LiveActionSnapshot[] =
+    status === 'working' || status === 'stalled'
+      ? [
+          {
+            conversationId: `conv_${id}`,
+            stepIndex: 3,
+            stepType: 'GENERIC',
+            toolName: 'run_command',
+            summary: '运行命令: pnpm test',
+            status: 'DONE',
+            lastStepAt: '2026-12-13T02:05:00Z',
+            lastStepMs: Date.now() - 200_000,
+            inputTokens: 100,
+            cacheReadTokens: 0,
+            outputTokens: 50,
+            model: 'gemini-4-neon',
+            isStalled: status === 'stalled',
+            silentSeconds: status === 'stalled' ? 210 : 5,
+          },
+        ]
+      : [];
+
+  const summaryPacket = evaluateSummaryPacket({
+    ticket: activeTicket,
+    status,
+    reports: latestReport ? [latestReport] : [],
+    liveSnapshot: liveSnapshots[0] ?? null,
+    recentConversation: null,
+  });
+
+  const pipelineSteps = computePipelineSteps({
+    status,
+    summaryPacket,
+    latestAudit,
+    ticket: activeTicket,
+  });
+
+  const attentionAssessment = assessProjectForSuperAgent({
+    status,
+    ticket: activeTicket,
+    pendingAttention,
+    summaryPacket,
+    latestAudit,
+    liveSnapshot: liveSnapshots[0] ?? null,
+    heartbeatOverdue,
+    secondsSinceWorkerReport,
+  });
+
   return {
     project: {
       id,
@@ -25,99 +198,28 @@ function makeCard(id: string, name: string, status: ProjectStatus): ProjectDeckC
     },
     status,
     pinned: false,
-    activeTicket:
-      status === 'idle'
-        ? null
-        : {
-            id: `tkt_${id}`,
-            projectId: id,
-            projectName: name,
-            title: `${name} 任务`,
-            goal: '完成离线测试',
-            stage:
-              status === 'attention'
-                ? 'person/attention'
-                : status === 'blocked'
-                  ? 'person/blocked'
-                  : status === 'review'
-                    ? 'person/review'
-                    : 'working/active',
-            priority: 0,
-            pinned: false,
-            activeAssignmentId: `asg_${id}`,
-            createdAt: '2026-12-13T02:00:00Z',
-            updatedAt: '2026-12-13T02:05:00Z',
-          },
+    activeTicket,
     tickets: [],
-    pendingAttention:
-      status === 'attention'
-        ? {
-            id: `att_${id}`,
-            ticketId: `tkt_${id}`,
-            conversationId: `conv_${id}`,
-            question: '是否合并 PR？',
-            options: ['立即合并', '先保留'],
-            status: 'pending',
-            resolution: null,
-            createdAt: '2026-12-13T02:04:00Z',
-            resolvedAt: null,
-          }
-        : null,
-    latestReport: null,
-    latestAudit:
-      status === 'review'
-        ? {
-            id: `aud_${id}`,
-            ticketId: `tkt_${id}`,
-            conversationId: `conv_${id}`,
-            verdict: 'pass_offline',
-            evidence: {
-              conversationId: `conv_${id}`,
-              fileExists: true,
-              totalSteps: 5,
-              lastStepIndex: 4,
-              commands: [],
-              modifiedFiles: [],
-              errors: [],
-              truncatedStepsCount: 0,
-              lastUserInput: '',
-              lastAssistantReply: '',
-              claimRisks: [],
-              suggestedVerdict: 'pass_offline',
-            },
-            notes: 'ok',
-            auditedAt: '2026-12-13T02:05:00Z',
-          }
-        : null,
+    pendingAttention,
+    latestReport,
+    latestAudit,
     activeConversations: [],
     recentConversations: [],
-    liveSnapshots:
-      status === 'working' || status === 'stalled'
-        ? [
-            {
-              conversationId: `conv_${id}`,
-              stepIndex: 3,
-              stepType: 'GENERIC',
-              toolName: 'run_command',
-              summary: '运行命令: pnpm test',
-              status: 'DONE',
-              lastStepAt: '2026-12-13T02:05:00Z',
-              lastStepMs: Date.now() - 200_000,
-              inputTokens: 100,
-              cacheReadTokens: 0,
-              outputTokens: 50,
-              model: 'gemini-4-neon',
-              isStalled: status === 'stalled',
-              silentSeconds: status === 'stalled' ? 210 : 5,
-            },
-          ]
-        : [],
+    liveSnapshots,
     lastActivityMs: Date.now(),
     lastActivityAt: '2026-12-13T02:05:00Z',
+    summaryPacket,
+    pipelineSteps,
+    attentionAssessment,
+    lastWorkerReportAt: latestReport?.createdAt ?? null,
+    secondsSinceWorkerReport,
+    heartbeatOverdue,
+    progressPct,
   };
 }
 
 function makeMockState(cards: ProjectDeckCard[], viewHint?: DeckSurface): DeckLiveState {
+  const superAgentBrief = buildSuperAgentBrief(cards);
   return {
     generatedAt: '2026-12-13T02:05:00Z',
     viewHint,
@@ -130,7 +232,11 @@ function makeMockState(cards: ProjectDeckCard[], viewHint?: DeckSurface): DeckLi
       idleProjects: cards.filter((c) => c.status === 'idle').length,
       totalProjects: cards.length,
       activeConversations: 1,
+      needsMyAction: superAgentBrief.actionItems.length,
+      auditPending: superAgentBrief.auditInboxCount,
+      reportOverdue: superAgentBrief.overdueCount,
     },
+    superAgentBrief,
     attentionQueue: cards.flatMap((c) => (c.pendingAttention ? [c.pendingAttention] : [])),
     projects: cards,
     recentEvents: [],
@@ -185,6 +291,7 @@ function createMockBridge(opts: {
           suggestedVerdict: 'pass_with_pending',
         },
         conversations: [],
+        summaryPacket: opts.state.projects[0]?.summaryPacket ?? null,
       },
   );
 
@@ -240,9 +347,11 @@ describe('SuperAgent Deck UI', () => {
 
     expect(container.textContent).not.toContain('发给 SuperAgent 二审');
     expect(container.textContent).not.toContain('附加为上下文');
-    expect(container.querySelector('.card-working')).not.toBeNull();
+    expect(container.querySelector('.fx-working')).not.toBeNull();
+    expect(container.querySelector('[data-testid="parallel-dept-grid"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="auditor-column"]')).not.toBeNull();
 
-    // 2) aux_pane 视图：开启消息与上下文按钮并校验点击回调
+    // 2) aux_pane 视图：展示分段标签，开启消息与上下文按钮并校验点击回调
     const auxState = makeMockState(cards, 'aux_pane');
     const auxMock = createMockBridge({
       capabilities: { canCallTools: true, canMessage: true, canUpdateContext: true },
@@ -262,6 +371,8 @@ describe('SuperAgent Deck UI', () => {
       );
     });
 
+    expect(container.querySelector('.aux-tabs')).not.toBeNull();
+
     const msgBtn = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('发给 SuperAgent 二审'),
     );
@@ -279,13 +390,18 @@ describe('SuperAgent Deck UI', () => {
     expect(auxMock.attachContextToAgent).toHaveBeenCalledTimes(1);
   });
 
-  it('maps 5 luminous status classes, collapses 22+ idle projects, opens drawer, and pauses when hidden', async () => {
+  it('renders org-chart layers, summary gate, auditor inbox, heartbeat alerts, and pauses when hidden', async () => {
     const cards: ProjectDeckCard[] = [
       makeCard('p_att', 'ProjAttention', 'attention'),
       makeCard('p_blk', 'ProjBlocked', 'blocked'),
       makeCard('p_stl', 'ProjStalled', 'stalled'),
       makeCard('p_rev', 'ProjReview', 'review'),
-      makeCard('p_wrk', 'ProjWorking', 'working'),
+      makeCard('p_inbox', 'ProjInbox', 'review', { withAudit: false }),
+      makeCard('p_wrk', 'ProjWorking', 'working', {
+        progressPct: 60,
+        heartbeatOverdue: true,
+        secondsSinceWorkerReport: 480,
+      }),
     ];
     for (let i = 0; i < 20; i += 1) {
       cards.push(makeCard(`idle_${i}`, `IdleProj_${i}`, 'idle'));
@@ -308,12 +424,31 @@ describe('SuperAgent Deck UI', () => {
       );
     });
 
-    expect(container.querySelector('.card-attention')).not.toBeNull();
-    expect(container.querySelector('.card-blocked')).not.toBeNull();
-    expect(container.querySelector('.card-stalled')).not.toBeNull();
-    expect(container.querySelector('.card-review')).not.toBeNull();
-    expect(container.querySelector('.card-working')).not.toBeNull();
+    expect(container.querySelector('.fx-attention')).not.toBeNull();
+    expect(container.querySelector('.fx-blocked')).not.toBeNull();
+    expect(container.querySelector('.fx-stalled')).not.toBeNull();
+    expect(container.querySelector('.fx-review')).not.toBeNull();
+    expect(container.querySelector('.fx-working')).not.toBeNull();
     expect(container.textContent).toContain('静默超时 — 疑似等待人工工具审批或卡死');
+
+    // 顶层 SuperAgent 高亮待办条 + 心跳逾期指示 + 右翼审核门禁与收件箱
+    expect(container.querySelector('[data-testid="superagent-highlight-strip"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="heartbeat-indicator"]')?.textContent).toContain(
+      '汇报已逾期',
+    );
+    expect(container.querySelector('[data-testid="audit-gate-notice"]')?.textContent).toContain(
+      'ProjWorking',
+    );
+    const auditorBtn = [
+      ...(container.querySelector('[data-testid="auditor-column"]')?.querySelectorAll('button') ?? []),
+    ].find((b) => b.textContent?.includes('执行对拍审核'));
+    expect(auditorBtn).toBeDefined();
+    await act(async () => {
+      auditorBtn!.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'reaudit', ticketId: 'tkt_p_inbox' }),
+    );
 
     // 默认折叠 20 个空闲项目为芯片
     expect(container.querySelector('[data-testid="idle-chips-list"]')).not.toBeNull();
@@ -325,14 +460,15 @@ describe('SuperAgent Deck UI', () => {
     });
     expect(container.querySelector('[data-testid="idle-expanded-grid"]')).not.toBeNull();
 
-    // 点击查看证据打开详情抽屉
+    // 点击「查看对照」打开双栏详情抽屉
     const inspectBtn = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('查看证据'),
+      b.textContent?.includes('查看对照'),
     )!;
     await act(async () => {
       inspectBtn.click();
     });
     expect(mock.getTicketDetail).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.drawer-compare')).not.toBeNull();
     expect(container.querySelector('[data-testid="claim-risks"]')?.textContent).toContain(
       '模拟风险提示',
     );

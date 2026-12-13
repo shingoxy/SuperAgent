@@ -6,9 +6,14 @@ import type { LedgerStore } from '../core/db.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import {
+  assessProjectForSuperAgent,
+  buildSuperAgentBrief,
+  computePipelineSteps,
   computeProjectStatus,
+  evaluateSummaryPacket,
   isOpenStage,
   PROJECT_STATUS_PRIORITY,
+  URGENCY_PRIORITY,
 } from '../core/state-machine.js';
 import {
   extractAuditEvidence,
@@ -241,12 +246,65 @@ export function buildLiveState(
       }
     }
 
-    const latestReport = activeTicket
-      ? (store.listReportsByTicket(activeTicket.id, 1)[0] ?? null)
-      : null;
+    const reports = activeTicket
+      ? store.listReportsByTicket(activeTicket.id, 30)
+      : projRecent[0]
+        ? store.listReportsByConversation(projRecent[0].conversationId, 10)
+        : [];
+    const latestReport = reports[0] ?? null;
+    const latestWorkerReport = reports.find((r) => r.source === 'worker_tool') ?? null;
     const latestAudit = activeTicket
       ? (store.listAuditsByTicket(activeTicket.id, 1)[0] ?? null)
-      : null;
+      : projRecent[0]
+        ? (store.listAuditsByConversation(projRecent[0].conversationId, 1)[0] ?? null)
+        : null;
+
+    const lastWorkerReportAt = latestWorkerReport?.createdAt ?? null;
+    const heartbeatRefIso = lastWorkerReportAt ?? activeTicket?.createdAt ?? null;
+    const heartbeatRefMs = heartbeatRefIso ? Date.parse(heartbeatRefIso) || 0 : 0;
+    const secondsSinceWorkerReport =
+      heartbeatRefMs > 0 ? Math.max(0, Math.floor((nowMs - heartbeatRefMs) / 1000)) : null;
+    const heartbeatOverdue = Boolean(
+      activeTicket &&
+        activeTicket.stage === 'working/active' &&
+        secondsSinceWorkerReport !== null &&
+        secondsSinceWorkerReport >= activeTicket.heartbeatIntervalSec,
+    );
+
+    const progressReport = reports.find((r) => typeof r.progressPct === 'number');
+    const progressPct =
+      typeof progressReport?.progressPct === 'number'
+        ? progressReport.progressPct
+        : activeTicket?.stage === 'completed'
+          ? 100
+          : null;
+
+    const primaryConversation = projActive[0] ?? projRecent[0] ?? null;
+    const primarySnapshot = snapshots[0] ?? null;
+
+    const summaryPacket = evaluateSummaryPacket({
+      ticket: activeTicket,
+      status,
+      reports,
+      liveSnapshot: primarySnapshot,
+      recentConversation: primaryConversation,
+    });
+    const pipelineSteps = computePipelineSteps({
+      status,
+      summaryPacket,
+      latestAudit,
+      ticket: activeTicket,
+    });
+    const attentionAssessment = assessProjectForSuperAgent({
+      status,
+      ticket: activeTicket,
+      pendingAttention,
+      summaryPacket,
+      latestAudit,
+      liveSnapshot: primarySnapshot,
+      heartbeatOverdue,
+      secondsSinceWorkerReport,
+    });
 
     const activityTimes = [
       ...projTickets.map((t) => Date.parse(t.updatedAt) || 0),
@@ -270,11 +328,21 @@ export function buildLiveState(
       liveSnapshots: snapshots,
       lastActivityMs,
       lastActivityAt: lastActivityMs > 0 ? new Date(lastActivityMs).toISOString() : null,
+      summaryPacket,
+      pipelineSteps,
+      attentionAssessment,
+      lastWorkerReportAt,
+      secondsSinceWorkerReport,
+      heartbeatOverdue,
+      progressPct,
     });
   }
 
   cards.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const ua = URGENCY_PRIORITY[a.attentionAssessment.urgency];
+    const ub = URGENCY_PRIORITY[b.attentionAssessment.urgency];
+    if (ua !== ub) return ua - ub;
     const pa = PROJECT_STATUS_PRIORITY[a.status];
     const pb = PROJECT_STATUS_PRIORITY[b.status];
     if (pa !== pb) return pa - pb;
@@ -283,6 +351,7 @@ export function buildLiveState(
     return a.project.name.localeCompare(b.project.name, 'zh-CN');
   });
 
+  const superAgentBrief = buildSuperAgentBrief(cards);
   const kpis = {
     attention: cards.filter((c) => c.status === 'attention').length,
     blockedOrStalled: cards.filter((c) => c.status === 'blocked' || c.status === 'stalled').length,
@@ -291,6 +360,9 @@ export function buildLiveState(
     idleProjects: cards.filter((c) => c.status === 'idle').length,
     totalProjects: cards.length,
     activeConversations: activeConvs.length,
+    needsMyAction: superAgentBrief.actionItems.length,
+    auditPending: superAgentBrief.auditInboxCount,
+    reportOverdue: superAgentBrief.overdueCount,
   };
 
   return {
@@ -301,6 +373,7 @@ export function buildLiveState(
       hasCsrfToken: Boolean(env.ANTIGRAVITY_CSRF_TOKEN?.trim()),
     },
     kpis,
+    superAgentBrief,
     attentionQueue: pendingAttentions,
     projects: cards,
     recentEvents: store.listActivityEvents({ limit: 30 }),
@@ -403,6 +476,18 @@ export function buildTicketDetail(
     ? extractAuditEvidence(primaryConvId, getTranscriptPath(paths.brainDir, primaryConvId))
     : null;
 
+  const activeConvList = convSummary && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING')
+    ? [convSummary]
+    : [];
+  const detailStatus = computeProjectStatus(ticket ? [ticket] : [], activeConvList, liveSnapshots);
+  const summaryPacket = evaluateSummaryPacket({
+    ticket,
+    status: detailStatus,
+    reports,
+    liveSnapshot: liveSnapshots[0] ?? null,
+    recentConversation: convSummary ?? conversations[0] ?? null,
+  });
+
   return {
     ticket,
     project,
@@ -414,5 +499,6 @@ export function buildTicketDetail(
     liveSnapshots,
     evidence,
     conversations,
+    summaryPacket,
   };
 }

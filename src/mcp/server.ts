@@ -206,16 +206,16 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
+      // 仅当调用方显式传入 viewHint 时才透传；否则留空交给前端按宿主能力识别 global vs aux_pane
       const live = buildLiveState(store, paths, {
-        viewHint: args.viewHint ?? 'aux_pane',
+        ...(args.viewHint ? { viewHint: args.viewHint } : {}),
         env,
       });
       const text = clampToolText(
         [
-          `SuperAgent Deck 已就绪：共 ${live.kpis.totalProjects} 个项目。`,
-          `- 待拍板(attention): ${live.kpis.attention}`,
-          `- 受阻/静默告警(blocked/stalled): ${live.kpis.blockedOrStalled}`,
-          `- 待验收(review): ${live.kpis.review}`,
+          `SuperAgent Deck 已就绪：${live.superAgentBrief.headline}`,
+          `- 需你处理(needsMyAction): ${live.kpis.needsMyAction}（待拍板 ${live.kpis.attention} / 汇报逾期 ${live.kpis.reportOverdue} / 受阻静默 ${live.kpis.blockedOrStalled}）`,
+          `- 待审核汇总(auditPending): ${live.kpis.auditPending}`,
           `- 执行中(working): ${live.kpis.working}（活跃对话 ${live.kpis.activeConversations}）`,
           `- 空闲(idle): ${live.kpis.idleProjects}`,
         ].join('\n'),
@@ -263,7 +263,8 @@ export function createSuperAgentServer(
       });
       const topCards = filteredProjects.slice(0, limit);
       const lines = [
-        `态势总览 | 待拍板 ${live.kpis.attention} · 告警 ${live.kpis.blockedOrStalled} · 待验收 ${live.kpis.review} · 执行中 ${live.kpis.working} · 空闲 ${live.kpis.idleProjects}`,
+        `SuperAgent 纪要 | ${live.superAgentBrief.headline}`,
+        `计数 | 需处理 ${live.kpis.needsMyAction} · 待拍板 ${live.kpis.attention} · 汇报逾期 ${live.kpis.reportOverdue} · 告警 ${live.kpis.blockedOrStalled} · 待审核 ${live.kpis.auditPending} · 执行中 ${live.kpis.working}`,
       ];
       for (const card of topCards) {
         const ticketPart = card.activeTicket ? ` | ${card.activeTicket.title}` : '';
@@ -367,6 +368,13 @@ export function createSuperAgentServer(
         tags: z.array(z.string()).optional().describe('可选标签'),
         pinned: z.boolean().optional().describe('是否置顶'),
         priority: z.number().int().optional().describe('优先级数值'),
+        heartbeatIntervalMin: z
+          .number()
+          .int()
+          .min(1)
+          .max(120)
+          .optional()
+          .describe('子 Agent 定时进度汇报间隔（分钟，默认 5）'),
         bindTicketId: z.string().optional().describe('回填模式：已有工单 ID'),
         conversationId: z.string().optional().describe('回填模式：通过 Shell 创建后的对话 ID'),
       },
@@ -539,6 +547,8 @@ export function createSuperAgentServer(
         conversationId: z.string().describe('当前 Worker 对话 ID'),
         kind: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().describe('简明阶段总结'),
+        progressPct: z.number().int().min(0).max(100).optional().describe('当前进度百分比 (0-100)'),
+        nextStep: z.string().optional().describe('下一步计划或阻塞说明'),
         verifiedOffline: z.array(z.string()).optional().describe('已在本地离线验证通过的项目与命令'),
         pendingExternal: z.array(z.string()).optional().describe('仍待真机/硬件/GPU/人工目视验证的项目'),
         ticketId: z.string().optional().describe('可选关联工单 ID'),
@@ -561,6 +571,8 @@ export function createSuperAgentServer(
         conversationId: args.conversationId,
         kind: args.kind,
         summary: args.summary,
+        progressPct: args.progressPct ?? null,
+        nextStep: args.nextStep ?? null,
         verifiedOffline: args.verifiedOffline ?? [],
         pendingExternal: args.pendingExternal ?? [],
         source: 'worker_tool',

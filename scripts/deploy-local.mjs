@@ -18,22 +18,37 @@ execFileSync('agy', ['plugin', 'validate', '--strict', distPluginDir], {
   stdio: 'inherit',
 });
 
-function copyDirRecursive(src, dest) {
+// 就地同步插件目录而不删除根目录本身，避免 Windows 下运行中的 MCP 进程占用 cwd 导致 EPERM
+function syncDirInPlace(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+  const srcEntries = fs.readdirSync(src, { withFileTypes: true });
+  const expectedNames = new Set(srcEntries.map((entry) => entry.name));
+
+  for (const existing of fs.readdirSync(dest, { withFileTypes: true })) {
+    if (!expectedNames.has(existing.name)) {
+      fs.rmSync(path.join(dest, existing.name), { recursive: true, force: true });
+    }
+  }
+
+  for (const entry of srcEntries) {
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, destPath);
+      if (fs.existsSync(destPath) && !fs.statSync(destPath).isDirectory()) {
+        fs.rmSync(destPath, { force: true });
+      }
+      syncDirInPlace(srcPath, destPath);
     } else if (entry.isFile()) {
+      if (fs.existsSync(destPath) && fs.statSync(destPath).isDirectory()) {
+        fs.rmSync(destPath, { recursive: true, force: true });
+      }
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
 // 仅同步插件代码目录，绝不触碰 plugin_data/superagent-deck/superagent.db 或 config.json
-fs.rmSync(targetPluginDir, { recursive: true, force: true });
-copyDirRecursive(distPluginDir, targetPluginDir);
+syncDirInPlace(distPluginDir, targetPluginDir);
 
 console.log(`[deploy-local] 已同步插件至: ${targetPluginDir}`);
 console.log('[deploy-local] 请在 Antigravity 中检查/启停: [SuperAgent Deck](customization://superagent-deck)');
