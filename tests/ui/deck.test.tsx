@@ -2144,6 +2144,7 @@ describe('SuperAgent Deck UI', () => {
 
     const masterBadge = container.querySelector('[data-testid="master-session-badge"]');
     expect(masterBadge?.textContent).toContain('★ 主控 conv-sa-');
+    expect(masterBadge?.textContent).toContain('主控置顶会话');
     expect(container.querySelector('[data-testid="set-master-btn"]')).toBeNull();
 
     const pills = [...container.querySelectorAll('[data-testid="chat-thread-item"]')];

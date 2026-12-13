@@ -915,7 +915,7 @@ export function buildSuperAgentFollowUpContext(
   message: string,
   contextProject?: ProjectInfo | null,
 ): string {
-  const MAX_CONTEXT_CHARS = 1200;
+  const MAX_CONTEXT_CHARS = 1350;
   const projectById = new Map<string, ProjectInfo>();
   for (const p of projects) {
     if (!p.isOutsideProject) {
@@ -965,7 +965,7 @@ export function buildSuperAgentFollowUpContext(
     const convParts = pConvs.slice(0, 2).map((c) => {
       const running = c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING';
       const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
-      return `${c.conversationId.slice(0, 8)}[${running ? 'RUNNING' : 'IDLE'}:"${title}"]`;
+      return `${c.conversationId}[${running ? 'RUNNING' : 'IDLE'}:"${title}"]`;
     });
     const ticketPart =
       convParts.length === 0 && pTickets[0]
@@ -976,14 +976,14 @@ export function buildSuperAgentFollowUpContext(
 
   const idleLines: string[] = [];
   for (const c of recentConvs) {
-    if (idleLines.length >= 4) break;
+    if (idleLines.length >= 2) break;
     if (activeProjIds.has(c.projectId)) continue;
     const proj = projectById.get(c.projectId);
     if (!proj || proj.isSystem) continue;
     if (c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING') continue;
     const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
     idleLines.push(
-      `- ${proj.name} (projectId=${c.projectId}): ${c.conversationId.slice(0, 8)}[IDLE:"${title}"]`,
+      `- ${proj.name} (projectId=${c.projectId}): ${c.conversationId}[IDLE:"${title}"]`,
     );
   }
 

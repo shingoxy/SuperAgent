@@ -150,6 +150,12 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   const linkedIds = activeThread?.linkedProjectIds ?? [];
   const linkedNames = activeThread?.linkedProjectNames ?? [];
   const turnCount = activeThread?.turnCount ?? 0;
+  const summaryTitle =
+    threads.find((t) => t.conversationId === activeThreadId)?.title ?? '';
+  const loadedTitle =
+    activeThread?.title && !activeThread.title.startsWith('会话 ') ? activeThread.title : '';
+  const rawTitle = loadedTitle || summaryTitle;
+  const shortTitle = rawTitle.length > 14 ? `${rawTitle.slice(0, 14)}…` : rawTitle;
 
   return (
     <aside
@@ -160,22 +166,36 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
       <div className="chat-pane-head">
         <div className="composer-title-group">
           <strong>🧭 SuperAgent 主控对话</strong>
-          {activeThreadId && activeThreadId === masterConversationId ? (
-            <span className="stamp st-green" data-testid="master-session-badge" title={activeThreadId}>
-              ★ 主控 {activeThreadId.slice(0, 8)}
-            </span>
-          ) : (
-            activeThreadId &&
-            onSetMasterConversation && (
-              <button
-                type="button"
-                className="btn btn-compact"
-                data-testid="set-master-btn"
-                onClick={() => onSetMasterConversation(activeThreadId)}
+          {activeThreadId ? (
+            <>
+              <span
+                className={`stamp ${activeThreadId === masterConversationId ? 'st-green' : 'st-muted'}`}
+                data-testid={
+                  activeThreadId === masterConversationId
+                    ? 'master-session-badge'
+                    : 'target-session-badge'
+                }
+                title={`${rawTitle || activeThreadId} (${activeThreadId})`}
               >
-                设为主控
-              </button>
-            )
+                {activeThreadId === masterConversationId ? '★ 主控 ' : ''}
+                {activeThreadId.slice(0, 8)}
+                {shortTitle ? ` · ${shortTitle}` : ''}
+              </span>
+              {activeThreadId !== masterConversationId && onSetMasterConversation && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  data-testid="set-master-btn"
+                  onClick={() => onSetMasterConversation(activeThreadId)}
+                >
+                  设为主控
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="stamp st-muted" data-testid="new-master-badge">
+              ✨ 新建主控
+            </span>
           )}
           {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
         </div>

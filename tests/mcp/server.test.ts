@@ -2115,6 +2115,7 @@ describe('SuperAgent MCP Server', () => {
       const injected = String(((cascadeBodies[0]?.items as Array<{ text: string }>)?.[0]?.text ?? ''));
       expect(injected).toContain('[SuperAgent 实时态势与记忆快照');
       expect(injected).toContain('DemoProject (projectId=proj-1)');
+      expect(injected).toContain('conv-rpc-1');
       expect(injected).toContain('RUNNING');
       expect(injected).toContain('固件校准重构');
       expect(injected).toContain('检查 DemoProject 进度');
