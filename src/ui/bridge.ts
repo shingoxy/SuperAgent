@@ -59,6 +59,7 @@ export interface UiSendChatInput {
   readonly projectId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
+  readonly previousConversationId?: string;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 

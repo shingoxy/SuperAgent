@@ -1,74 +1,152 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ConversationThreadPayload,
   ConversationThreadSummary,
+  ProjectDeckCard,
+  ProjectStatus,
 } from '../../core/types.js';
 import { formatLocalClockTime } from '../time';
 
 export interface SuperAgentChatPaneProps {
   readonly threads: readonly ConversationThreadSummary[];
+  readonly projects: readonly ProjectDeckCard[];
   readonly activeThreadId: string | null;
   readonly activeThread: ConversationThreadPayload | null;
   readonly threadLoading: boolean;
+  readonly activeProjectFilter: string | null;
+  readonly onProjectFilterChange: (projectId: string | null) => void;
   readonly onSelectThread: (conversationId: string | null) => void;
-  readonly onNewThread: () => void;
+  readonly onStartNewChapter: (fromConvId: string | null) => void;
   readonly onSelectLinkedProject?: (projectId: string) => void;
   readonly composer: React.ReactNode;
 }
 
-function roleIcon(role: ConversationThreadSummary['role']): string {
-  if (role === 'auditor') return '◇';
-  if (role === 'superagent') return '🧭';
-  return '📁';
+const STATUS_BADGE: Readonly<Record<ProjectStatus, string>> = {
+  attention: '待拍板',
+  blocked: '受阻',
+  stalled: '卡死',
+  review: '待验收',
+  working: '执行中',
+  idle: '空闲',
+};
+
+function renderInlineMd(text: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0;
+  let k = 0;
+  for (const m of text.matchAll(re)) {
+    const idx = m.index ?? 0;
+    if (idx > last) nodes.push(text.slice(last, idx));
+    const tok = m[0];
+    if (tok.startsWith('**')) {
+      nodes.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+    } else {
+      nodes.push(
+        <code key={k++} className="chat-md-code">
+          {tok.slice(1, -1)}
+        </code>,
+      );
+    }
+    last = idx + tok.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
 }
 
-// 左侧 SuperAgent 多轮对话工作台：展示对话切换、完整上下文消息、派活链路与底部输入区
+function renderMarkdownLite(raw: string): React.ReactNode {
+  const lines = raw.split(/\r?\n/);
+  return lines.map((line, i) => {
+    const trimmed = line.trim();
+    if (!trimmed) return <div key={i} className="chat-md-gap" />;
+    if (/^#{1,4}\s+/.test(trimmed)) {
+      return (
+        <div key={i} className="chat-md-h">
+          {renderInlineMd(trimmed.replace(/^#{1,4}\s+/, ''))}
+        </div>
+      );
+    }
+    if (/^(?:[-*•]|\d+[.)])\s+/.test(trimmed)) {
+      return (
+        <div key={i} className="chat-md-li">
+          <span className="chat-md-dot">•</span>
+          <span>{renderInlineMd(trimmed.replace(/^(?:[-*•]|\d+[.)])\s+/, ''))}</span>
+        </div>
+      );
+    }
+    return (
+      <div key={i} className="chat-md-p">
+        {renderInlineMd(trimmed)}
+      </div>
+    );
+  });
+}
+
+// 左侧纯化后的「你 ↔ SuperAgent 主控」统一对话工作台：折叠中间工具步、轻量 Markdown 与篇章记忆接力
 export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   threads,
+  projects,
   activeThreadId,
   activeThread,
   threadLoading,
+  activeProjectFilter,
+  onProjectFilterChange,
   onSelectThread,
-  onNewThread,
+  onStartNewChapter,
   onSelectLinkedProject,
   composer,
 }) => {
   const endRef = useRef<HTMLDivElement | null>(null);
-  const msgCount = activeThread?.messages.length ?? 0;
+  const [expandedMsgs, setExpandedMsgs] = useState<Readonly<Record<string, boolean>>>({});
+
+  const projectMap = useMemo(() => {
+    const map = new Map<string, ProjectDeckCard>();
+    for (const c of projects) map.set(c.project.id, c);
+    return map;
+  }, [projects]);
+
+  const visibleMessages = useMemo(() => {
+    const msgs = activeThread?.messages ?? [];
+    if (!activeProjectFilter) return msgs;
+    return msgs.filter(
+      (m) =>
+        m.dispatchLink?.projectId === activeProjectFilter ||
+        Boolean(m.projectTags?.some((t) => t.id === activeProjectFilter)),
+    );
+  }, [activeProjectFilter, activeThread?.messages]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: 'end' });
-  }, [activeThread?.conversationId, msgCount]);
+  }, [activeThread?.conversationId, visibleMessages.length]);
 
   const linkedIds = activeThread?.linkedProjectIds ?? [];
   const linkedNames = activeThread?.linkedProjectNames ?? [];
+  const turnCount = activeThread?.turnCount ?? 0;
 
   return (
     <aside
       className="chat-pane"
       data-testid="superagent-chat-pane"
-      aria-label="SuperAgent 对话上下文工作台"
+      aria-label="SuperAgent 主控对话工作台"
     >
       <div className="chat-pane-head">
         <div className="composer-title-group">
-          <strong>💬 SuperAgent 对话上下文</strong>
-          {activeThread?.isRunning && <span className="stamp st-blue">● 执行中</span>}
+          <strong>🧭 SuperAgent 主控对话</strong>
+          {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
         </div>
         <button
           type="button"
           className="btn btn-primary btn-compact"
           data-testid="new-chat-thread-btn"
-          onClick={onNewThread}
+          onClick={() => onStartNewChapter(activeThreadId)}
         >
-          + 新对话
+          + 新篇章
         </button>
       </div>
 
-      <div className="chat-thread-list" data-testid="chat-thread-list" role="tablist">
-        {threads.length === 0 ? (
-          <span className="card-meta">暂无历史对话，可在下方直接向 SuperAgent 发起沟通。</span>
-        ) : (
-          threads.map((t) => {
+      {threads.length > 1 && (
+        <div className="chat-thread-list" data-testid="chat-thread-list" role="tablist">
+          {threads.map((t, idx) => {
             const isActive = t.conversationId === activeThreadId;
             return (
               <button
@@ -79,57 +157,89 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                 data-testid="chat-thread-item"
                 className={`chat-thread-pill${isActive ? ' is-active' : ''}${t.isRunning ? ' is-running' : ''}`}
                 onClick={() => onSelectThread(t.conversationId)}
-                title={`${t.title}${t.linkedProjectNames.length > 0 ? ` · 关联：${t.linkedProjectNames.join('、')}` : ''}`}
+                title={`${t.title}${t.linkedProjectNames.length > 0 ? ` · 涉及：${t.linkedProjectNames.join('、')}` : ''}`}
               >
-                <span aria-hidden="true">{roleIcon(t.role)}</span>
-                <span className="chat-thread-title">{t.title}</span>
-                {t.primaryProjectName && (
-                  <small className="chat-thread-tag">{t.primaryProjectName}</small>
-                )}
+                <span className="chat-thread-title">
+                  篇章 {threads.length - idx} · {t.title}
+                </span>
                 {t.dispatchedCount > 0 && (
                   <small className="chat-thread-dispatch">🚀{t.dispatchedCount}</small>
                 )}
               </button>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
 
-      {linkedIds.length > 0 && (
+      {(linkedIds.length > 0 || activeProjectFilter) && (
         <div className="chat-linked-bar" data-testid="chat-linked-projects">
-          <span className="card-meta">🔗 关联项目：</span>
-          {linkedIds.map((pid, idx) => (
+          <span className="card-meta">涉及项目：</span>
+          {linkedIds.map((pid, idx) => {
+            const filtered = activeProjectFilter === pid;
+            return (
+              <button
+                key={pid}
+                type="button"
+                className={`chat-link-chip${filtered ? ' is-filtered' : ''}`}
+                onClick={() => {
+                  onProjectFilterChange(filtered ? null : pid);
+                  onSelectLinkedProject?.(pid);
+                }}
+              >
+                {linkedNames[idx] ?? pid}
+              </button>
+            );
+          })}
+          {activeProjectFilter && (
             <button
-              key={pid}
               type="button"
-              className="chat-link-chip"
-              onClick={() => onSelectLinkedProject?.(pid)}
+              className="btn btn-compact"
+              data-testid="clear-project-filter-btn"
+              onClick={() => onProjectFilterChange(null)}
             >
-              {linkedNames[idx] ?? pid}
+              看全部对话
             </button>
-          ))}
+          )}
+        </div>
+      )}
+
+      {activeThread && turnCount >= 30 && (
+        <div className="notice-banner chat-handoff-banner" data-testid="chapter-handoff-banner">
+          <span>当前篇章已对话 {turnCount} 轮，建议开启新篇章以保持上下文清晰与响应速度。</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-compact"
+            onClick={() => onStartNewChapter(activeThread.conversationId)}
+          >
+            开启新篇章 →
+          </button>
         </div>
       )}
 
       <div className="chat-timeline" data-testid="chat-context-timeline">
         {!activeThreadId ? (
           <div className="chat-empty-hint">
-            选择一个上方会话查看完整上下文与 SuperAgent 派活链路，或在下方直接发言发起新对话。
+            直接把想法、项目情况或要做的事告诉 SuperAgent，它会自动结合全机记忆与项目目录决定直接回复或拆单派给右侧项目。
           </div>
         ) : threadLoading && (!activeThread || activeThread.conversationId !== activeThreadId) ? (
-          <div className="chat-empty-hint">正在加载对话上下文...</div>
+          <div className="chat-empty-hint">正在读取 SuperAgent 对话上下文...</div>
         ) : !activeThread || !activeThread.fileExists ? (
-          <div className="chat-empty-hint">该会话尚未生成轨迹记录（刚创建或等待首轮输出）。</div>
-        ) : activeThread.messages.length === 0 ? (
-          <div className="chat-empty-hint">当前对话暂无可读消息记录，可在下方继续发送消息。</div>
+          <div className="chat-empty-hint">新篇章已就绪，请直接在下方发送消息。</div>
+        ) : visibleMessages.length === 0 ? (
+          <div className="chat-empty-hint">
+            {activeProjectFilter
+              ? '当前篇章中暂无命中该项目的筛选消息。'
+              : '暂无可读对话消息，可在下方直接向 SuperAgent 提问。'}
+          </div>
         ) : (
-          activeThread.messages.map((msg) => {
+          visibleMessages.map((msg) => {
             if (msg.role === 'dispatch' && msg.dispatchLink) {
               const dl = msg.dispatchLink;
+              const linkedCard = dl.projectId ? projectMap.get(dl.projectId) : undefined;
               return (
                 <div key={msg.id} className="chat-dispatch-card" data-testid="dispatch-link-card">
                   <div className="chat-dispatch-head">
-                    <strong>🚀 派活链路 · {dl.title}</strong>
+                    <strong>🚀 已派发至项目 · {dl.title}</strong>
                     <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
                   </div>
                   <div className="chat-dispatch-meta">
@@ -141,6 +251,11 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       >
                         📁 {dl.projectName || dl.projectId}
                       </button>
+                    )}
+                    {linkedCard && (
+                      <span className="stamp st-muted">
+                        状态：{STATUS_BADGE[linkedCard.status]}
+                      </span>
                     )}
                     {dl.ticketId && <span className="stamp st-muted">📋 {dl.ticketId}</span>}
                     {dl.targetConversationId && (
@@ -154,21 +269,66 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
             }
 
             const isUser = msg.role === 'user';
-            const speaker = isUser
-              ? '你'
-              : activeThread.role === 'auditor'
-                ? '◇ Auditor'
-                : '🧭 SuperAgent';
+            const lineCount = msg.text.split(/\r?\n/).length;
+            const needsCollapse = !isUser && (msg.text.length > 360 || lineCount > 7);
+            const isExpanded = Boolean(expandedMsgs[msg.id]);
+            const displayText =
+              needsCollapse && !isExpanded
+                ? `${msg.text.split(/\r?\n/).slice(0, 6).join('\n').slice(0, 320)}...`
+                : msg.text;
+
             return (
               <div
                 key={msg.id}
                 className={`chat-bubble ${isUser ? 'chat-bubble-user' : 'chat-bubble-assistant'}`}
               >
                 <div className="chat-bubble-meta">
-                  <strong>{speaker}</strong>
+                  <div className="chat-bubble-who">
+                    <strong>{isUser ? '你' : '🧭 SuperAgent'}</strong>
+                    {msg.isIntermediate && <span className="stamp st-blue">思考中</span>}
+                    {msg.projectTags?.map((tag) => (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        className="chat-inline-proj-tag"
+                        onClick={() => onSelectLinkedProject?.(tag.id)}
+                      >
+                        [{tag.name}]
+                      </button>
+                    ))}
+                  </div>
                   <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
                 </div>
-                <div className="chat-bubble-text">{msg.text}</div>
+
+                {!isUser && (msg.toolStepsCount ?? 0) > 0 && (
+                  <details className="chat-steps-fold" data-testid="chat-steps-fold">
+                    <summary>⚙ 已后台调研/执行 {msg.toolStepsCount} 步</summary>
+                    {msg.intermediateNotes && msg.intermediateNotes.length > 0 && (
+                      <ul className="chat-steps-list">
+                        {msg.intermediateNotes.map((note, idx) => (
+                          <li key={idx}>{note}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </details>
+                )}
+
+                <div className="chat-bubble-text">
+                  {isUser ? displayText : renderMarkdownLite(displayText)}
+                </div>
+
+                {needsCollapse && (
+                  <button
+                    type="button"
+                    className="btn-link-inline"
+                    data-testid="chat-expand-btn"
+                    onClick={() =>
+                      setExpandedMsgs((prev) => ({ ...prev, [msg.id]: !isExpanded }))
+                    }
+                  >
+                    {isExpanded ? '收起 ▴' : '展开全文 ▾'}
+                  </button>
+                )}
               </div>
             );
           })

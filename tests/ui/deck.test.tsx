@@ -502,6 +502,7 @@ function createMockBridge(opts: {
         linkedProjectNames: [],
         isRunning: false,
         fileExists: true,
+        turnCount: 0,
         messages: [],
         dispatchLinks: [],
       };
@@ -952,15 +953,11 @@ describe('SuperAgent Deck UI', () => {
       );
     });
 
-    const chatTab = container.querySelector('[data-testid="composer-mode-chat"]') as HTMLButtonElement;
-    const dispatchTab = container.querySelector('[data-testid="composer-mode-dispatch"]') as HTMLButtonElement;
     const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
     const submitBtn = container.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement;
-    const targetSelect = container.querySelector('[data-testid="composer-target-select"]') as HTMLSelectElement;
-    const sessionSelect = container.querySelector('[data-testid="composer-session-select"]') as HTMLSelectElement;
 
-    // 0) 默认开启「自由对话」模式：同步项目情况不触发 dispatchTicket，且首轮新建会话后自动记住供多轮继续聊
-    expect(chatTab.getAttribute('aria-selected')).toBe('true');
+    // 0) global 默认收起手动下拉框；自由聊天首轮新建 SuperAgent 对话后自动记住供多轮继续聊
+    expect(container.querySelector('[data-testid="composer-advanced-panel"]')).toBeNull();
     await act(async () => {
       setNativeValue(promptInput, '硬件板卡还没到货，本周先不跑实机测试');
     });
@@ -976,6 +973,19 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
       '已新建 SuperAgent 对话 (conv-chat-ui-1)',
     );
+
+    const advToggle = container.querySelector(
+      '[data-testid="composer-advanced-toggle"]',
+    ) as HTMLButtonElement;
+    expect(advToggle).not.toBeNull();
+    await act(async () => {
+      advToggle.click();
+    });
+    const chatTab = container.querySelector('[data-testid="composer-mode-chat"]') as HTMLButtonElement;
+    const dispatchTab = container.querySelector('[data-testid="composer-mode-dispatch"]') as HTMLButtonElement;
+    const targetSelect = container.querySelector('[data-testid="composer-target-select"]') as HTMLSelectElement;
+    const sessionSelect = container.querySelector('[data-testid="composer-session-select"]') as HTMLSelectElement;
+    expect(chatTab.getAttribute('aria-selected')).toBe('true');
     expect(sessionSelect.value).toBe('conv-chat-ui-1');
 
     await act(async () => {
@@ -1856,7 +1866,7 @@ describe('SuperAgent Deck UI', () => {
     );
   });
 
-  it('renders left-right split layout, conversation context dispatch chain, and linked project highlight', async () => {
+  it('renders pure SuperAgent left chat with folded steps, markdown, chapter handoff, and project filter link', async () => {
     const p1 = makeCard('p1', 'AlphaProject', 'working');
     const p2 = makeCard('p2', 'BetaProject', 'review');
     const baseState = makeMockState([p1, p2], 'global');
@@ -1865,35 +1875,20 @@ describe('SuperAgent Deck UI', () => {
       superAgentThreads: [
         {
           conversationId: 'conv-sa-main',
-          title: 'SuperAgent 统筹修复',
+          title: '统一统筹主篇章',
           role: 'superagent',
-          primaryProjectId: 'p1',
-          primaryProjectName: 'AlphaProject',
+          primaryProjectId: null,
+          primaryProjectName: null,
           linkedProjectIds: ['p1'],
           linkedProjectNames: ['AlphaProject'],
           status: 'CASCADE_RUN_STATUS_IDLE',
           isRunning: false,
-          stepCount: 4,
+          stepCount: 62,
+          turnCount: 30,
           lastModifiedTime: '2026-12-13T07:00:00Z',
           lastModifiedMs: 1797145200000,
-          preview: '已派给 AlphaProject',
+          preview: '已协调 AlphaProject 修复超时',
           dispatchedCount: 1,
-        },
-        {
-          conversationId: 'conv_p2',
-          title: 'Beta 代码审查',
-          role: 'project',
-          primaryProjectId: 'p2',
-          primaryProjectName: 'BetaProject',
-          linkedProjectIds: ['p2'],
-          linkedProjectNames: ['BetaProject'],
-          status: 'CASCADE_RUN_STATUS_IDLE',
-          isRunning: false,
-          stepCount: 2,
-          lastModifiedTime: '2026-12-13T06:50:00Z',
-          lastModifiedMs: 1797144600000,
-          preview: 'Beta 已提交审查',
-          dispatchedCount: 0,
         },
       ],
     };
@@ -1905,28 +1900,23 @@ describe('SuperAgent Deck UI', () => {
       threadById: {
         'conv-sa-main': {
           conversationId: 'conv-sa-main',
-          title: 'SuperAgent 统筹修复',
+          title: '统一统筹主篇章',
           role: 'superagent',
-          primaryProjectId: 'p1',
-          primaryProjectName: 'AlphaProject',
+          primaryProjectId: null,
+          primaryProjectName: null,
           linkedProjectIds: ['p1'],
           linkedProjectNames: ['AlphaProject'],
           isRunning: false,
           fileExists: true,
+          turnCount: 30,
           messages: [
             {
               id: 'u-0',
               role: 'user',
-              text: '帮我协调修复 AlphaProject 的超时问题',
+              text: '帮我看下 AlphaProject 超时问题',
               stepIndex: 0,
               timestamp: '2026-12-13T07:00:00Z',
-            },
-            {
-              id: 'a-1',
-              role: 'assistant',
-              text: '已分析超时原因并派工单给 AlphaProject 执行。',
-              stepIndex: 1,
-              timestamp: '2026-12-13T07:00:05Z',
+              projectTags: [{ id: 'p1', name: 'AlphaProject' }],
             },
             {
               id: 'd-2',
@@ -1945,31 +1935,34 @@ describe('SuperAgent Deck UI', () => {
                 timestamp: '2026-12-13T07:00:08Z',
               },
             },
-          ],
-          dispatchLinks: [],
-        },
-        conv_p2: {
-          conversationId: 'conv_p2',
-          title: 'Beta 代码审查',
-          role: 'project',
-          primaryProjectId: 'p2',
-          primaryProjectName: 'BetaProject',
-          linkedProjectIds: ['p2'],
-          linkedProjectNames: ['BetaProject'],
-          isRunning: false,
-          fileExists: true,
-          messages: [
             {
-              id: 'u-0',
+              id: 'a-3',
+              role: 'assistant',
+              text: '**结论**：已派给 `AlphaProject` 执行修复。',
+              stepIndex: 3,
+              timestamp: '2026-12-13T07:00:10Z',
+              toolStepsCount: 2,
+              intermediateNotes: ['调用 project_inspect', '调用 ticket_dispatch'],
+              projectTags: [{ id: 'p1', name: 'AlphaProject' }],
+            },
+            {
+              id: 'u-4',
               role: 'user',
-              text: '复核 BetaProject 交付说明',
-              stepIndex: 0,
-              timestamp: '2026-12-13T06:50:00Z',
+              text: '顺便问下今天安排',
+              stepIndex: 4,
+              timestamp: '2026-12-13T07:01:00Z',
             },
           ],
           dispatchLinks: [],
         },
       },
+      sendSuperAgentMessageImpl: async (params) => ({
+        mode: params.conversationId ? 'sent_existing' : 'created_conversation',
+        conversationId: params.conversationId ?? 'conv-sa-ch2',
+        delivered: true,
+        title: params.message.slice(0, 20),
+        lsSource: 'env',
+      }),
     });
 
     container = document.createElement('div');
@@ -1983,31 +1976,76 @@ describe('SuperAgent Deck UI', () => {
     });
 
     expect(container.querySelector('[data-testid="deck-split-shell"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="superagent-chat-pane"]')).not.toBeNull();
-    const timeline = container.querySelector('[data-testid="chat-context-timeline"]');
-    expect(timeline?.textContent).toContain('帮我协调修复 AlphaProject 的超时问题');
-    expect(container.querySelector('[data-testid="dispatch-link-card"]')?.textContent).toContain(
-      'tkt_alpha_9',
+    expect(container.querySelector('[data-testid="composer-advanced-panel"]')).toBeNull();
+    expect(container.querySelector('[data-testid="open-project-thread-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="chat-steps-fold"]')?.textContent).toContain(
+      '已后台调研/执行 2 步',
     );
+    expect(container.querySelector('.chat-md-code')?.textContent).toBe('AlphaProject');
+    expect(container.querySelector('[data-testid="chapter-handoff-banner"]')).not.toBeNull();
 
+    // 1) 点击右侧关联项目徽章，可在左侧一键仅看该项目相关对话，再点击看全部恢复
     const alphaCard = container.querySelector('[data-node-id="proj-p1"]');
-    const betaCard = container.querySelector('[data-node-id="proj-p2"]');
-    expect(alphaCard?.getAttribute('data-thread-linked')).toBe('true');
-    expect(alphaCard?.querySelector('[data-testid="thread-linked-badge"]')).not.toBeNull();
-    expect(betaCard?.getAttribute('data-thread-linked')).toBe('false');
-
-    const betaThreadBtn = betaCard?.querySelector(
-      '[data-testid="open-project-thread-btn"]',
+    const badgeBtn = alphaCard?.querySelector(
+      '[data-testid="thread-linked-badge"]',
     ) as HTMLButtonElement;
-    expect(betaThreadBtn).not.toBeNull();
+    expect(badgeBtn).not.toBeNull();
     await act(async () => {
-      betaThreadBtn.click();
+      badgeBtn.click();
     });
-
-    expect(container.querySelector('[data-testid="chat-context-timeline"]')?.textContent).toContain(
-      '复核 BetaProject 交付说明',
+    expect(container.querySelector('[data-testid="chat-context-timeline"]')?.textContent).not.toContain(
+      '顺便问下今天安排',
     );
-    expect(betaCard?.getAttribute('data-thread-linked')).toBe('true');
-    expect(alphaCard?.getAttribute('data-thread-linked')).toBe('false');
+    const clearBtn = container.querySelector(
+      '[data-testid="clear-project-filter-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      clearBtn.click();
+    });
+    expect(container.querySelector('[data-testid="chat-context-timeline"]')?.textContent).toContain(
+      '顺便问下今天安排',
+    );
+
+    // 2) 点击「交 SuperAgent 研判」会直接写入当前活跃主篇章，而不是散落新对话
+    const triageBtn = alphaCard?.parentElement?.querySelector(
+      '[data-testid="superagent-triage-btn"]',
+    ) as HTMLButtonElement;
+    expect(triageBtn).not.toBeNull();
+    await act(async () => {
+      triageBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'superagent',
+        conversationId: 'conv-sa-main',
+        projectId: 'p1',
+      }),
+    );
+
+    // 3) 点击「+ 新篇章」后发消息，自动附带 previousConversationId 进行记忆接力
+    const newChapterBtn = container.querySelector(
+      '[data-testid="new-chat-thread-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      newChapterBtn.click();
+    });
+    const promptInput = container.querySelector(
+      '[data-testid="composer-prompt-input"]',
+    ) as HTMLTextAreaElement;
+    const submitBtn = container.querySelector(
+      '[data-testid="composer-submit-btn"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(promptInput, '开启下一阶段工作');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        previousConversationId: 'conv-sa-main',
+        message: '开启下一阶段工作',
+      }),
+    );
   });
 });

@@ -483,6 +483,12 @@ export interface ConversationThreadSummary {
   readonly lastModifiedMs: number;
   readonly preview: string;
   readonly dispatchedCount: number;
+  readonly turnCount: number;
+}
+
+export interface ConversationProjectTag {
+  readonly id: string;
+  readonly name: string;
 }
 
 export interface ConversationMessageItem {
@@ -491,6 +497,10 @@ export interface ConversationMessageItem {
   readonly text: string;
   readonly stepIndex: number;
   readonly timestamp: string | null;
+  readonly isIntermediate?: boolean;
+  readonly toolStepsCount?: number;
+  readonly intermediateNotes?: readonly string[];
+  readonly projectTags?: readonly ConversationProjectTag[];
   readonly dispatchLink?: ConversationDispatchLink;
 }
 
@@ -504,6 +514,7 @@ export interface ConversationThreadPayload {
   readonly linkedProjectNames: readonly string[];
   readonly isRunning: boolean;
   readonly fileExists: boolean;
+  readonly turnCount: number;
   readonly messages: readonly ConversationMessageItem[];
   readonly dispatchLinks: readonly ConversationDispatchLink[];
 }

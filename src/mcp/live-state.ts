@@ -72,12 +72,18 @@ const MAX_THREAD_CACHE_SIZE = 64;
 
 const threadParseCache = new Map<
   string,
-  { readonly size: number; readonly mtimeMs: number; readonly result: ReadConversationThreadResult }
+  {
+    readonly size: number;
+    readonly mtimeMs: number;
+    readonly projSig: string;
+    readonly result: ReadConversationThreadResult;
+  }
 >();
 
 function readThreadCached(
   txPath: string,
   resolveProjectName: (projectId: string) => string | null,
+  knownProjects: readonly { readonly id: string; readonly name: string }[],
 ): ReadConversationThreadResult {
   let stat: fs.Stats;
   try {
@@ -86,19 +92,27 @@ function readThreadCached(
     threadParseCache.delete(txPath);
     return {
       fileExists: false,
+      turnCount: 0,
       messages: [],
       dispatchLinks: [],
       linkedProjectIds: [],
       inferredRole: null,
     };
   }
+  const projSig = knownProjects.map((p) => p.id).join(',');
   const cached = threadParseCache.get(txPath);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+  if (
+    cached &&
+    cached.size === stat.size &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.projSig === projSig
+  ) {
     return cached.result;
   }
   const result = readConversationThreadMessages(txPath, {
     maxMessages: 40,
     resolveProjectName,
+    knownProjects,
   });
   if (threadParseCache.size >= MAX_THREAD_CACHE_SIZE) {
     const oldestKey = threadParseCache.keys().next().value;
@@ -107,9 +121,18 @@ function readThreadCached(
   threadParseCache.set(txPath, {
     size: stat.size,
     mtimeMs: stat.mtimeMs,
+    projSig,
     result,
   });
   return result;
+}
+
+function getKnownRouteProjects(
+  projectMap: ReadonlyMap<string, ProjectInfo>,
+): readonly { readonly id: string; readonly name: string }[] {
+  return [...projectMap.values()]
+    .filter((p) => !p.isSystem && !p.isOutsideProject)
+    .map((p) => ({ id: p.id, name: p.name }));
 }
 
 function buildSuperAgentThreads(
@@ -170,6 +193,7 @@ function buildSuperAgentThreads(
     }
   }
 
+  const knownProjects = getKnownRouteProjects(projectMap);
   const summaries: ConversationThreadSummary[] = [];
   for (const convId of candidateIds) {
     const conv = convById.get(convId) ?? getConversationSummary(paths.summariesDbPath, convId);
@@ -178,7 +202,7 @@ function buildSuperAgentThreads(
     if (!conv && chatEvs.length === 0) continue;
 
     const txPath = getTranscriptPath(paths.brainDir, convId);
-    const parsed = readThreadCached(txPath, resolveName);
+    const parsed = readThreadCached(txPath, resolveName, knownProjects);
 
     const chatTitle = chatEvs
       .map((e) => (typeof e.payload.title === 'string' ? e.payload.title.trim() : ''))
@@ -186,26 +210,31 @@ function buildSuperAgentThreads(
     const title = conv?.title || chatTitle || `会话 ${convId.slice(0, 8)}`;
 
     let role: 'superagent' | 'auditor' | 'project' = 'project';
-    if (
-      parsed.inferredRole === 'auditor' ||
-      title.includes('深度审核') ||
-      chatEvs.some((e) => e.payload.role === 'auditor')
-    ) {
+    const isAuditorEvent = chatEvs.some((e) => e.payload.role === 'auditor');
+    const isSuperAgentEvent = chatEvs.some(
+      (e) =>
+        e.payload.role === 'superagent' ||
+        e.payload.isSuperAgentMain === true ||
+        (e.payload.mode === 'created_conversation' && e.payload.role !== 'auditor'),
+    );
+    if (parsed.inferredRole === 'auditor' || title.includes('深度审核') || isAuditorEvent) {
       role = 'auditor';
     } else if (
       parsed.inferredRole === 'superagent' ||
-      chatEvs.length > 0 ||
+      isSuperAgentEvent ||
       conv?.projectId === 'outside-of-project'
     ) {
       role = 'superagent';
     }
 
-    const linkedSet = new Set<string>();
-    if (role === 'project' && conv?.projectId && conv.projectId !== 'outside-of-project') {
-      linkedSet.add(conv.projectId);
+    // 左侧只保留真正的 SuperAgent 主控篇章，彻底过滤底层项目 Worker 与 Auditor 审核会话
+    if (role !== 'superagent') {
+      continue;
     }
+
+    const linkedSet = new Set<string>();
     for (const pid of parsed.linkedProjectIds) {
-      if (pid && (pid !== 'outside-of-project' || role === 'project')) {
+      if (pid && pid !== 'outside-of-project') {
         linkedSet.add(pid);
       }
     }
@@ -256,6 +285,7 @@ function buildSuperAgentThreads(
       lastModifiedMs,
       preview,
       dispatchedCount: Math.max(parsed.dispatchLinks.length, dispatchEvs.length),
+      turnCount: parsed.turnCount,
     });
   }
 
@@ -903,14 +933,16 @@ export function buildConversationThread(
   const convEvents = store
     .listActivityEvents({ limit: 80 })
     .filter((e) => e.conversationId === conversationId);
+  const knownProjects = getKnownRouteProjects(projectMap);
   const txPath = getTranscriptPath(paths.brainDir, conversationId);
   const maxMessages = opts.maxMessages ?? 40;
   const parsed =
     maxMessages === 40
-      ? readThreadCached(txPath, resolveName)
+      ? readThreadCached(txPath, resolveName, knownProjects)
       : readConversationThreadMessages(txPath, {
           maxMessages,
           resolveProjectName: resolveName,
+          knownProjects,
         });
 
   const chatTitle = convEvents
@@ -920,15 +952,18 @@ export function buildConversationThread(
   const title = conv?.title || chatTitle || `会话 ${conversationId.slice(0, 8)}`;
 
   let role: 'superagent' | 'auditor' | 'project' = 'project';
-  if (
-    parsed.inferredRole === 'auditor' ||
-    title.includes('深度审核') ||
-    convEvents.some((e) => e.payload.role === 'auditor')
-  ) {
+  const isAuditorEvent = convEvents.some((e) => e.payload.role === 'auditor');
+  const isSuperAgentEvent = convEvents.some(
+    (e) =>
+      e.payload.role === 'superagent' ||
+      e.payload.isSuperAgentMain === true ||
+      (e.payload.mode === 'created_conversation' && e.payload.role !== 'auditor'),
+  );
+  if (parsed.inferredRole === 'auditor' || title.includes('深度审核') || isAuditorEvent) {
     role = 'auditor';
   } else if (
     parsed.inferredRole === 'superagent' ||
-    convEvents.some((e) => e.eventType === 'chat') ||
+    isSuperAgentEvent ||
     conv?.projectId === 'outside-of-project'
   ) {
     role = 'superagent';
@@ -971,6 +1006,7 @@ export function buildConversationThread(
       conv && (conv.notFullyIdle || conv.status === 'CASCADE_RUN_STATUS_RUNNING'),
     ),
     fileExists: parsed.fileExists,
+    turnCount: parsed.turnCount,
     messages: parsed.messages,
     dispatchLinks: parsed.dispatchLinks,
   };

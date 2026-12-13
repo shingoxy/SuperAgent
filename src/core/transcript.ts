@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   ConversationDispatchLink,
   ConversationMessageItem,
+  ConversationProjectTag,
   ErrorEvidence,
   LiveActionSnapshot,
   TranscriptCursorRecord,
@@ -938,6 +939,7 @@ export function extractAuditEvidence(
 
 export interface ReadConversationThreadResult {
   readonly fileExists: boolean;
+  readonly turnCount: number;
   readonly messages: readonly ConversationMessageItem[];
   readonly dispatchLinks: readonly ConversationDispatchLink[];
   readonly linkedProjectIds: readonly string[];
@@ -1048,17 +1050,42 @@ function buildDispatchLinkFromCall(
   };
 }
 
-// 从完整 transcript.jsonl 抽取清晰的多轮对话上下文与 SuperAgent 派单关联链路
+function matchMessageProjectTags(
+  text: string,
+  turnDispatchProjIds: readonly string[],
+  knownProjects: readonly { readonly id: string; readonly name: string }[],
+  resolveProjectName?: (projectId: string) => string | null,
+): readonly ConversationProjectTag[] {
+  const tagMap = new Map<string, string>();
+  for (const pid of turnDispatchProjIds) {
+    if (!pid || pid === 'outside-of-project') continue;
+    const matchedName =
+      knownProjects.find((p) => p.id === pid)?.name ?? resolveProjectName?.(pid) ?? pid;
+    tagMap.set(pid, matchedName);
+  }
+  const lower = text.toLowerCase();
+  for (const p of knownProjects) {
+    if (!p.id || !p.name || p.name.length < 3 || /^\d+$/.test(p.name)) continue;
+    if (lower.includes(p.name.toLowerCase())) {
+      tagMap.set(p.id, p.name);
+    }
+  }
+  return [...tagMap.entries()].map(([id, name]) => ({ id, name }));
+}
+
+// 从完整 transcript.jsonl 抽取清晰的多轮对话上下文与 SuperAgent 派单关联链路（自动折叠同轮中间工具步）
 export function readConversationThreadMessages(
   filePath: string,
   opts: {
     readonly maxMessages?: number;
     readonly resolveProjectName?: (projectId: string) => string | null;
+    readonly knownProjects?: readonly { readonly id: string; readonly name: string }[];
   } = {},
 ): ReadConversationThreadResult {
   if (!fs.existsSync(filePath)) {
     return {
       fileExists: false,
+      turnCount: 0,
       messages: [],
       dispatchLinks: [],
       linkedProjectIds: [],
@@ -1070,12 +1097,65 @@ export function readConversationThreadMessages(
   const messages: ConversationMessageItem[] = [];
   const dispatchLinks: ConversationDispatchLink[] = [];
   const linkedProjectIdSet = new Set<string>();
+  const knownProjects = opts.knownProjects ?? [];
   let inferredRole: 'superagent' | 'auditor' | null = null;
   let pendingCalls: PendingThreadCall[] = [];
+  let turnCount = 0;
+
+  // 单轮折叠态：把同轮内调工具前的碎碎念并入工具步折叠区，仅展示干净的最终回答
+  let turnToolCount = 0;
+  let turnNotes: string[] = [];
+  let turnDispatchProjIds: string[] = [];
+  let pendingIntermediateReply: {
+    readonly text: string;
+    readonly stepIndex: number;
+    readonly timestamp: string | null;
+  } | null = null;
+
+  const pushTurnNote = (note: string): void => {
+    const clean = note.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (!clean || turnNotes.length >= 5) return;
+    if (!turnNotes.includes(clean)) {
+      turnNotes.push(clean);
+    }
+  };
+
+  const resetTurnBuffer = (): void => {
+    turnToolCount = 0;
+    turnNotes = [];
+    turnDispatchProjIds = [];
+    pendingIntermediateReply = null;
+  };
+
+  const flushIntermediateReply = (): void => {
+    if (!pendingIntermediateReply) {
+      resetTurnBuffer();
+      return;
+    }
+    const tags = matchMessageProjectTags(
+      pendingIntermediateReply.text,
+      turnDispatchProjIds,
+      knownProjects,
+      opts.resolveProjectName,
+    );
+    messages.push({
+      id: `a-${pendingIntermediateReply.stepIndex}`,
+      role: 'assistant',
+      text: pendingIntermediateReply.text.slice(0, 2400),
+      stepIndex: pendingIntermediateReply.stepIndex,
+      timestamp: pendingIntermediateReply.timestamp,
+      isIntermediate: true,
+      ...(turnToolCount > 0 ? { toolStepsCount: turnToolCount } : {}),
+      ...(turnNotes.length > 0 ? { intermediateNotes: [...turnNotes] } : {}),
+      ...(tags.length > 0 ? { projectTags: tags } : {}),
+    });
+    resetTurnBuffer();
+  };
 
   const pushDispatchLink = (link: ConversationDispatchLink): void => {
     if (link.projectId) {
       linkedProjectIdSet.add(link.projectId);
+      turnDispatchProjIds.push(link.projectId);
     }
     dispatchLinks.push(link);
     const targetLabel = link.projectName || link.projectId || '全局/跨项目';
@@ -1117,6 +1197,7 @@ export function readConversationThreadMessages(
 
     if (step.type === 'USER_INPUT') {
       flushUnmatchedDispatches();
+      flushIntermediateReply();
       const rawContent = step.content ?? '';
       if (rawContent.includes('[独立只读证据审核模式')) {
         inferredRole = inferredRole ?? 'auditor';
@@ -1128,12 +1209,21 @@ export function readConversationThreadMessages(
       }
       const cleaned = stripThreadPromptWrappers(rawContent);
       if (cleaned) {
+        turnCount += 1;
+        const userTags = matchMessageProjectTags(
+          cleaned,
+          [],
+          knownProjects,
+          opts.resolveProjectName,
+        );
+        for (const t of userTags) linkedProjectIdSet.add(t.id);
         messages.push({
           id: `u-${step.stepIndex}`,
           role: 'user',
           text: cleaned.slice(0, 1600),
           stepIndex: step.stepIndex,
           timestamp: step.createdAt || null,
+          ...(userTags.length > 0 ? { projectTags: userTags } : {}),
         });
       }
       continue;
@@ -1153,14 +1243,39 @@ export function readConversationThreadMessages(
         timestamp: step.createdAt || null,
       }));
       const reply = (step.content ?? '').trim();
-      if (reply) {
+
+      if (calls.length > 0) {
+        turnToolCount += calls.length;
+        for (const call of calls) {
+          pushTurnNote(summarizeToolCall(call));
+        }
+        if (reply) {
+          pushTurnNote(reply);
+          pendingIntermediateReply = {
+            text: reply,
+            stepIndex: step.stepIndex,
+            timestamp: step.createdAt || null,
+          };
+        }
+      } else if (reply) {
+        const tags = matchMessageProjectTags(
+          reply,
+          turnDispatchProjIds,
+          knownProjects,
+          opts.resolveProjectName,
+        );
+        for (const t of tags) linkedProjectIdSet.add(t.id);
         messages.push({
           id: `a-${step.stepIndex}`,
           role: 'assistant',
           text: reply.slice(0, 2400),
           stepIndex: step.stepIndex,
           timestamp: step.createdAt || null,
+          ...(turnToolCount > 0 ? { toolStepsCount: turnToolCount } : {}),
+          ...(turnNotes.length > 0 ? { intermediateNotes: [...turnNotes] } : {}),
+          ...(tags.length > 0 ? { projectTags: tags } : {}),
         });
+        resetTurnBuffer();
       }
       continue;
     }
@@ -1182,6 +1297,7 @@ export function readConversationThreadMessages(
   }
 
   flushUnmatchedDispatches();
+  flushIntermediateReply();
 
   const maxMessages = Math.max(1, opts.maxMessages ?? 40);
   const trimmedMessages =
@@ -1189,9 +1305,25 @@ export function readConversationThreadMessages(
 
   return {
     fileExists: true,
+    turnCount,
     messages: trimmedMessages,
     dispatchLinks,
     linkedProjectIds: [...linkedProjectIdSet],
     inferredRole,
   };
+}
+
+// 为切换「新篇章」抽取上一 SuperAgent 对话末尾 1-2 轮精简交接摘要
+export function extractChapterHandoffSummary(filePath: string): string {
+  const parsed = readConversationThreadMessages(filePath, { maxMessages: 8 });
+  if (!parsed.fileExists || parsed.messages.length === 0) return '';
+  const tail = parsed.messages.slice(-4);
+  const lines: string[] = [];
+  for (const m of tail) {
+    const clean = m.text.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const prefix = m.role === 'user' ? '用户' : m.role === 'dispatch' ? '派单' : '结论';
+    lines.push(`- ${prefix}: ${clean.slice(0, 120)}`);
+  }
+  return lines.join('\n').slice(0, 420);
 }

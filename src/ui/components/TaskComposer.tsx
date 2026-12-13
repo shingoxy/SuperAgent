@@ -32,6 +32,9 @@ export interface TaskComposerProps {
   readonly onSelectedConversationIdChange?: (convId: string | null) => void;
   readonly onConversationSent?: (conversationId: string) => void;
   readonly embedded?: boolean;
+  readonly advancedOpen?: boolean;
+  readonly onAdvancedOpenChange?: (open: boolean) => void;
+  readonly previousConversationIdForNew?: string | null;
   readonly runtimeEnv: DeckLiveState['runtimeEnv'];
   readonly availableModels?: readonly ModelOption[];
   readonly defaultModels?: RoleModelSettings;
@@ -74,6 +77,9 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   onSelectedConversationIdChange,
   onConversationSent,
   embedded = false,
+  advancedOpen,
+  onAdvancedOpenChange,
+  previousConversationIdForNew,
   runtimeEnv,
   availableModels,
   defaultModels,
@@ -109,7 +115,14 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [bindConvId, setBindConvId] = useState('');
   const [attachments, setAttachments] = useState<readonly UiAttachmentItem[]>([]);
   const [dragActive, setDragActive] = useState(false);
+  const [localAdvancedOpen, setLocalAdvancedOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isAdvancedOpen = embedded ? (advancedOpen ?? localAdvancedOpen) : true;
+  const setAdvancedOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const val = typeof next === 'function' ? next(isAdvancedOpen) : next;
+    onAdvancedOpenChange?.(val);
+    setLocalAdvancedOpen(val);
+  };
 
   const addAttachmentFiles = async (files: FileList | readonly File[]) => {
     setErrorMsg(null);
@@ -269,6 +282,9 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       const res = await onSendSuperAgentChat({
         message: goal,
         ...(target.id ? { conversationId: target.id } : {}),
+        ...(!target.id && previousConversationIdForNew
+          ? { previousConversationId: previousConversationIdForNew }
+          : {}),
         ...(selectedProjectId !== SUPERAGENT_TARGET_ID ? { projectId: selectedProjectId } : {}),
         model,
         ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
@@ -481,198 +497,202 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             }
           }}
         >
-          <div className="composer-modes" role="tablist" aria-label="交互模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'chat'}
-              data-testid="composer-mode-chat"
-              className={`composer-mode-tab${mode === 'chat' ? ' is-active' : ''}`}
-              onClick={() => onModeChange('chat')}
-            >
-              💬 自由对话（由 SuperAgent 判断意图）
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'dispatch'}
-              data-testid="composer-mode-dispatch"
-              className={`composer-mode-tab${mode === 'dispatch' ? ' is-active' : ''}`}
-              onClick={() => onModeChange('dispatch')}
-            >
-              📋 直接建工单派活
-            </button>
-          </div>
-
-          <div className="composer-hint">
-            {mode === 'chat'
-              ? '聊天、同步项目情况、问进展或口头交代需求——不会强行建工单，由 SuperAgent 自行判断直接回复还是拆单派活。'
-              : '明确创建受管工单并跟踪进度：支持指定既有会话直推指令，或自动新建 Worker/统筹会话。'}
-          </div>
-
-          <div className="composer-row">
-            <select
-              className="tree-select composer-select"
-              aria-label={mode === 'chat' ? '背景项目' : '任务目标'}
-              data-testid="composer-target-select"
-              value={selectedProjectId}
-              onChange={(e) => onSelectedProjectIdChange(e.target.value)}
-            >
-              <option value={SUPERAGENT_TARGET_ID}>
-                {mode === 'chat'
-                  ? '🌐 无特定项目（全局视角）'
-                  : '👑 SuperAgent 统筹（跨项目自动拆解）'}
-              </option>
-              {activeProjects.length > 0 && (
-                <optgroup label="活跃与关注项目">
-                  {activeProjects.map((c) => (
-                    <option key={c.project.id} value={c.project.id}>
-                      {c.project.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {idleProjects.length > 0 && (
-                <optgroup label="空闲项目">
-                  {idleProjects.map((c) => (
-                    <option key={c.project.id} value={c.project.id}>
-                      {c.project.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {systemProjects.length > 0 && (
-                <optgroup label="系统与未归属">
-                  {systemProjects.map((c) => (
-                    <option key={c.project.id} value={c.project.id}>
-                      {c.project.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-
-            <select
-              className="tree-select composer-select"
-              aria-label="目标会话"
-              data-testid="composer-session-select"
-              value={selectedSessionId}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setSelectedSessionId(nextVal);
-                if (onSelectedConversationIdChange) {
-                  if (nextVal === NEW_SESSION_VALUE) {
-                    onSelectedConversationIdChange(null);
-                  } else if (nextVal !== CUSTOM_SESSION_VALUE) {
-                    onSelectedConversationIdChange(nextVal);
-                  }
-                }
-              }}
-            >
-              <option value={NEW_SESSION_VALUE}>
-                {mode === 'chat' ? '✨ 新建 SuperAgent 对话' : '✨ 自动新建会话并开始执行'}
-              </option>
-              {(showLastChatOption || showExternalSessionOption || availableSessions.length > 0) && (
-                <optgroup
-                  label={
-                    mode === 'chat'
-                      ? '继续当前沟通 / 已有会话'
-                      : '直接派到已有会话（实时推送指令）'
-                  }
+          {isAdvancedOpen && (
+            <div className="composer-advanced-box" data-testid="composer-advanced-panel">
+              <div className="composer-modes" role="tablist" aria-label="交互模式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'chat'}
+                  data-testid="composer-mode-chat"
+                  className={`composer-mode-tab${mode === 'chat' ? ' is-active' : ''}`}
+                  onClick={() => onModeChange('chat')}
                 >
-                  {showExternalSessionOption && selectedConversationId && (
-                    <option value={selectedConversationId}>
-                      ↪ 当前会话 ({selectedConversationId.slice(0, 8)})
-                    </option>
+                  💬 自由对话（由 SuperAgent 判断意图）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'dispatch'}
+                  data-testid="composer-mode-dispatch"
+                  className={`composer-mode-tab${mode === 'dispatch' ? ' is-active' : ''}`}
+                  onClick={() => onModeChange('dispatch')}
+                >
+                  📋 直接建工单派活
+                </button>
+              </div>
+
+              <div className="composer-hint">
+                {mode === 'chat'
+                  ? '聊天、同步项目情况、问进展或口头交代需求——不会强行建工单，由 SuperAgent 自行判断直接回复还是拆单派活。'
+                  : '明确创建受管工单并跟踪进度：支持指定既有会话直推指令，或自动新建 Worker/统筹会话。'}
+              </div>
+
+              <div className="composer-row">
+                <select
+                  className="tree-select composer-select"
+                  aria-label={mode === 'chat' ? '背景项目' : '任务目标'}
+                  data-testid="composer-target-select"
+                  value={selectedProjectId}
+                  onChange={(e) => onSelectedProjectIdChange(e.target.value)}
+                >
+                  <option value={SUPERAGENT_TARGET_ID}>
+                    {mode === 'chat'
+                      ? '🌐 无特定项目（全局视角）'
+                      : '👑 SuperAgent 统筹（跨项目自动拆解）'}
+                  </option>
+                  {activeProjects.length > 0 && (
+                    <optgroup label="活跃与关注项目">
+                      {activeProjects.map((c) => (
+                        <option key={c.project.id} value={c.project.id}>
+                          {c.project.name}
+                        </option>
+                      ))}
+                    </optgroup>
                   )}
-                  {showLastChatOption && lastChatSession && (
-                    <option value={lastChatSession.conversationId}>
-                      ↪ 继续对话：
-                      {lastChatSession.title || lastChatSession.conversationId.slice(0, 8)} (
-                      {lastChatSession.conversationId.slice(0, 8)})
-                    </option>
+                  {idleProjects.length > 0 && (
+                    <optgroup label="空闲项目">
+                      {idleProjects.map((c) => (
+                        <option key={c.project.id} value={c.project.id}>
+                          {c.project.name}
+                        </option>
+                      ))}
+                    </optgroup>
                   )}
-                  {availableSessions.map((s) => (
-                    <option key={s.conversationId} value={s.conversationId}>
-                      {s.label}
+                  {systemProjects.length > 0 && (
+                    <optgroup label="系统与未归属">
+                      {systemProjects.map((c) => (
+                        <option key={c.project.id} value={c.project.id}>
+                          {c.project.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+
+                <select
+                  className="tree-select composer-select"
+                  aria-label="目标会话"
+                  data-testid="composer-session-select"
+                  value={selectedSessionId}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setSelectedSessionId(nextVal);
+                    if (onSelectedConversationIdChange) {
+                      if (nextVal === NEW_SESSION_VALUE) {
+                        onSelectedConversationIdChange(null);
+                      } else if (nextVal !== CUSTOM_SESSION_VALUE) {
+                        onSelectedConversationIdChange(nextVal);
+                      }
+                    }
+                  }}
+                >
+                  <option value={NEW_SESSION_VALUE}>
+                    {mode === 'chat' ? '✨ 新建 SuperAgent 对话' : '✨ 自动新建会话并开始执行'}
+                  </option>
+                  {(showLastChatOption || showExternalSessionOption || availableSessions.length > 0) && (
+                    <optgroup
+                      label={
+                        mode === 'chat'
+                          ? '继续当前沟通 / 已有会话'
+                          : '直接派到已有会话（实时推送指令）'
+                      }
+                    >
+                      {showExternalSessionOption && selectedConversationId && (
+                        <option value={selectedConversationId}>
+                          ↪ 当前会话 ({selectedConversationId.slice(0, 8)})
+                        </option>
+                      )}
+                      {showLastChatOption && lastChatSession && (
+                        <option value={lastChatSession.conversationId}>
+                          ↪ 继续对话：
+                          {lastChatSession.title || lastChatSession.conversationId.slice(0, 8)} (
+                          {lastChatSession.conversationId.slice(0, 8)})
+                        </option>
+                      )}
+                      {availableSessions.map((s) => (
+                        <option key={s.conversationId} value={s.conversationId}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value={CUSTOM_SESSION_VALUE}>✎ 手动输入已有会话 ID...</option>
+                </select>
+
+                <select
+                  className="tree-select composer-select"
+                  aria-label="指定执行模型"
+                  data-testid="composer-model-select"
+                  value={model}
+                  onChange={(e) => {
+                    setModelTouched(true);
+                    setModel(e.target.value);
+                  }}
+                >
+                  {modelOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {typeof opt.remainingPct === 'number'
+                        ? `${opt.label} (${opt.remainingPct}%)`
+                        : opt.label}
                     </option>
                   ))}
-                </optgroup>
-              )}
-              <option value={CUSTOM_SESSION_VALUE}>✎ 手动输入已有会话 ID...</option>
-            </select>
+                </select>
 
-            <select
-              className="tree-select composer-select"
-              aria-label="指定执行模型"
-              data-testid="composer-model-select"
-              value={model}
-              onChange={(e) => {
-                setModelTouched(true);
-                setModel(e.target.value);
-              }}
-            >
-              {modelOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {typeof opt.remainingPct === 'number'
-                    ? `${opt.label} (${opt.remainingPct}%)`
-                    : opt.label}
-                </option>
-              ))}
-            </select>
+                {mode === 'dispatch' && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setShowAdvanced((prev) => !prev)}
+                  >
+                    {showAdvanced ? '收起高级选项' : '高级选项'}
+                  </button>
+                )}
+              </div>
 
-            {mode === 'dispatch' && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowAdvanced((prev) => !prev)}
-              >
-                {showAdvanced ? '收起高级选项' : '高级选项'}
-              </button>
-            )}
-          </div>
-
-          {selectedSessionId === CUSTOM_SESSION_VALUE && (
-            <input
-              type="text"
-              className="search-input"
-              aria-label="输入既有会话 ID"
-              data-testid="composer-custom-conv-input"
-              placeholder="粘贴目标 conversationId (UUID)..."
-              value={customConvId}
-              onChange={(e) => setCustomConvId(e.target.value)}
-            />
-          )}
-
-          {mode === 'dispatch' && showAdvanced && (
-            <div className="composer-advanced">
-              <input
-                type="text"
-                className="search-input"
-                placeholder="可选工单标题（默认取首行）"
-                aria-label="任务标题"
-                value={titleText}
-                onChange={(e) => setTitleText(e.target.value)}
-              />
-              <select
-                className="tree-select"
-                aria-label="汇报周期"
-                value={heartbeatIntervalMin}
-                onChange={(e) => setHeartbeatIntervalMin(Number(e.target.value))}
-              >
-                <option value={3}>每 3 分钟汇报</option>
-                <option value={5}>每 5 分钟汇报</option>
-                <option value={10}>每 10 分钟汇报</option>
-                <option value={15}>每 15 分钟汇报</option>
-              </select>
-              <label className="composer-check">
+              {selectedSessionId === CUSTOM_SESSION_VALUE && (
                 <input
-                  type="checkbox"
-                  checked={pinned}
-                  onChange={(e) => setPinned(e.target.checked)}
+                  type="text"
+                  className="search-input"
+                  aria-label="输入既有会话 ID"
+                  data-testid="composer-custom-conv-input"
+                  placeholder="粘贴目标 conversationId (UUID)..."
+                  value={customConvId}
+                  onChange={(e) => setCustomConvId(e.target.value)}
                 />
-                置顶关注
-              </label>
+              )}
+
+              {mode === 'dispatch' && showAdvanced && (
+                <div className="composer-advanced">
+                  <input
+                    type="text"
+                    className="search-input"
+                    placeholder="可选工单标题（默认取首行）"
+                    aria-label="任务标题"
+                    value={titleText}
+                    onChange={(e) => setTitleText(e.target.value)}
+                  />
+                  <select
+                    className="tree-select"
+                    aria-label="汇报周期"
+                    value={heartbeatIntervalMin}
+                    onChange={(e) => setHeartbeatIntervalMin(Number(e.target.value))}
+                  >
+                    <option value={3}>每 3 分钟汇报</option>
+                    <option value={5}>每 5 分钟汇报</option>
+                    <option value={10}>每 10 分钟汇报</option>
+                    <option value={15}>每 15 分钟汇报</option>
+                  </select>
+                  <label className="composer-check">
+                    <input
+                      type="checkbox"
+                      checked={pinned}
+                      onChange={(e) => setPinned(e.target.checked)}
+                    />
+                    置顶关注
+                  </label>
+                </div>
+              )}
             </div>
           )}
 
@@ -754,8 +774,20 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               disabled={submitting || attachments.length >= 5}
               onClick={() => fileInputRef.current?.click()}
             >
-              📎 图片/附件{attachments.length > 0 ? ` (${attachments.length}/5)` : ''}
+              📎 {embedded ? '附件' : '图片/附件'}
+              {attachments.length > 0 ? ` (${attachments.length}/5)` : ''}
             </button>
+            {embedded && (
+              <button
+                type="button"
+                className="btn"
+                data-testid="composer-advanced-toggle"
+                aria-expanded={isAdvancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+              >
+                {isAdvancedOpen ? '收起手动派单' : '⚙ 手动派单/高级'}
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-accent"

@@ -9,7 +9,9 @@ import {
   type ResolvedLsEndpoint,
 } from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
+import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
+import { extractChapterHandoffSummary } from '../core/transcript.js';
 import type {
   AssignmentRecord,
   MessageAttachmentInput,
@@ -702,6 +704,7 @@ export interface SendSuperAgentMessageInput {
   readonly projectId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
+  readonly previousConversationId?: string;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
@@ -716,28 +719,42 @@ export interface SendSuperAgentMessageResult {
   readonly attachmentPaths?: readonly string[];
 }
 
-// 首轮对话采用克制的意图识别提示：先理解聊天、背景同步、进度查询还是明确派单，绝不强行建单
+// 首轮对话采用“统一上下文 + 自动分项目路由”提示：自由沟通不强行建单，需落地时自动定位项目并派发
 export function buildSuperAgentChatFirstTurnPrompt(
   message: string,
   contextProject?: ProjectInfo | null,
   memoryContextBlock?: string,
   defaultModels?: RoleModelSettings,
+  allProjects?: readonly ProjectInfo[],
+  handoffSummary?: string,
 ): string {
   const headerLines = [
     '[SuperAgent 自由沟通模式 · 请自主判断用户意图]',
-    '规则：用户的消息可能是普通聊天、项目背景/约束说明、进度询问或真正需要行动的任务。',
-    '- 若为聊天、背景情况同步、状态询问或讨论：直接自然回应并记住背景，不要强行创建工单或向子项目派活；',
-    '- 若用户同步了新的背景约束、关键拍板或纠正了旧状态：请调用 `memory_save` 沉淀到项目长期记忆；需要深查历史时先调 `memory_recall`；',
-    '- 若明确需要调查、修改代码或执行任务：结合项目记忆与会话索引先定位目标项目；仅当命中唯一高置信历史会话时才复用 `targetConversationId`，否则新开 Worker 对话或简短向用户确认后调用 `ticket_dispatch`；',
-    '- 若意图介于两者之间：先回应或分析，再简短询问用户是否需要正式拆单派发。',
+    '定位：你是用户的总控参谋长（SuperAgent）。默认在统一上下文中自然对话、分析问题与同步近况，只涉及具体项目时再携带项目视角。',
+    '核心路由规则：',
+    '- 若为聊天、讨论思路、进度询问或情况说明：直接面向管理者先给结论与要点（少倒底层工具碎日志），必要时调 `memory_save` 沉淀；绝不强行建单；',
+    '- 若需要修改代码、排查故障或执行明确任务：优先根据用户描述、下方项目目录与 `memory_recall` 自动识别目标项目 `projectId` 并调用 `ticket_dispatch` 派给右侧项目执行；',
+    '- 仅在多项目存在明显歧义，或不确定该复用哪个并行会话时，用一句简短明确的问句向用户确认，其余情况直接自主分项目推进。',
   ];
   if (defaultModels) {
     headerLines.push(
       `默认模型配置：SuperAgent大脑=${defaultModels.superagent} · 派活Worker=${defaultModels.worker} · 独立审核=${defaultModels.auditor}（调用 ticket_dispatch 时可按任务需要显式传 model 覆盖）。`,
     );
   }
+  const routeProjects = (allProjects ?? []).filter(
+    (p) => !p.isSystem && !p.isOutsideProject,
+  );
+  if (routeProjects.length > 0) {
+    headerLines.push(
+      `全机可派单项目目录（自动分项目路由用，共 ${routeProjects.length} 个）：`,
+      ...routeProjects.map((p) => `- ${p.name} (projectId=${p.id})`),
+    );
+  }
   if (contextProject) {
     headerLines.push(`关联背景项目：${contextProject.name} (projectId=${contextProject.id})`);
+  }
+  if (handoffSummary?.trim()) {
+    headerLines.push('[上一 SuperAgent 篇章交接摘要]', handoffSummary.trim());
   }
   if (memoryContextBlock?.trim()) {
     headerLines.push('', memoryContextBlock.trim());
@@ -799,6 +816,7 @@ export async function sendSuperAgentMessage(
 
     store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
       mode: 'sent_existing',
+      role: input.role ?? 'existing',
       delivered,
       preview: message.slice(0, 80),
       lsSource,
@@ -825,8 +843,13 @@ export async function sendSuperAgentMessage(
     : buildMemoryContextBlock(store, {
         query: message,
         projectId: contextProject?.id,
-        budgetChars: 1600,
+        budgetChars: 2400,
       });
+  const prevConvId = input.previousConversationId?.trim();
+  const handoffSummary =
+    !isAuditorRole && prevConvId
+      ? extractChapterHandoffSummary(getTranscriptPath(paths.brainDir, prevConvId))
+      : '';
   const title = deriveChatTitle(message);
   const firstTurnPrompt = isAuditorRole
     ? `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
@@ -837,6 +860,8 @@ export async function sendSuperAgentMessage(
         contextProject,
         memoryContextBlock,
         opts.defaultModels,
+        projects,
+        handoffSummary,
       );
 
   const createBodyBase: Record<string, unknown> = {
@@ -933,6 +958,8 @@ export async function sendSuperAgentMessage(
     const { conversationId: convId, delivered, deliveryError } = outcome.value;
     store.insertActivityEvent(convId, contextProject?.id ?? null, 'chat', {
       mode: 'created_conversation',
+      role: isAuditorRole ? 'auditor' : 'superagent',
+      isSuperAgentMain: !isAuditorRole,
       title,
       delivered,
       lsSource,

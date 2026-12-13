@@ -958,6 +958,10 @@ export function createSuperAgentServer(
           .enum(['superagent', 'auditor'])
           .optional()
           .describe('对话角色：superagent（默认总控）或 auditor（独立深度审核）'),
+        previousConversationId: z
+          .string()
+          .optional()
+          .describe('开启新篇章时传入上一篇 SuperAgent 对话 ID 以自动注入交接摘要'),
         attachments: z
           .array(AttachmentInputSchema)
           .max(5)

@@ -1680,6 +1680,25 @@ describe('SuperAgent MCP Server', () => {
         'SuperAgent',
         tsIso,
       );
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+      )
+      .run(
+        workerConvId,
+        '底层 Worker 执行日志',
+        '正在修改代码',
+        12,
+        tsIso,
+        '[]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'antigravity',
+        'proj-1',
+        'Worker',
+        tsIso,
+      );
     sumDb.close();
 
     const srv = createSuperAgentServer({
@@ -1693,8 +1712,17 @@ describe('SuperAgent MCP Server', () => {
     });
     srv.store.insertActivityEvent(saConvId, null, 'chat', {
       mode: 'created_conversation',
+      role: 'superagent',
+      isSuperAgentMain: true,
       title: 'SuperAgent 构建协调',
       delivered: true,
+    });
+    // 模拟在项目卡片上直接给 Worker 会话发原地回复，不应混入左侧 SuperAgent 频道列表
+    srv.store.insertActivityEvent(workerConvId, 'proj-1', 'chat', {
+      mode: 'sent_existing',
+      role: 'existing',
+      delivered: true,
+      preview: '帮我再跑一遍单测',
     });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -1708,6 +1736,7 @@ describe('SuperAgent MCP Server', () => {
           superAgentThreads?: Array<{
             conversationId: string;
             role: string;
+            turnCount: number;
             linkedProjectIds: string[];
             dispatchedCount: number;
           }>;
@@ -1716,8 +1745,10 @@ describe('SuperAgent MCP Server', () => {
       const saThread = threads.find((t) => t.conversationId === saConvId);
       expect(saThread).toBeDefined();
       expect(saThread?.role).toBe('superagent');
+      expect(saThread?.turnCount).toBe(1);
       expect(saThread?.linkedProjectIds).toContain('proj-1');
       expect(saThread?.dispatchedCount).toBe(1);
+      expect(threads.some((t) => t.conversationId === workerConvId)).toBe(false);
 
       const threadRes = await client.callTool({
         name: 'ui_get_conversation_thread',
@@ -1726,14 +1757,16 @@ describe('SuperAgent MCP Server', () => {
       const payload = threadRes.structuredContent as {
         conversationId: string;
         role: string;
+        turnCount: number;
         linkedProjectIds: string[];
         messages: Array<{ role: string; text: string }>;
         dispatchLinks: Array<{ projectId: string; ticketId: string }>;
       };
       expect(payload.conversationId).toBe(saConvId);
       expect(payload.role).toBe('superagent');
+      expect(payload.turnCount).toBe(1);
       expect(payload.linkedProjectIds).toEqual(['proj-1']);
-      expect(payload.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'dispatch']);
+      expect(payload.messages.map((m) => m.role)).toEqual(['user', 'dispatch', 'assistant']);
       expect(payload.messages[0]?.text).toBe('排查 DemoProject 构建失败');
       expect(payload.dispatchLinks[0]).toMatchObject({
         projectId: 'proj-1',

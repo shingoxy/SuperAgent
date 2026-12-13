@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   extractAuditEvidence,
+  extractChapterHandoffSummary,
   extractLiveActionSnapshot,
   extractTurnDigestFromReply,
   readConversationThreadMessages,
@@ -504,7 +505,61 @@ describe('transcript incremental reader & evidence extractor', () => {
       projectName: 'DemoApp',
       targetConversationId: 'conv-worker-8888',
     });
-    expect(res.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'dispatch']);
+    expect(res.messages.map((m) => m.role)).toEqual(['user', 'dispatch', 'assistant']);
     expect(res.messages[0]?.text).toBe('请帮我把 DemoApp 的登录按钮对齐一下');
+  });
+
+  it('folds intermediate tool-call chatter into one clean assistant reply with turnCount, projectTags, and handoff summary', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T07:10:00Z',
+        content: '<USER_REQUEST>\n帮我看下 AlphaApp 最近怎么样\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T07:10:02Z',
+        content: '我先检索一下 AlphaApp 记忆与工单进度。',
+        tool_calls: [{ name: 'project_inspect', args: { query: '"AlphaApp"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T07:10:04Z',
+        content: '{"ok":true}',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T07:10:08Z',
+        content: '**AlphaApp 结论**：离线单测全部通过，无阻塞项。',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const res = readConversationThreadMessages(file, {
+      knownProjects: [{ id: 'p-alpha', name: 'AlphaApp' }],
+    });
+    expect(res.turnCount).toBe(1);
+    expect(res.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
+    expect(res.messages[1]?.text).toBe('**AlphaApp 结论**：离线单测全部通过，无阻塞项。');
+    expect(res.messages[1]?.toolStepsCount).toBe(1);
+    expect(res.messages[1]?.intermediateNotes?.length).toBeGreaterThanOrEqual(1);
+    expect(res.messages[1]?.projectTags).toEqual([{ id: 'p-alpha', name: 'AlphaApp' }]);
+
+    const handoff = extractChapterHandoffSummary(file);
+    expect(handoff).toContain('帮我看下 AlphaApp 最近怎么样');
+    expect(handoff).toContain('AlphaApp 结论');
   });
 });

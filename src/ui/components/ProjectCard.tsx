@@ -24,8 +24,9 @@ export interface ProjectCardProps {
   readonly compact?: boolean;
   readonly branchColor?: string;
   readonly threadLinked?: boolean;
+  readonly threadFiltered?: boolean;
   readonly linkedThreadTitle?: string;
-  readonly onFocusThread?: (conversationId: string) => void;
+  readonly onToggleThreadFilter?: (projectId: string) => void;
   readonly onQuickAssign?: (projectId: string) => void;
   readonly onSuperAgentTriage?: (card: ProjectDeckCard) => void;
   readonly onQuickReply?: (
@@ -337,8 +338,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   compact = false,
   branchColor,
   threadLinked = false,
+  threadFiltered = false,
   linkedThreadTitle,
-  onFocusThread,
+  onToggleThreadFilter,
   onQuickAssign,
   onSuperAgentTriage,
   onQuickReply,
@@ -402,12 +404,6 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   };
 
   const primaryConv = card.activeConversations[0] ?? card.recentConversations[0] ?? null;
-  const primaryConvId =
-    primaryConv?.conversationId ??
-    turnDigest?.conversationId ??
-    card.latestReport?.conversationId ??
-    card.liveSnapshots[0]?.conversationId ??
-    null;
   const fxClass = `fx-${status}`;
   const doneSteps = countDoneSteps(card);
   const workers = compact ? [] : extractProjectWorkers(card);
@@ -473,16 +469,6 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             <small className="card-meta">
               {progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
             </small>
-            {!compact && onFocusThread && primaryConvId && (
-              <button
-                type="button"
-                className="btn btn-compact"
-                data-testid="open-project-thread-btn"
-                onClick={() => onFocusThread(primaryConvId)}
-              >
-                💬 看上下文
-              </button>
-            )}
             {!compact && onQuickAssign && (
               <button
                 type="button"
@@ -496,13 +482,15 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
         </div>
 
         {threadLinked && (
-          <div
-            className="thread-link-badge"
+          <button
+            type="button"
+            className={`thread-link-badge${threadFiltered ? ' is-active' : ''}`}
             data-testid="thread-linked-badge"
-            title={linkedThreadTitle}
+            title={linkedThreadTitle ? `${linkedThreadTitle}（点击仅看相关对话）` : '点击仅看相关对话'}
+            onClick={() => onToggleThreadFilter?.(project.id)}
           >
-            🔗 关联当前对话{linkedThreadTitle ? `：${linkedThreadTitle}` : ''}
-          </div>
+            🔗 关联当前对话{threadFiltered ? ' · 已筛选 ×' : ''}
+          </button>
         )}
 
         <div className="branch-meta">

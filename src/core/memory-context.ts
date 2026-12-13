@@ -97,7 +97,7 @@ export function buildMemoryContextBlock(
     if (briefs.length > 0 && tryPush('本机项目全景摘要:')) {
       for (const b of briefs) {
         const firstInfo = b.content.replace(/\s+/g, ' ').trim().slice(0, 120);
-        if (!tryPush(`- ${b.projectName} (${b.projectId.slice(0, 8)}): ${firstInfo}`)) break;
+        if (!tryPush(`- ${b.projectName} (${b.projectId}): ${firstInfo}`)) break;
       }
     }
   }

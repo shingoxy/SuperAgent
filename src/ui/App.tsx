@@ -109,6 +109,9 @@ export const App: React.FC<AppProps> = ({
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeThread, setActiveThread] = useState<ConversationThreadPayload | null>(null);
   const [threadLoading, setThreadLoading] = useState(false);
+  const [composerAdvancedOpen, setComposerAdvancedOpen] = useState(false);
+  const [chatProjectFilter, setChatProjectFilter] = useState<string | null>(null);
+  const [handoffFromConvId, setHandoffFromConvId] = useState<string | null>(null);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
@@ -536,6 +539,7 @@ export const App: React.FC<AppProps> = ({
       try {
         const res = await bridge.sendSuperAgentMessage({
           role: 'superagent',
+          ...(activeThreadIdRef.current ? { conversationId: activeThreadIdRef.current } : {}),
           projectId: card.project.id,
           model: superModel,
           message: `请作为 SuperAgent 主大脑先对项目「${card.project.name}」${
@@ -546,17 +550,18 @@ export const App: React.FC<AppProps> = ({
         if (res.delivered && res.conversationId) {
           userClearedThreadRef.current = false;
           setActiveThreadId(res.conversationId);
+          void loadConversationThread(res.conversationId, false);
         }
         setNoticeMsg(
           res.delivered
-            ? `✓ 已交由 SuperAgent 大脑 (${superModel}) 启动研判 (${res.conversationId?.slice(0, 8) ?? ''})`
+            ? `✓ 已在 SuperAgent 主对话 (${res.conversationId?.slice(0, 8) ?? ''}) 发起研判`
             : `拉起 SuperAgent 研判失败：${res.error ?? 'LS 未连接'}`,
         );
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [liveState?.settings?.models.superagent, refreshLiveState],
+    [liveState?.settings?.models.superagent, loadConversationThread, refreshLiveState],
   );
 
   const handleDispatch = useCallback(
@@ -573,6 +578,7 @@ export const App: React.FC<AppProps> = ({
   const handleOpenComposer = useCallback((mode?: ComposerMode, projectId?: string) => {
     if (mode) setComposerMode(mode);
     if (projectId) setComposerTargetId(projectId);
+    if (mode === 'dispatch') setComposerAdvancedOpen(true);
     setComposerOpen(true);
     window.setTimeout(() => {
       composerInputRef.current?.focus();
@@ -631,20 +637,20 @@ export const App: React.FC<AppProps> = ({
     return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle };
   }, [liveState, filter, idleSearch]);
 
-  const handleFocusThread = useCallback(
-    (conversationId: string) => {
-      if (!conversationId) return;
-      userClearedThreadRef.current = false;
-      setActiveThreadId(conversationId);
-      setComposerMode('chat');
-      const matched = liveState?.superAgentThreads?.find((t) => t.conversationId === conversationId);
-      if (matched?.primaryProjectId) {
-        setComposerTargetId(matched.primaryProjectId);
-      }
-      void loadConversationThread(conversationId, false);
-    },
-    [liveState?.superAgentThreads, loadConversationThread],
-  );
+  const handleToggleThreadFilter = useCallback((projectId: string) => {
+    setChatProjectFilter((prev) => (prev === projectId ? null : projectId));
+  }, []);
+
+  const handleStartNewChapter = useCallback((fromConvId: string | null) => {
+    setHandoffFromConvId(fromConvId);
+    userClearedThreadRef.current = true;
+    setActiveThreadId(null);
+    setActiveThread(null);
+    setChatProjectFilter(null);
+    setComposerMode('chat');
+    setComposerTargetId('__superagent__');
+    window.setTimeout(() => composerInputRef.current?.focus(), 0);
+  }, []);
 
   const handleFocusLinkedProject = useCallback(
     (projectId: string) => {
@@ -965,6 +971,7 @@ export const App: React.FC<AppProps> = ({
           : undefined
       }
       onConversationSent={(convId) => {
+        setHandoffFromConvId(null);
         userClearedThreadRef.current = false;
         setActiveThreadId(convId);
         if (surfaceRef.current === 'global') {
@@ -972,6 +979,9 @@ export const App: React.FC<AppProps> = ({
         }
       }}
       embedded={embedded}
+      advancedOpen={embedded ? composerAdvancedOpen : undefined}
+      onAdvancedOpenChange={embedded ? setComposerAdvancedOpen : undefined}
+      previousConversationIdForNew={embedded ? handoffFromConvId : undefined}
       runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
       availableModels={liveState?.availableModels}
       defaultModels={liveState?.settings?.models}
@@ -1193,8 +1203,9 @@ export const App: React.FC<AppProps> = ({
                 selected={selectedCardKey === card.project.id}
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
                 threadLinked={linkedProjectIdSet.has(card.project.id)}
+                threadFiltered={chatProjectFilter === card.project.id}
                 linkedThreadTitle={linkedThreadTitle}
-                onFocusThread={handleFocusThread}
+                onToggleThreadFilter={handleToggleThreadFilter}
                 onQuickAssign={handleQuickAssign}
                 onQuickReply={handleQuickReply}
                 onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
@@ -1249,8 +1260,9 @@ export const App: React.FC<AppProps> = ({
             selected={selectedCardKey === card.project.id}
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
             threadLinked={linkedProjectIdSet.has(card.project.id)}
+            threadFiltered={chatProjectFilter === card.project.id}
             linkedThreadTitle={linkedThreadTitle}
-            onFocusThread={handleFocusThread}
+            onToggleThreadFilter={handleToggleThreadFilter}
             onQuickAssign={handleQuickAssign}
             onQuickReply={handleQuickReply}
             onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
@@ -1363,29 +1375,19 @@ export const App: React.FC<AppProps> = ({
             )}
             <SuperAgentChatPane
               threads={liveState?.superAgentThreads ?? []}
+              projects={liveState?.projects ?? []}
               activeThreadId={activeThreadId}
               activeThread={activeThread}
               threadLoading={threadLoading}
+              activeProjectFilter={chatProjectFilter}
+              onProjectFilterChange={setChatProjectFilter}
               onSelectThread={(convId) => {
                 userClearedThreadRef.current = convId === null;
                 setActiveThreadId(convId);
-                if (convId) {
-                  const matched = liveState?.superAgentThreads?.find(
-                    (t) => t.conversationId === convId,
-                  );
-                  if (matched?.primaryProjectId) {
-                    setComposerTargetId(matched.primaryProjectId);
-                  }
-                }
-              }}
-              onNewThread={() => {
-                userClearedThreadRef.current = true;
-                setActiveThreadId(null);
-                setActiveThread(null);
-                setComposerMode('chat');
+                setChatProjectFilter(null);
                 setComposerTargetId('__superagent__');
-                window.setTimeout(() => composerInputRef.current?.focus(), 0);
               }}
+              onStartNewChapter={handleStartNewChapter}
               onSelectLinkedProject={handleFocusLinkedProject}
               composer={renderTaskComposer(true)}
             />
