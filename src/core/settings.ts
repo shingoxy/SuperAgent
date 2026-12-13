@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AuditorCleanupPolicy,
+  AutoAuditPolicy,
   DeckUserSettings,
   MemoryConsentStatus,
   ResolvedPaths,
@@ -14,12 +15,18 @@ export const DEFAULT_ROLE_MODELS: RoleModelSettings = {
   auditor: 'pro',
 };
 
+export const DEFAULT_AUTO_AUDIT_POLICY: AutoAuditPolicy = 'risk_based';
+export const DEFAULT_MAX_AUTO_AUDITS_PER_HOUR = 8;
+
 interface PersistedSettingsFile {
   memoryConsent?: MemoryConsentStatus;
   memoryConsentAt?: string | null;
   memoryStorageDir?: string | null;
   masterConversationId?: string | null;
   autoLlmAudit?: boolean;
+  autoAuditPolicy?: AutoAuditPolicy;
+  maxAutoAuditsPerHour?: number;
+  watcherEnabled?: boolean;
   auditorCleanupPolicy?: AuditorCleanupPolicy;
   models?: Partial<RoleModelSettings>;
 }
@@ -30,6 +37,9 @@ export interface SaveDeckSettingsPatch {
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly autoAuditPolicy?: AutoAuditPolicy;
+  readonly maxAutoAuditsPerHour?: number;
+  readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models?: Partial<RoleModelSettings>;
 }
@@ -44,6 +54,20 @@ function normalizeModelId(raw: unknown, fallback: string): string {
 
 function normalizeCleanupPolicy(raw: unknown): AuditorCleanupPolicy {
   return raw === 'archive_only' || raw === 'off' ? raw : 'archive_then_delete';
+}
+
+function normalizeAutoAuditPolicy(rawPolicy: unknown, legacyAutoLlmAudit: unknown): AutoAuditPolicy {
+  if (rawPolicy === 'risk_based' || rawPolicy === 'off' || rawPolicy === 'all_code_changes') {
+    return rawPolicy;
+  }
+  return legacyAutoLlmAudit === false ? 'off' : DEFAULT_AUTO_AUDIT_POLICY;
+}
+
+function normalizeMaxAutoAudits(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_MAX_AUTO_AUDITS_PER_HOUR;
+  }
+  return Math.max(1, Math.min(100, Math.round(raw)));
 }
 
 function computeActiveDbPath(defaultDbPath: string, storageDir: string | null): string {
@@ -82,7 +106,10 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     typeof raw.masterConversationId === 'string' && raw.masterConversationId.trim()
       ? raw.masterConversationId.trim()
       : null;
-  const autoLlmAudit = raw.autoLlmAudit === false ? false : true;
+  const autoAuditPolicy = normalizeAutoAuditPolicy(raw.autoAuditPolicy, raw.autoLlmAudit);
+  const autoLlmAudit = autoAuditPolicy !== 'off';
+  const maxAutoAuditsPerHour = normalizeMaxAutoAudits(raw.maxAutoAuditsPerHour);
+  const watcherEnabled = raw.watcherEnabled === false ? false : true;
   const auditorCleanupPolicy = normalizeCleanupPolicy(raw.auditorCleanupPolicy);
   const models: RoleModelSettings = {
     superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
@@ -98,6 +125,9 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     defaultDbPath: paths.superagentDbPath,
     masterConversationId,
     autoLlmAudit,
+    autoAuditPolicy,
+    maxAutoAuditsPerHour,
+    watcherEnabled,
     auditorCleanupPolicy,
     models,
   };
@@ -145,10 +175,28 @@ export function saveDeckSettings(
         ? patch.masterConversationId.trim()
         : null
       : current.masterConversationId ?? null;
-  const nextAutoLlmAudit =
-    typeof patch.autoLlmAudit === 'boolean'
-      ? patch.autoLlmAudit
-      : current.autoLlmAudit !== false;
+  const currentPolicy = current.autoAuditPolicy ?? (current.autoLlmAudit === false ? 'off' : DEFAULT_AUTO_AUDIT_POLICY);
+  const nextAuditPolicy: AutoAuditPolicy =
+    patch.autoAuditPolicy === 'risk_based' ||
+    patch.autoAuditPolicy === 'off' ||
+    patch.autoAuditPolicy === 'all_code_changes'
+      ? patch.autoAuditPolicy
+      : typeof patch.autoLlmAudit === 'boolean'
+        ? patch.autoLlmAudit
+          ? currentPolicy === 'off'
+            ? DEFAULT_AUTO_AUDIT_POLICY
+            : currentPolicy
+          : 'off'
+        : currentPolicy;
+  const nextAutoLlmAudit = nextAuditPolicy !== 'off';
+  const nextMaxAutoAudits =
+    patch.maxAutoAuditsPerHour !== undefined
+      ? normalizeMaxAutoAudits(patch.maxAutoAuditsPerHour)
+      : normalizeMaxAutoAudits(current.maxAutoAuditsPerHour);
+  const nextWatcherEnabled =
+    typeof patch.watcherEnabled === 'boolean'
+      ? patch.watcherEnabled
+      : current.watcherEnabled !== false;
   const nextCleanupPolicy =
     patch.auditorCleanupPolicy !== undefined
       ? normalizeCleanupPolicy(patch.auditorCleanupPolicy)
@@ -160,6 +208,9 @@ export function saveDeckSettings(
     memoryStorageDir: nextStorageDir,
     masterConversationId: nextMasterConvId,
     autoLlmAudit: nextAutoLlmAudit,
+    autoAuditPolicy: nextAuditPolicy,
+    maxAutoAuditsPerHour: nextMaxAutoAudits,
+    watcherEnabled: nextWatcherEnabled,
     auditorCleanupPolicy: nextCleanupPolicy,
     models: nextModels,
   };
@@ -175,6 +226,9 @@ export function saveDeckSettings(
     defaultDbPath: paths.superagentDbPath,
     masterConversationId: nextMasterConvId,
     autoLlmAudit: nextAutoLlmAudit,
+    autoAuditPolicy: nextAuditPolicy,
+    maxAutoAuditsPerHour: nextMaxAutoAudits,
+    watcherEnabled: nextWatcherEnabled,
     auditorCleanupPolicy: nextCleanupPolicy,
     models: nextModels,
   };

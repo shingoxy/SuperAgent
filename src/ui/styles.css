@@ -1602,7 +1602,6 @@ select {
   text-overflow: ellipsis;
 }
 
-.chat-thread-tag,
 .chat-thread-dispatch {
   font-size: 10.5px;
   color: var(--c-teal);

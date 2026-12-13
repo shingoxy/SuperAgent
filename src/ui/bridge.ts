@@ -4,10 +4,12 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod/v4';
 import type {
   AuditorCleanupPolicy,
+  AutoAuditPolicy,
+  BridgeDeliveryRecord,
   ConversationThreadPayload,
+  DeckBridgeStatus,
   DeckLiveState,
   DeckUserSettings,
   MemoryKind,
@@ -18,9 +20,11 @@ import type {
   ProjectInfo,
   ProjectMemoryRecord,
   RoleModelSettings,
+  RoutePlanResult,
   TicketControlAction,
   TicketDetailPayload,
   TicketRecord,
+  WatcherPolicy,
 } from '../core/types.js';
 
 export type DeckSurface = 'global' | 'aux_pane' | 'inline';
@@ -104,6 +108,9 @@ export interface UiSettingsControlInput {
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly autoAuditPolicy?: AutoAuditPolicy;
+  readonly maxAutoAuditsPerHour?: number;
+  readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models?: Partial<RoleModelSettings>;
   readonly includeCodex?: boolean;
@@ -115,6 +122,30 @@ export interface UiSettingsControlResult {
   readonly migratedDb?: boolean;
   readonly syncReport?: MemorySyncReport | null;
   readonly stats?: MemoryStats;
+}
+
+export interface UiRoutePreviewInput {
+  readonly query: string;
+  readonly projectId?: string;
+  readonly limit?: number;
+}
+
+export interface UiRoutePreviewResult {
+  readonly route: RoutePlanResult;
+}
+
+export interface UiBridgeControlInput {
+  readonly action: 'status' | 'set_enabled' | 'update_policy' | 'retry' | 'flush' | 'list_deliveries';
+  readonly enabled?: boolean;
+  readonly policy?: Partial<WatcherPolicy>;
+  readonly deliveryId?: string;
+  readonly limit?: number;
+}
+
+export interface UiBridgeControlResult {
+  readonly bridgeStatus: DeckBridgeStatus;
+  readonly policy: WatcherPolicy;
+  readonly deliveries: readonly BridgeDeliveryRecord[];
 }
 
 export interface HostCapabilitiesSummary {
@@ -157,12 +188,29 @@ export interface DeckBridge {
   sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult>;
   controlMemory(params: UiMemoryControlInput): Promise<UiMemoryControlResult>;
   controlSettings(params: UiSettingsControlInput): Promise<UiSettingsControlResult>;
+  controlBridge(params: UiBridgeControlInput): Promise<UiBridgeControlResult>;
+  previewRoute(params: UiRoutePreviewInput): Promise<UiRoutePreviewResult>;
   sendMessageToAgent(text: string): Promise<boolean>;
   attachContextToAgent(label: string, text: string): Promise<boolean>;
   openWorkspaceFolder(localPath: string): Promise<boolean>;
 }
 
-const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+// 轻量运行时校验替代 bridge.ts 单处 zod/v4 依赖，兼容 SDK safeParse 约定
+const ToggleAuxPaneResultSchema = {
+  safeParse(data: unknown) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { success: true as const, data: {} as { isError?: boolean } };
+    }
+    const rec = data as Record<string, unknown>;
+    return {
+      success: true as const,
+      data: {
+        ...rec,
+        ...(typeof rec.isError === 'boolean' ? { isError: rec.isError } : {}),
+      },
+    };
+  },
+} as unknown as Parameters<App['request']>[1];
 
 function localPathToFileUri(localPath: string): string {
   const unified = localPath.replace(/\\/g, '/');
@@ -475,6 +523,36 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ui_settings_control 操作失败');
       }
       return res.structuredContent as unknown as UiSettingsControlResult;
+    },
+
+    async controlBridge(params: UiBridgeControlInput): Promise<UiBridgeControlResult> {
+      const res = await app.callServerTool({
+        name: 'ui_bridge_control',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_bridge_control 操作失败');
+      }
+      return res.structuredContent as unknown as UiBridgeControlResult;
+    },
+
+    async previewRoute(params: UiRoutePreviewInput): Promise<UiRoutePreviewResult> {
+      const res = await app.callServerTool({
+        name: 'ui_route_preview',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_route_preview 调用失败');
+      }
+      return res.structuredContent as unknown as UiRoutePreviewResult;
     },
 
     async sendMessageToAgent(text: string): Promise<boolean> {

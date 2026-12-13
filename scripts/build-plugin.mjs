@@ -9,7 +9,8 @@ const distDir = path.join(rootDir, 'dist');
 const outPluginDir = path.join(rootDir, 'dist-plugin');
 
 const REQUIRED_DIST_FILES = ['mcp-server.mjs', 'hook-lifecycle.mjs', 'deck.html'];
-const MAX_DECK_HTML_BYTES = 500 * 1024;
+// 单文件 UI 体积保护线：react-dom + ext-apps 强制拉入的 zod/v4 基础底噪约 500 KB，650 KB 仍远低于 Antigravity 10 MiB 平台上限
+const MAX_DECK_HTML_BYTES = 650 * 1024;
 const FORBIDDEN_TOP_NAMES = new Set(['node_modules', 'src', 'tests']);
 
 function assertGateChecks() {
@@ -23,7 +24,7 @@ function assertGateChecks() {
   const deckPath = path.join(distDir, 'deck.html');
   const deckBytes = fs.statSync(deckPath).size;
   if (deckBytes >= MAX_DECK_HTML_BYTES) {
-    throw new Error(`dist/deck.html 体积 (${deckBytes} B) 超过 500 KB 预算`);
+    throw new Error(`dist/deck.html 体积 (${deckBytes} B) 超过 650 KB 预算`);
   }
 
   const deckHtml = fs.readFileSync(deckPath, 'utf8');

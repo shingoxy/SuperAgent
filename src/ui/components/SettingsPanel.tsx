@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
   AuditorCleanupPolicy,
+  AutoAuditPolicy,
+  DeckBridgeStatus,
   DeckUserSettings,
   MemoryConsentStatus,
   MemoryStats,
@@ -94,10 +96,12 @@ export interface SettingsModalProps {
   readonly open: boolean;
   readonly settings: DeckUserSettings;
   readonly memoryStats?: MemoryStats | null;
+  readonly bridgeStatus?: DeckBridgeStatus | null;
   readonly availableModels: readonly ModelOption[];
   readonly busy: boolean;
   readonly onClose: () => void;
   readonly onSave: (params: UiSettingsControlInput) => Promise<void>;
+  readonly onFlushBridge?: () => Promise<void>;
 }
 
 const CONSENT_LABELS: Record<MemoryConsentStatus, string> = {
@@ -130,14 +134,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
   memoryStats,
+  bridgeStatus,
   availableModels,
   busy,
   onClose,
   onSave,
+  onFlushBridge,
 }) => {
   const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
   const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
-  const [autoLlmAudit, setAutoLlmAudit] = useState(settings.autoLlmAudit !== false);
+  const [autoAuditPolicy, setAutoAuditPolicy] = useState<AutoAuditPolicy>(
+    settings.autoAuditPolicy ?? (settings.autoLlmAudit === false ? 'off' : 'risk_based'),
+  );
+  const [maxAutoAuditsPerHour, setMaxAutoAuditsPerHour] = useState<number>(
+    settings.maxAutoAuditsPerHour ?? 8,
+  );
+  const [watcherEnabled, setWatcherEnabled] = useState(settings.watcherEnabled !== false);
   const [auditorCleanupPolicy, setAuditorCleanupPolicy] = useState<AuditorCleanupPolicy>(
     settings.auditorCleanupPolicy ?? 'archive_then_delete',
   );
@@ -149,7 +161,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open && !wasOpenRef.current) {
       setStorageDir(settings.memoryStorageDir ?? '');
       setMasterConvId(settings.masterConversationId ?? '');
-      setAutoLlmAudit(settings.autoLlmAudit !== false);
+      setAutoAuditPolicy(
+        settings.autoAuditPolicy ?? (settings.autoLlmAudit === false ? 'off' : 'risk_based'),
+      );
+      setMaxAutoAuditsPerHour(settings.maxAutoAuditsPerHour ?? 8);
+      setWatcherEnabled(settings.watcherEnabled !== false);
       setAuditorCleanupPolicy(settings.auditorCleanupPolicy ?? 'archive_then_delete');
       setModels(settings.models);
     }
@@ -254,16 +270,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </option>
               ))}
             </select>
-            <label className="settings-check" style={{ marginTop: 4 }}>
-              <input
-                type="checkbox"
-                data-testid="settings-auto-audit-checkbox"
-                checked={autoLlmAudit}
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="settings-audit-policy">自动独立二审触发策略（省 Token 门禁）</label>
+              <select
+                id="settings-audit-policy"
+                className="tree-select"
+                data-testid="settings-audit-policy-select"
+                value={autoAuditPolicy}
                 disabled={busy}
-                onChange={(e) => setAutoLlmAudit(e.target.checked)}
+                onChange={(e) => setAutoAuditPolicy(e.target.value as AutoAuditPolicy)}
+              >
+                <option value="risk_based">按风险分级按需二审（推荐：仅高风险/跨模块/架构改动触发）</option>
+                <option value="all_code_changes">全部代码改动均自动二审（消耗较高）</option>
+                <option value="off">关闭自动二审（仅保留 L1 对拍与手动复核）</option>
+              </select>
+            </div>
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="settings-max-audits">每小时自动 LLM 二审上限（默认 8 次/h）</label>
+              <input
+                id="settings-max-audits"
+                type="number"
+                min={1}
+                max={100}
+                className="composer-input"
+                data-testid="settings-max-audits-input"
+                value={maxAutoAuditsPerHour}
+                disabled={busy || autoAuditPolicy === 'off'}
+                onChange={(e) =>
+                  setMaxAutoAuditsPerHour(Math.max(1, Math.min(100, Number(e.target.value) || 8)))
+                }
               />
-              复杂/易错任务（多文件代码改动、硬风险或报错）完工后自动触发独立 LLM 二审（改文档/小改动自动跳过）
-            </label>
+            </div>
           </div>
           <div className="settings-field">
             <label htmlFor="settings-auditor-cleanup">独立二审孤立会话自动清理策略</label>
@@ -280,6 +317,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="off">关闭自动清理</option>
             </select>
           </div>
+          <label className="settings-check" style={{ marginTop: 6 }}>
+            <input
+              type="checkbox"
+              data-testid="settings-watcher-checkbox"
+              checked={watcherEnabled}
+              disabled={busy}
+              onChange={(e) => setWatcherEnabled(e.target.checked)}
+            />
+            启用后台事件桥与自动唤醒（忙态排队补发 + 拍板回推 Worker + 异常唤醒）
+          </label>
+          {bridgeStatus && (
+            <div className="card-meta" style={{ marginTop: 4, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }} data-testid="settings-bridge-status">
+              <span>
+                事件桥：待补发 <strong>{bridgeStatus.pendingCount}</strong> · 近1h唤醒{' '}
+                <strong>{bridgeStatus.sentLastHour}/{bridgeStatus.maxWakeupsPerHour}</strong>
+                {bridgeStatus.circuitOpen ? '（已熔断）' : ''}
+              </span>
+              {bridgeStatus.pendingCount > 0 && onFlushBridge && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  data-testid="settings-flush-bridge-btn"
+                  disabled={busy}
+                  onClick={() => void onFlushBridge()}
+                >
+                  立即补发
+                </button>
+              )}
+            </div>
+          )}
         </section>
 
         <section className="drawer-section" style={{ marginTop: 10 }}>
@@ -324,7 +391,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   action: 'update',
                   memoryStorageDir: storageDir.trim(),
                   masterConversationId: masterConvId.trim() || null,
-                  autoLlmAudit,
+                  autoLlmAudit: autoAuditPolicy !== 'off',
+                  autoAuditPolicy,
+                  maxAutoAuditsPerHour,
+                  watcherEnabled,
                   auditorCleanupPolicy,
                   models,
                 })
@@ -342,7 +412,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   void onSave({
                     action: 'grant_memory_consent',
                     memoryStorageDir: storageDir.trim(),
-                    autoLlmAudit,
+                    autoLlmAudit: autoAuditPolicy !== 'off',
+                    autoAuditPolicy,
+                    maxAutoAuditsPerHour,
+                    watcherEnabled,
                     auditorCleanupPolicy,
                     models,
                     includeCodex: true,

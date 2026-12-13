@@ -36,6 +36,7 @@
 2. [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 完整架构设计、本机实测环境数据格式、SQLite Schema、MCP 工具契约、UI 流光视觉与性能规范。
 3. [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) — 第一期可执行里程碑拆解（M0–M5）、验证方法与风险降级路径。
 4. [docs/PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) — 第一阶段完成总结、实装模块清单与第二阶段（Phase 2）交接指南。
+5. [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) — 第二阶段可执行实施计划（阶段一～三：后台事件桥与防丢消息、风险分级按需独立二审、UI 体积治理与精准路由；P2-1 ～ P2-3 已完成离线实现与本地部署，待 Antigravity App 真机验收）。
 
 ---
 
@@ -49,10 +50,10 @@
 - **M4**：单文件自包含流光指挥台（`dist/deck.html`，`global` / `aux_pane` / `inline` 三态、4 层组织汇报树、本机时区、双模式沟通与抽屉记忆管理）。
 - **M5**：打包 `superagent-deck` 插件（`agents/superagent.md`、`agents/auditor.md`、`skills/superagent/SKILL.md` 等），通过 `agy plugin validate --strict` 并部署到本机联调；同时落地「方案 A」零 Token 自动对拍审核。
 
-### 第二阶段（后续演进方向，另开会话推进）
-- **无头事件桥（`sidecars/watcher/`）与自动唤醒**：基于 PoC 验证后的会话唤醒通路实现 Worker 完工自动唤醒 SuperAgent、用户批复自动回传 Worker、长时间无新步骤与审核矛盾自动推送告警。
-- **方案 B 触发式深度二审**：在方案 A 规则对拍检出矛盾或高风险时，自动或一键拉起独立 `auditor` 子 Agent 深度交叉复核。
-- **外部数据源与路由增强（按需）**：可选只读联邦外部记忆/看板数据源，以及提升全局自由对话下的项目与历史会话自动路由精确度。
+### 第二阶段（✅ P2-1 ～ P2-3 已完成离线实现与本地部署，待真机交互验收，详见 [PHASE2_PLAN.md](./docs/PHASE2_PLAN.md)）
+- **阶段一（后台事件桥与防忙丢消息 Outbox）**：将事件桥内嵌于 `dist/mcp-server.mjs`（配合 SQLite 单活租约锁），解决主控/Worker 忙态拦截丢消息、关掉 Deck 页面即停转的问题，并打通「拍板决定自动回推原 Worker」与「高优异常主动唤醒主控」双端闭环。
+- **阶段二（风险分级按需独立二审与 Token 护栏）**：用确定性零 Token 风险评估器替代“凡改代码即自动拉 LLM”，仅中/高风险改动（架构、核心配置/契约、跨模块多文件或硬风险）自动拉起独立二审并加每小时配额熔断；低风险默认跳过以省 Token，同时用结构化 `audits` 列替代字符串硬匹配。
+- **阶段三（UI 体积治理与精准路由）**：先对逼近 `500 KB` 上限的 `dist/deck.html` 进行瘦身，再落地确定性多信号路由器 `router.ts` 与 `ui_route_preview`，提升全局自由对话下的项目与会话定位精度（外部只读数据源联邦延后至 Phase 3）。
 
 ---
 

@@ -330,8 +330,13 @@ export function assessProjectForSuperAgent(input: {
     turnDigest,
   } = input;
 
+  const isRuleAudit = latestAudit
+    ? latestAudit.auditTier
+      ? latestAudit.auditTier !== 'deep_ai'
+      : latestAudit.notes.includes('[自动对拍')
+    : false;
   const auditStage = latestAudit
-    ? latestAudit.notes.includes('[自动对拍')
+    ? isRuleAudit
       ? ('auto_audited' as const)
       : ('deep_audited' as const)
     : summaryPacket.ready

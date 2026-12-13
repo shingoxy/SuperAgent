@@ -1,0 +1,1038 @@
+import crypto from 'node:crypto';
+import { listConversationSummaries } from './antigravity-read.js';
+import type { LedgerStore } from './db.js';
+import { resolveLanguageServerEndpoint, type ResolvedLsEndpoint } from './ls-discovery.js';
+import { extractTopicsFromText, matchProjectForPathOrText } from './memory-sync.js';
+import { createOutsideProject, loadProjects } from './projects.js';
+import { loadDeckSettings } from './settings.js';
+import type {
+  BridgeDeliveryRecord,
+  DeckBridgeStatus,
+  DeckLiveState,
+  DeckUserSettings,
+  ProjectInfo,
+  ResolvedPaths,
+  WatcherPolicy,
+} from './types.js';
+import { checkConversationBusy, sendSuperAgentMessage } from '../mcp/dispatch.js';
+import { buildLiveState } from '../mcp/live-state.js';
+
+export const DEFAULT_WATCHER_POLICY: WatcherPolicy = {
+  notifyWorkerOnResolve: true,
+  wakeOnAttention: true,
+  wakeOnStalled: true,
+  wakeOnAuditHighRisk: true,
+  wakeOnWorkerReady: false,
+  wakeOnReportOverdue: false,
+  coalesceWindowSec: 10,
+  cooldownSec: 30,
+  maxWakeupsPerHour: 20,
+  pollIntervalSec: 6,
+};
+
+const WATCHER_POLICY_META_KEY = 'watcher_policy_json';
+const DEFAULT_LEASE_TTL_MS = 30_000;
+const BUSY_RETRY_DELAY_MS = 5_000;
+const MAX_DELIVERY_ATTEMPTS = 12;
+const CATALOG_SYNC_INTERVAL_MS = 60_000;
+
+export interface WatcherRuntimeContext {
+  readonly store: LedgerStore;
+  readonly paths: ResolvedPaths;
+  readonly instanceId: string;
+  readonly ownerPid?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly nowMs?: number;
+  readonly leaseTtlMs?: number;
+  readonly activeAuditProjectIds?: ReadonlySet<string>;
+  readonly onLiveState?: (
+    live: DeckLiveState,
+    settings: DeckUserSettings,
+    lsEndpoint: ResolvedLsEndpoint | null,
+    nowMs: number,
+  ) => void;
+  readonly lastCatalogSyncMs?: number;
+  readonly onCatalogSynced?: (nowMs: number) => void;
+}
+
+export interface ImmediateBridgeDeliveryOutcome {
+  readonly delivery: BridgeDeliveryRecord;
+  readonly delivered: boolean;
+  readonly mode: 'sent_existing' | 'busy' | 'unavailable' | 'skipped';
+  readonly targetBusy?: boolean;
+  readonly targetRunState?: string;
+  readonly error?: string;
+}
+
+export interface FlushDeliveriesResult {
+  readonly sentCount: number;
+  readonly deferredCount: number;
+  readonly suppressedCount: number;
+  readonly skippedCount: number;
+  readonly failedCount: number;
+  readonly lastError: string | null;
+}
+
+export interface WatcherTickResult {
+  readonly leaseHeld: boolean;
+  readonly enqueuedCount: number;
+  readonly flush: FlushDeliveriesResult;
+  readonly liveState: DeckLiveState | null;
+}
+
+export interface WatcherLoopController {
+  readonly instanceId: string;
+  isLeaseHeld(): boolean;
+  getLastError(): string | null;
+  runOnce(): Promise<WatcherTickResult>;
+  stop(): void;
+}
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+// 从 schema_meta 读取事件桥策略并安全回退默认值
+export function loadWatcherPolicy(store: LedgerStore): WatcherPolicy {
+  const raw = store.getMetaValue(WATCHER_POLICY_META_KEY);
+  if (!raw) return DEFAULT_WATCHER_POLICY;
+  try {
+    const parsed = JSON.parse(raw) as Partial<WatcherPolicy> | null;
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_WATCHER_POLICY;
+    return {
+      notifyWorkerOnResolve:
+        typeof parsed.notifyWorkerOnResolve === 'boolean'
+          ? parsed.notifyWorkerOnResolve
+          : DEFAULT_WATCHER_POLICY.notifyWorkerOnResolve,
+      wakeOnAttention:
+        typeof parsed.wakeOnAttention === 'boolean'
+          ? parsed.wakeOnAttention
+          : DEFAULT_WATCHER_POLICY.wakeOnAttention,
+      wakeOnStalled:
+        typeof parsed.wakeOnStalled === 'boolean'
+          ? parsed.wakeOnStalled
+          : DEFAULT_WATCHER_POLICY.wakeOnStalled,
+      wakeOnAuditHighRisk:
+        typeof parsed.wakeOnAuditHighRisk === 'boolean'
+          ? parsed.wakeOnAuditHighRisk
+          : DEFAULT_WATCHER_POLICY.wakeOnAuditHighRisk,
+      wakeOnWorkerReady:
+        typeof parsed.wakeOnWorkerReady === 'boolean'
+          ? parsed.wakeOnWorkerReady
+          : DEFAULT_WATCHER_POLICY.wakeOnWorkerReady,
+      wakeOnReportOverdue:
+        typeof parsed.wakeOnReportOverdue === 'boolean'
+          ? parsed.wakeOnReportOverdue
+          : DEFAULT_WATCHER_POLICY.wakeOnReportOverdue,
+      coalesceWindowSec: clampInt(
+        parsed.coalesceWindowSec,
+        DEFAULT_WATCHER_POLICY.coalesceWindowSec,
+        0,
+        300,
+      ),
+      cooldownSec: clampInt(parsed.cooldownSec, DEFAULT_WATCHER_POLICY.cooldownSec, 0, 600),
+      maxWakeupsPerHour: clampInt(
+        parsed.maxWakeupsPerHour,
+        DEFAULT_WATCHER_POLICY.maxWakeupsPerHour,
+        1,
+        200,
+      ),
+      pollIntervalSec: clampInt(
+        parsed.pollIntervalSec,
+        DEFAULT_WATCHER_POLICY.pollIntervalSec,
+        2,
+        120,
+      ),
+    };
+  } catch {
+    return DEFAULT_WATCHER_POLICY;
+  }
+}
+
+// 持久化事件桥策略补丁
+export function saveWatcherPolicy(
+  store: LedgerStore,
+  patch: Partial<WatcherPolicy>,
+): WatcherPolicy {
+  const current = loadWatcherPolicy(store);
+  const next: WatcherPolicy = {
+    notifyWorkerOnResolve:
+      typeof patch.notifyWorkerOnResolve === 'boolean'
+        ? patch.notifyWorkerOnResolve
+        : current.notifyWorkerOnResolve,
+    wakeOnAttention:
+      typeof patch.wakeOnAttention === 'boolean'
+        ? patch.wakeOnAttention
+        : current.wakeOnAttention,
+    wakeOnStalled:
+      typeof patch.wakeOnStalled === 'boolean' ? patch.wakeOnStalled : current.wakeOnStalled,
+    wakeOnAuditHighRisk:
+      typeof patch.wakeOnAuditHighRisk === 'boolean'
+        ? patch.wakeOnAuditHighRisk
+        : current.wakeOnAuditHighRisk,
+    wakeOnWorkerReady:
+      typeof patch.wakeOnWorkerReady === 'boolean'
+        ? patch.wakeOnWorkerReady
+        : current.wakeOnWorkerReady,
+    wakeOnReportOverdue:
+      typeof patch.wakeOnReportOverdue === 'boolean'
+        ? patch.wakeOnReportOverdue
+        : current.wakeOnReportOverdue,
+    coalesceWindowSec: clampInt(
+      patch.coalesceWindowSec,
+      current.coalesceWindowSec,
+      0,
+      300,
+    ),
+    cooldownSec: clampInt(patch.cooldownSec, current.cooldownSec, 0, 600),
+    maxWakeupsPerHour: clampInt(
+      patch.maxWakeupsPerHour,
+      current.maxWakeupsPerHour,
+      1,
+      200,
+    ),
+    pollIntervalSec: clampInt(patch.pollIntervalSec, current.pollIntervalSec, 2, 120),
+  };
+  store.setMetaValue(WATCHER_POLICY_META_KEY, JSON.stringify(next));
+  return next;
+}
+
+// 解析置顶总控会话 ID：优先显式配置，回退最近一次非审核员主控会话事件
+export function resolveMasterConversationId(
+  store: LedgerStore,
+  settings: DeckUserSettings,
+): string | null {
+  const explicit = settings.masterConversationId?.trim();
+  if (explicit) return explicit;
+  const ev = store
+    .listActivityEvents({ limit: 40 })
+    .find(
+      (e) =>
+        e.eventType === 'chat' &&
+        e.conversationId &&
+        e.payload.role !== 'auditor' &&
+        (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
+    );
+  return ev?.conversationId?.trim() || null;
+}
+
+// 计算近 1 小时实际触发的主控唤醒次数（同批合并的附属记录不重复计入）
+export function countActualCommanderWakeupsLastHour(
+  store: LedgerStore,
+  nowMs = Date.now(),
+): number {
+  const sinceIso = new Date(nowMs - 3_600_000).toISOString();
+  const rows = store.raw
+    .prepare(
+      `SELECT COUNT(*) AS c FROM bridge_deliveries
+       WHERE direction = 'to_commander'
+         AND status = 'sent'
+         AND COALESCE(sent_at, created_at) >= ?
+         AND (last_error IS NULL OR last_error NOT LIKE 'coalesced_with:%')`,
+    )
+    .get(sinceIso) as { c?: number } | undefined;
+  return Number(rows?.c ?? 0);
+}
+
+// 生成给 DeckliveState 与 ui_bridge_control 的紧凑事件桥状态摘要
+export function buildBridgeStatusSummary(
+  store: LedgerStore,
+  settings: DeckUserSettings,
+  runtime: {
+    readonly leaseHeld?: boolean;
+    readonly lastError?: string | null;
+    readonly nowMs?: number;
+  } = {},
+): DeckBridgeStatus {
+  const nowMs = runtime.nowMs ?? Date.now();
+  const policy = loadWatcherPolicy(store);
+  const pendingCount = store.listBridgeDeliveries({ status: 'pending', limit: 200 }).length;
+  const failedList = store.listBridgeDeliveries({ status: 'failed', limit: 200 });
+  const sentLastHour = countActualCommanderWakeupsLastHour(store, nowMs);
+  return {
+    enabled: settings.watcherEnabled !== false,
+    leaseHeld: Boolean(runtime.leaseHeld),
+    masterConversationId: resolveMasterConversationId(store, settings),
+    pendingCount,
+    failedCount: failedList.length,
+    sentLastHour,
+    maxWakeupsPerHour: policy.maxWakeupsPerHour,
+    circuitOpen: sentLastHour >= policy.maxWakeupsPerHour,
+    lastError: runtime.lastError ?? failedList[0]?.lastError ?? null,
+  };
+}
+
+function isAuditorConversation(store: LedgerStore, conversationId: string): boolean {
+  return store
+    .listActivityEvents({ conversationId, limit: 10 })
+    .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
+}
+
+function nextBackoffIso(attemptCountAfterFail: number, nowMs: number): string {
+  const delayMs = Math.min(120_000, BUSY_RETRY_DELAY_MS * 2 ** Math.min(4, attemptCountAfterFail));
+  return new Date(nowMs + delayMs).toISOString();
+}
+
+// 执行单条 Outbox 消息的即时投递尝试：忙态留队待补发、成功置 sent、失败按指数退避
+export async function attemptSingleBridgeDelivery(
+  ctx: {
+    readonly store: LedgerStore;
+    readonly paths: ResolvedPaths;
+    readonly settings: DeckUserSettings;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetchImpl?: typeof fetch;
+    readonly nowMs?: number;
+  },
+  delivery: BridgeDeliveryRecord,
+): Promise<ImmediateBridgeDeliveryOutcome> {
+  const env = ctx.env ?? process.env;
+  const fetchFn = ctx.fetchImpl ?? fetch;
+  const nowMs = ctx.nowMs ?? Date.now();
+  const nowStr = new Date(nowMs).toISOString();
+
+  // 严禁自唤醒：来源会话等于目标会话时直接跳过
+  if (
+    delivery.direction === 'to_commander' &&
+    delivery.sourceConversationId &&
+    delivery.sourceConversationId === delivery.targetConversationId
+  ) {
+    const skipped =
+      ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+        status: 'skipped',
+        lastError: 'self_wake_blocked',
+      }) ?? delivery;
+    return { delivery: skipped, delivered: false, mode: 'skipped' };
+  }
+
+  const busyInfo = await checkConversationBusy(
+    ctx.paths,
+    env,
+    fetchFn,
+    delivery.targetConversationId,
+  );
+  if (busyInfo.busy) {
+    const deferred =
+      ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+        status: 'pending',
+        nextRetryAt: new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString(),
+        lastError: `target_busy:${busyInfo.runState}`,
+      }) ?? delivery;
+    return {
+      delivery: deferred,
+      delivered: false,
+      mode: 'busy',
+      targetBusy: true,
+      targetRunState: busyInfo.runState,
+      error: `目标会话正在执行中（${busyInfo.runState}），已排队等待空闲补发`,
+    };
+  }
+
+  const masterId = resolveMasterConversationId(ctx.store, ctx.settings);
+  const sendRes = await sendSuperAgentMessage(
+    ctx.store,
+    ctx.paths,
+    {
+      conversationId: delivery.targetConversationId,
+      message: delivery.payloadText,
+    },
+    {
+      env,
+      fetchImpl: fetchFn,
+      defaultModels: ctx.settings.models,
+      masterConversationId: masterId,
+      skipFollowUpContext: true,
+    },
+  );
+
+  if (sendRes.delivered) {
+    const sent =
+      ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+        status: 'sent',
+        incrementAttempt: true,
+        nextRetryAt: null,
+        lastError: null,
+        sentAt: nowStr,
+      }) ?? delivery;
+    return { delivery: sent, delivered: true, mode: 'sent_existing' };
+  }
+
+  if (sendRes.mode === 'busy') {
+    const deferred =
+      ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+        status: 'pending',
+        nextRetryAt: new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString(),
+        lastError: sendRes.error ?? `target_busy:${sendRes.targetRunState ?? 'RUNNING'}`,
+      }) ?? delivery;
+    return {
+      delivery: deferred,
+      delivered: false,
+      mode: 'busy',
+      targetBusy: true,
+      targetRunState: sendRes.targetRunState,
+      error: sendRes.error,
+    };
+  }
+
+  const nextAttempts = delivery.attemptCount + 1;
+  const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+  const failedOrPending =
+    ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+      status: isTerminal ? 'failed' : 'pending',
+      attemptCount: nextAttempts,
+      nextRetryAt: isTerminal ? null : nextBackoffIso(nextAttempts, nowMs),
+      lastError: sendRes.error ?? 'delivery_unavailable',
+    }) ?? delivery;
+  return {
+    delivery: failedOrPending,
+    delivered: false,
+    mode: 'unavailable',
+    error: sendRes.error,
+  };
+}
+
+function buildCoalescedCommanderText(batch: readonly BridgeDeliveryRecord[]): string {
+  const header = `[SuperAgent Deck 事件汇总 · 共 ${batch.length} 条通知]`;
+  const bullets = batch.map((it, idx) => `${idx + 1}. [${it.triggerType}] ${it.payloadPreview}`);
+  const bodies: string[] = [];
+  let budget = 5_500;
+  for (const it of batch) {
+    const chunk = it.payloadText.trim();
+    if (!chunk) continue;
+    if (budget <= 120) break;
+    const clipped = chunk.length > budget ? `${chunk.slice(0, budget)}…` : chunk;
+    bodies.push(clipped);
+    budget -= clipped.length + 6;
+  }
+  return [header, ...bullets, '', '---', ...bodies].join('\n');
+}
+
+// 冲刷 Outbox 中所有到期的待投递消息（先处理拍板回传 Worker，再按六重护栏处理唤醒主控）
+export async function flushPendingBridgeDeliveries(
+  ctx: {
+    readonly store: LedgerStore;
+    readonly paths: ResolvedPaths;
+    readonly settings?: DeckUserSettings;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetchImpl?: typeof fetch;
+    readonly nowMs?: number;
+  },
+  opts: {
+    readonly force?: boolean;
+    readonly ignoreSchedule?: boolean;
+    readonly ignoreLimits?: boolean;
+  } = {},
+): Promise<FlushDeliveriesResult> {
+  const nowMs = ctx.nowMs ?? Date.now();
+  const settings = ctx.settings ?? loadDeckSettings(ctx.paths);
+  const policy = loadWatcherPolicy(ctx.store);
+  const env = ctx.env ?? process.env;
+  const fetchFn = ctx.fetchImpl ?? fetch;
+
+  const allPending = ctx.store
+    .listBridgeDeliveries({ status: 'pending', limit: 200 })
+    .slice()
+    .reverse();
+
+  let sentCount = 0;
+  let deferredCount = 0;
+  let suppressedCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  let lastError: string | null = null;
+
+  const dueWorker: BridgeDeliveryRecord[] = [];
+  const dueCommanderByTarget = new Map<string, BridgeDeliveryRecord[]>();
+
+  for (const item of allPending) {
+    if (!opts.ignoreSchedule && item.nextRetryAt) {
+      const retryMs = Date.parse(item.nextRetryAt) || 0;
+      if (retryMs > nowMs) {
+        deferredCount += 1;
+        continue;
+      }
+    }
+    if (item.direction === 'to_worker') {
+      dueWorker.push(item);
+    } else if (item.direction === 'to_commander') {
+      const list = dueCommanderByTarget.get(item.targetConversationId) ?? [];
+      list.push(item);
+      dueCommanderByTarget.set(item.targetConversationId, list);
+    }
+  }
+
+  // 1) 先发送用户的拍板回传（to_worker 不受自动唤醒熔断与开关压制）
+  for (const item of dueWorker) {
+    const res = await attemptSingleBridgeDelivery(
+      { store: ctx.store, paths: ctx.paths, settings, env, fetchImpl: fetchFn, nowMs },
+      item,
+    );
+    if (res.delivered) sentCount += 1;
+    else if (res.delivery.status === 'failed') {
+      failedCount += 1;
+      lastError = res.error ?? res.delivery.lastError;
+    } else {
+      deferredCount += 1;
+      if (res.error && !res.targetBusy) lastError = res.error;
+    }
+  }
+
+  // 2) 再发送唤醒主控的消息（严格执行六重防风暴护栏）
+  if (settings.watcherEnabled === false && !opts.force) {
+    return {
+      sentCount,
+      deferredCount: deferredCount + [...dueCommanderByTarget.values()].reduce((a, b) => a + b.length, 0),
+      suppressedCount,
+      skippedCount,
+      failedCount,
+      lastError,
+    };
+  }
+
+  const masterId = resolveMasterConversationId(ctx.store, settings);
+
+  for (const [targetId, rawBatch] of dueCommanderByTarget.entries()) {
+    const batch: BridgeDeliveryRecord[] = [];
+    for (const item of rawBatch) {
+      if (item.sourceConversationId && item.sourceConversationId === targetId) {
+        ctx.store.updateBridgeDeliveryStatus(item.id, {
+          status: 'skipped',
+          lastError: 'self_wake_blocked',
+        });
+        skippedCount += 1;
+        continue;
+      }
+      batch.push(item);
+    }
+    if (batch.length === 0) continue;
+
+    // 护栏：小时熔断上限
+    if (!opts.ignoreLimits) {
+      const sentLastHour = countActualCommanderWakeupsLastHour(ctx.store, nowMs);
+      if (sentLastHour >= policy.maxWakeupsPerHour) {
+        for (const item of batch) {
+          ctx.store.updateBridgeDeliveryStatus(item.id, {
+            status: 'suppressed',
+            lastError: 'circuit_breaker_hourly_limit',
+          });
+          suppressedCount += 1;
+        }
+        lastError = `近 1 小时自动唤醒已达上限 (${policy.maxWakeupsPerHour})`;
+        continue;
+      }
+
+      // 护栏：同目标冷却间隔
+      if (policy.cooldownSec > 0) {
+        const latestSent = ctx.store.getLatestSentBridgeDelivery(targetId, 'to_commander');
+        const lastSentMs = latestSent?.sentAt ? Date.parse(latestSent.sentAt) || 0 : 0;
+        if (lastSentMs > 0 && nowMs - lastSentMs < policy.cooldownSec * 1000) {
+          deferredCount += batch.length;
+          continue;
+        }
+      }
+    }
+
+    // 护栏：10s 批合并窗口（非审核直报类的后台通知均需等待窗口凑齐后合并单次唤醒）
+    if (
+      !opts.ignoreSchedule &&
+      policy.coalesceWindowSec > 0 &&
+      batch.every((item) => item.triggerType !== 'audit_master_report')
+    ) {
+      const earliestCreatedMs = Math.min(...batch.map((item) => Date.parse(item.createdAt) || nowMs));
+      if (nowMs - earliestCreatedMs < policy.coalesceWindowSec * 1000) {
+        deferredCount += batch.length;
+        continue;
+      }
+    }
+
+    // 护栏：目标空闲门禁
+    const busyInfo = await checkConversationBusy(ctx.paths, env, fetchFn, targetId);
+    if (busyInfo.busy) {
+      const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
+      for (const item of batch) {
+        ctx.store.updateBridgeDeliveryStatus(item.id, {
+          status: 'pending',
+          nextRetryAt: retryAt,
+          lastError: `target_busy:${busyInfo.runState}`,
+        });
+      }
+      deferredCount += batch.length;
+      continue;
+    }
+
+    const messageText =
+      batch.length === 1 ? batch[0]!.payloadText : buildCoalescedCommanderText(batch);
+    const sendRes = await sendSuperAgentMessage(
+      ctx.store,
+      ctx.paths,
+      {
+        conversationId: targetId,
+        message: messageText,
+      },
+      {
+        env,
+        fetchImpl: fetchFn,
+        defaultModels: settings.models,
+        masterConversationId: masterId,
+        skipFollowUpContext: true,
+      },
+    );
+
+    if (sendRes.delivered) {
+      const sentIso = new Date(nowMs).toISOString();
+      const primary = batch[0]!;
+      ctx.store.updateBridgeDeliveryStatus(primary.id, {
+        status: 'sent',
+        incrementAttempt: true,
+        nextRetryAt: null,
+        lastError: null,
+        sentAt: sentIso,
+      });
+      for (let i = 1; i < batch.length; i += 1) {
+        ctx.store.updateBridgeDeliveryStatus(batch[i]!.id, {
+          status: 'sent',
+          incrementAttempt: true,
+          nextRetryAt: null,
+          lastError: `coalesced_with:${primary.id}`,
+          sentAt: sentIso,
+        });
+      }
+      sentCount += batch.length;
+    } else if (sendRes.mode === 'busy') {
+      const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
+      for (const item of batch) {
+        ctx.store.updateBridgeDeliveryStatus(item.id, {
+          status: 'pending',
+          nextRetryAt: retryAt,
+          lastError: sendRes.error ?? `target_busy:${sendRes.targetRunState ?? 'RUNNING'}`,
+        });
+      }
+      deferredCount += batch.length;
+    } else {
+      const errMsg = sendRes.error ?? 'delivery_unavailable';
+      lastError = errMsg;
+      for (const item of batch) {
+        const nextAttempts = item.attemptCount + 1;
+        const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+        ctx.store.updateBridgeDeliveryStatus(item.id, {
+          status: isTerminal ? 'failed' : 'pending',
+          attemptCount: nextAttempts,
+          nextRetryAt: isTerminal ? null : nextBackoffIso(nextAttempts, nowMs),
+          lastError: errMsg,
+        });
+        if (isTerminal) failedCount += 1;
+        else deferredCount += 1;
+      }
+    }
+  }
+
+  return {
+    sentCount,
+    deferredCount,
+    suppressedCount,
+    skippedCount,
+    failedCount,
+    lastError,
+  };
+}
+
+// 轻量增量同步最近活跃的顶级会话至 session_catalog（不扫描磁盘 Codex 文件）
+export function syncRecentSessionCatalog(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  nowMs = Date.now(),
+): number {
+  const loadedProjects = loadProjects(paths.projectsDir);
+  const outside = createOutsideProject();
+  const projectMap = new Map<string, ProjectInfo>();
+  for (const p of loadedProjects) projectMap.set(p.id, p);
+  projectMap.set(outside.id, outside);
+
+  const recent = listConversationSummaries(paths.summariesDbPath, {
+    includeSubagents: false,
+    limit: 30,
+  });
+  const nowIso = new Date(nowMs).toISOString();
+  let count = 0;
+  for (const c of recent) {
+    let proj: ProjectInfo | null =
+      c.projectId && c.projectId !== 'outside-of-project'
+        ? (projectMap.get(c.projectId) ?? null)
+        : null;
+    if (!proj) {
+      proj = matchProjectForPathOrText(
+        loadedProjects,
+        c.workspacePaths[0] ?? '',
+        c.title,
+        c.preview,
+      );
+    }
+    const finalProj = proj ?? outside;
+    store.upsertSessionCatalogEntry({
+      conversationId: c.conversationId,
+      projectId: finalProj.id,
+      projectName: finalProj.name,
+      title: c.title.trim() || c.preview.trim().slice(0, 48) || '未命名会话',
+      preview: c.preview.trim().slice(0, 240),
+      status: c.status,
+      stepCount: c.stepCount,
+      lastModifiedTime: c.lastModifiedTime,
+      lastModifiedMs: c.lastModifiedMs,
+      notFullyIdle: c.notFullyIdle,
+      topics: extractTopicsFromText(`${c.title} ${c.preview}`),
+      indexedAt: nowIso,
+    });
+    count += 1;
+  }
+  return count;
+}
+
+function enqueueHighPriorityEvents(
+  store: LedgerStore,
+  live: DeckLiveState,
+  policy: WatcherPolicy,
+  masterConvId: string,
+  nowMs: number,
+): number {
+  let enqueued = 0;
+  const projectNameByTicket = new Map<string, string>();
+  for (const card of live.projects) {
+    for (const t of card.tickets) {
+      projectNameByTicket.set(t.id, card.project.name);
+    }
+  }
+
+  // 1) 待拍板请求（worker_ask_attention）
+  if (policy.wakeOnAttention) {
+    for (const att of live.attentionQueue) {
+      if (att.conversationId === masterConvId) continue;
+      if (isAuditorConversation(store, att.conversationId)) continue;
+      const projName = projectNameByTicket.get(att.ticketId) ?? '受管项目';
+      const optLine =
+        att.options.length > 0 ? `\n- 建议选项：${att.options.join(' / ')}` : '';
+      const text = [
+        `[SuperAgent Deck 待拍板唤醒 · ${projName}]`,
+        `- 工单：${att.ticketId} · 对话：${att.conversationId}`,
+        `- 问题：${att.question}${optLine}`,
+        `请研判后调用 attention_resolve(attentionId="${att.id}", decision="resolve", note="...")，系统将自动把决策回推原 Worker。`,
+      ].join('\n');
+      const res = store.enqueueBridgeDelivery({
+        dedupeKey: `att_ask:${att.id}`,
+        direction: 'to_commander',
+        targetConversationId: masterConvId,
+        sourceTicketId: att.ticketId,
+        sourceConversationId: att.conversationId,
+        triggerType: 'worker_attention',
+        payloadText: text,
+        payloadPreview: `${projName} 待拍板：${att.question}`,
+      });
+      if (res.inserted) enqueued += 1;
+    }
+  }
+
+  // 2) 静默卡死、高危二审、可选完工与逾期提醒
+  for (const card of live.projects) {
+    if (card.project.isSystem || card.project.isOutsideProject) continue;
+
+    if (policy.wakeOnStalled && card.status === 'stalled') {
+      const snap = card.liveSnapshots.find((s) => s.isStalled);
+      if (
+        snap &&
+        snap.conversationId !== masterConvId &&
+        !isAuditorConversation(store, snap.conversationId)
+      ) {
+        const text = [
+          `[SuperAgent Deck 静默卡死告警 · ${card.project.name}]`,
+          `- 对话：${snap.conversationId}${card.activeTicket ? ` · 工单 ${card.activeTicket.id}` : ''}`,
+          `- 已静默 ${snap.silentSeconds}s，末条动作：${snap.summary}`,
+          `疑似卡在工具审批弹窗或后台阻塞，请检查或通知用户介入处理。`,
+        ].join('\n');
+        const res = store.enqueueBridgeDelivery({
+          dedupeKey: `stalled:${snap.conversationId}:${snap.stepIndex}`,
+          direction: 'to_commander',
+          targetConversationId: masterConvId,
+          sourceTicketId: card.activeTicket?.id ?? null,
+          sourceConversationId: snap.conversationId,
+          triggerType: 'worker_stalled',
+          payloadText: text,
+          payloadPreview: `${card.project.name} 静默 ${snap.silentSeconds}s (${snap.summary})`,
+        });
+        if (res.inserted) enqueued += 1;
+      }
+    }
+
+    if (
+      policy.wakeOnAuditHighRisk &&
+      card.latestAudit &&
+      (card.latestAudit.verdict === 'contradiction' || card.latestAudit.verdict === 'failed') &&
+      !card.turnDigest?.acknowledged
+    ) {
+      const aud = card.latestAudit;
+      if (
+        aud.conversationId !== masterConvId &&
+        !isAuditorConversation(store, aud.conversationId) &&
+        !store.getBridgeDeliveryByDedupeKey(`audit_master:${aud.id}`)
+      ) {
+        const text = [
+          `[SuperAgent Deck 高危审核告警 · ${card.project.name}]`,
+          `- 对话：${aud.conversationId}${aud.ticketId ? ` · 工单 ${aud.ticketId}` : ''}`,
+          `- 裁决：${aud.verdict} · ${aud.notes}`,
+          `请主控核查证据并在必要时退回重改或提请用户拍板。`,
+        ].join('\n');
+        const res = store.enqueueBridgeDelivery({
+          dedupeKey: `audit_high_risk:${aud.id}`,
+          direction: 'to_commander',
+          targetConversationId: masterConvId,
+          sourceTicketId: aud.ticketId,
+          sourceConversationId: aud.conversationId,
+          triggerType: 'audit_high_risk',
+          payloadText: text,
+          payloadPreview: `${card.project.name} 审核[${aud.verdict}]：${aud.notes}`,
+        });
+        if (res.inserted) enqueued += 1;
+      }
+    }
+
+    if (
+      policy.wakeOnWorkerReady &&
+      card.activeTicket?.stage === 'person/review' &&
+      card.latestReport?.kind === 'ready' &&
+      card.latestReport.conversationId !== masterConvId
+    ) {
+      const rpt = card.latestReport;
+      const text = [
+        `[SuperAgent Deck 完工汇总 · ${card.project.name}]`,
+        `- 工单：${card.activeTicket.id} (${card.activeTicket.title}) · 对话：${rpt.conversationId}`,
+        `- 摘要：${rpt.summary}`,
+      ].join('\n');
+      const res = store.enqueueBridgeDelivery({
+        dedupeKey: `worker_ready:${card.activeTicket.id}:${rpt.id}`,
+        direction: 'to_commander',
+        targetConversationId: masterConvId,
+        sourceTicketId: card.activeTicket.id,
+        sourceConversationId: rpt.conversationId,
+        triggerType: 'worker_ready',
+        payloadText: text,
+        payloadPreview: `${card.project.name} 已完工待验：${rpt.summary}`,
+      });
+      if (res.inserted) enqueued += 1;
+    }
+
+    if (policy.wakeOnReportOverdue && card.heartbeatOverdue && card.activeTicket) {
+      const bucket = Math.floor(nowMs / 1_800_000);
+      const min = Math.max(1, Math.round((card.secondsSinceWorkerReport ?? 300) / 60));
+      const text = [
+        `[SuperAgent Deck 心跳汇报逾期 · ${card.project.name}]`,
+        `- 工单：${card.activeTicket.id} (${card.activeTicket.title})`,
+        `- 已约 ${min} 分钟未收到 worker_report 进度汇报`,
+      ].join('\n');
+      const res = store.enqueueBridgeDelivery({
+        dedupeKey: `report_overdue:${card.activeTicket.id}:${bucket}`,
+        direction: 'to_commander',
+        targetConversationId: masterConvId,
+        sourceTicketId: card.activeTicket.id,
+        sourceConversationId: null,
+        triggerType: 'report_overdue',
+        payloadText: text,
+        payloadPreview: `${card.project.name} 心跳逾期约 ${min} 分钟`,
+      });
+      if (res.inserted) enqueued += 1;
+    }
+  }
+
+  return enqueued;
+}
+
+// 执行单轮事件桥巡检：抢占单活租约 -> 脱离 UI 跑实时状态与自动对拍 -> 入队高优异常 -> 冲刷 Outbox
+export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<WatcherTickResult> {
+  const nowMs = ctx.nowMs ?? Date.now();
+  const ownerPid = ctx.ownerPid ?? process.pid;
+  const leaseRes = ctx.store.acquireOrRenewWatcherLease(
+    ctx.instanceId,
+    ownerPid,
+    nowMs,
+    ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
+  );
+  if (!leaseRes.acquired) {
+    return {
+      leaseHeld: false,
+      enqueuedCount: 0,
+      flush: {
+        sentCount: 0,
+        deferredCount: 0,
+        suppressedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        lastError: null,
+      },
+      liveState: null,
+    };
+  }
+
+  const env = ctx.env ?? process.env;
+  const fetchFn = ctx.fetchImpl ?? fetch;
+  const settings = loadDeckSettings(ctx.paths);
+  const policy = loadWatcherPolicy(ctx.store);
+  const lsEndpoint = await resolveLanguageServerEndpoint({
+    env,
+    daemonDir: ctx.paths.daemonDir,
+    fetchImpl: fetchFn,
+  });
+
+  if (
+    settings.memoryConsent === 'granted' &&
+    nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
+  ) {
+    try {
+      syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs);
+      ctx.onCatalogSynced?.(nowMs);
+    } catch {
+      // 增量索引失败不影响事件桥主流程
+    }
+  }
+
+  const live = buildLiveState(ctx.store, ctx.paths, {
+    nowMs,
+    env,
+    lsEndpoint,
+    settings,
+    activeAuditProjectIds: ctx.activeAuditProjectIds,
+  });
+
+  ctx.onLiveState?.(live, settings, lsEndpoint, nowMs);
+
+  let enqueuedCount = 0;
+  if (settings.watcherEnabled !== false) {
+    const masterConvId = resolveMasterConversationId(ctx.store, settings);
+    if (masterConvId) {
+      enqueuedCount = enqueueHighPriorityEvents(ctx.store, live, policy, masterConvId, nowMs);
+    }
+  }
+
+  const flush = await flushPendingBridgeDeliveries({
+    store: ctx.store,
+    paths: ctx.paths,
+    settings,
+    env,
+    fetchImpl: fetchFn,
+    nowMs,
+  });
+
+  return {
+    leaseHeld: true,
+    enqueuedCount,
+    flush,
+    liveState: live,
+  };
+}
+
+// 创建随 MCP Server 生命周期运行的后台事件桥控制器（支持跨盘切库后动态取最新 store）
+export function createWatcherLoop(opts: {
+  readonly getStore: () => LedgerStore;
+  readonly paths: ResolvedPaths;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly activeAuditProjectIds?: ReadonlySet<string>;
+  readonly getActiveAuditProjectIds?: () => ReadonlySet<string>;
+  readonly onLiveState?: WatcherRuntimeContext['onLiveState'];
+  readonly pollIntervalMs?: number;
+}): WatcherLoopController {
+  const instanceId = `w_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+  let stopped = false;
+  let tickInFlight = false;
+  let leaseHeld = false;
+  let lastError: string | null = null;
+  let lastCatalogSyncMs = 0;
+
+  const executeTick = async (): Promise<WatcherTickResult> => {
+    if (stopped || tickInFlight) {
+      return {
+        leaseHeld,
+        enqueuedCount: 0,
+        flush: {
+          sentCount: 0,
+          deferredCount: 0,
+          suppressedCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          lastError,
+        },
+        liveState: null,
+      };
+    }
+    tickInFlight = true;
+    try {
+      const store = opts.getStore();
+      const res = await runWatcherTick({
+        store,
+        paths: opts.paths,
+        instanceId,
+        env: opts.env,
+        fetchImpl: opts.fetchImpl,
+        activeAuditProjectIds: opts.getActiveAuditProjectIds?.() ?? opts.activeAuditProjectIds,
+        onLiveState: opts.onLiveState,
+        lastCatalogSyncMs,
+        onCatalogSynced: (ts) => {
+          lastCatalogSyncMs = ts;
+        },
+      });
+      leaseHeld = res.leaseHeld;
+      if (res.flush.lastError) {
+        lastError = res.flush.lastError;
+      } else if (res.flush.sentCount > 0) {
+        lastError = null;
+      }
+      return res;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      return {
+        leaseHeld,
+        enqueuedCount: 0,
+        flush: {
+          sentCount: 0,
+          deferredCount: 0,
+          suppressedCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          lastError,
+        },
+        liveState: null,
+      };
+    } finally {
+      tickInFlight = false;
+    }
+  };
+
+  let intervalMs = opts.pollIntervalMs;
+  if (intervalMs === undefined) {
+    try {
+      intervalMs = loadWatcherPolicy(opts.getStore()).pollIntervalSec * 1000;
+    } catch {
+      intervalMs = DEFAULT_WATCHER_POLICY.pollIntervalSec * 1000;
+    }
+  }
+
+  const timer = setInterval(() => {
+    void executeTick();
+  }, Math.max(1_000, intervalMs));
+  timer.unref();
+
+  return {
+    instanceId,
+    isLeaseHeld: () => leaseHeld,
+    getLastError: () => lastError,
+    runOnce: executeTick,
+    stop(): void {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      leaseHeld = false;
+      try {
+        opts.getStore().releaseWatcherLease(instanceId);
+      } catch {
+        // 忽略关闭释放租约异常
+      }
+    },
+  };
+}

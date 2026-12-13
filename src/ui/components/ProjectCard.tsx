@@ -528,7 +528,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             <span data-testid="audit-verdict">
               ◇ {VERDICT_LABELS[latestAudit.verdict]} ·{' '}
               {attentionAssessment.auditStageLabel ??
-                (latestAudit.notes.includes('[自动对拍') ? 'Auditor 已自动对拍' : 'Auditor 已深度复核')}
+                ((latestAudit.auditTier
+                  ? latestAudit.auditTier !== 'deep_ai'
+                  : latestAudit.notes.includes('[自动对拍'))
+                  ? 'Auditor 已自动对拍'
+                  : 'Auditor 已深度复核')}
             </span>
           ) : (
             <span data-testid="audit-verdict">

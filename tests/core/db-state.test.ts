@@ -231,7 +231,36 @@ describe('SQLite WAL ledger & state machine', () => {
       const row = inspectDb
         .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get() as { value: string };
-      expect(row.value).toBe('3');
+      expect(row.value).toBe('4');
+
+      const asgCols = inspectDb.prepare('PRAGMA table_info(assignments)').all() as Array<{
+        name: string;
+      }>;
+      expect(asgCols.map((c) => c.name)).toContain('start_step_index');
+
+      const auditCols = inspectDb.prepare('PRAGMA table_info(audits)').all() as Array<{
+        name: string;
+      }>;
+      expect(auditCols.map((c) => c.name)).toEqual(
+        expect.arrayContaining([
+          'audit_tier',
+          'deep_status',
+          'recommendation',
+          'requirement_summary',
+          'auditor_conversation_id',
+          'risk_level',
+          'risk_score',
+          'risk_reasons_json',
+          'findings_json',
+        ]),
+      );
+
+      const bridgeTable = inspectDb
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bridge_deliveries'`,
+        )
+        .get() as { name?: string } | undefined;
+      expect(bridgeTable?.name).toBe('bridge_deliveries');
     } finally {
       inspectDb.close();
     }
@@ -505,6 +534,188 @@ describe('SQLite WAL ledger & state machine', () => {
       expect(a2.ticketId).toBe(t2.id);
       expect(a2.projectId).toBe('proj-real');
       expect(db.getTicket(t2.id)?.activeAssignmentId).toBe(a1.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('persists assignments.startStepIndex, structured audits columns, and bridge_deliveries Outbox CRUD in v4', () => {
+    const db = openLedgerDb(makeTempDbPath());
+    try {
+      const ticket = db.createTicket({
+        projectId: 'proj-v4',
+        projectName: 'DemoV4',
+        title: 'Schema v4 持久化',
+        goal: '测试起始步号、结构化审计列与 Outbox CRUD',
+      });
+
+      const asg1 = db.createAssignment({
+        ticketId: ticket.id,
+        conversationId: 'conv-v4-1',
+        projectId: 'proj-v4',
+        status: 'running',
+        startStepIndex: 4,
+      });
+      expect(asg1.startStepIndex).toBe(4);
+      expect(db.getAssignmentByConversation('conv-v4-1')?.startStepIndex).toBe(4);
+
+      const asgRebound = db.upsertAssignmentForConversation({
+        ticketId: ticket.id,
+        conversationId: 'conv-v4-1',
+        projectId: 'proj-v4',
+        status: 'running',
+        startStepIndex: 9,
+      });
+      expect(asgRebound.startStepIndex).toBe(9);
+
+      const audit = db.insertAudit({
+        ticketId: ticket.id,
+        conversationId: 'conv-v4-1',
+        verdict: 'contradiction',
+        notes: '结构化二审测试',
+        auditTier: 'deep_ai',
+        deepStatus: 'completed',
+        recommendation: 'revise',
+        requirementSummary: '发现缺失单测覆盖',
+        auditorConversationId: 'conv-aud-v4',
+        riskLevel: 'high',
+        riskScore: 85,
+        riskReasons: ['modified_core', 'missing_test'],
+        findings: [
+          {
+            severity: 'high',
+            title: '缺少边界测试',
+            filePath: 'src/core/db.ts',
+            evidence: 'commands=0',
+            recommendation: '补充单测后再交付',
+          },
+        ],
+        evidence: {
+          conversationId: 'conv-v4-1',
+          fileExists: true,
+          totalSteps: 5,
+          lastStepIndex: 4,
+          commands: [],
+          modifiedFiles: ['src/core/db.ts'],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '请升级 Schema',
+          lastAssistantReply: '已完成',
+          claimRisks: ['未执行测试命令'],
+          suggestedVerdict: 'incomplete',
+        },
+      });
+      expect(audit.auditTier).toBe('deep_ai');
+      expect(audit.deepStatus).toBe('completed');
+      expect(audit.recommendation).toBe('revise');
+      expect(audit.requirementSummary).toBe('发现缺失单测覆盖');
+      expect(audit.auditorConversationId).toBe('conv-aud-v4');
+      expect(audit.riskLevel).toBe('high');
+      expect(audit.riskScore).toBe(85);
+      expect(audit.riskReasons).toEqual(['modified_core', 'missing_test']);
+      expect(audit.findings).toHaveLength(1);
+      expect(db.listAuditsByConversation('conv-v4-1', 1)[0]?.recommendation).toBe('revise');
+
+      const d1 = db.enqueueBridgeDelivery({
+        dedupeKey: 'v4:outbox:1',
+        direction: 'to_commander',
+        targetConversationId: 'conv-master-v4',
+        sourceTicketId: ticket.id,
+        sourceConversationId: 'conv-v4-1',
+        triggerType: 'worker_attention',
+        payloadText: '需要拍板',
+      });
+      const d1Dup = db.enqueueBridgeDelivery({
+        dedupeKey: 'v4:outbox:1',
+        direction: 'to_commander',
+        targetConversationId: 'conv-master-v4',
+        triggerType: 'worker_attention',
+        payloadText: '重复入队不应插入',
+      });
+      expect(d1.inserted).toBe(true);
+      expect(d1Dup.inserted).toBe(false);
+      expect(db.getBridgeDeliveryByDedupeKey('v4:outbox:1')?.id).toBe(d1.record.id);
+      expect(db.listBridgeDeliveries({ status: 'pending' })).toHaveLength(1);
+
+      const sentAt = new Date().toISOString();
+      const updated = db.updateBridgeDeliveryStatus(d1.record.id, {
+        status: 'sent',
+        incrementAttempt: true,
+        sentAt,
+      });
+      expect(updated?.status).toBe('sent');
+      expect(updated?.attemptCount).toBe(1);
+      expect(
+        db.countBridgeDeliveriesSince({
+          direction: 'to_commander',
+          status: 'sent',
+          sinceIso: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      ).toBe(1);
+      expect(db.getLatestSentBridgeDelivery('conv-master-v4', 'to_commander')?.id).toBe(
+        d1.record.id,
+      );
+
+      // Stage 2 新增持久化方法：getAudit / updateAuditDeepState / listAuditsByDeepStatus / completeRunningAuditsForConversation / countAutoDeepAuditDispatchesSince
+      const fetchedAudit = db.getAudit(audit.id);
+      expect(fetchedAudit?.id).toBe(audit.id);
+      expect(db.getAudit('aud_nonexistent')).toBeNull();
+
+      const autoRuleAudit = db.insertAudit({
+        ticketId: ticket.id,
+        conversationId: 'conv-v4-deep',
+        verdict: 'pass_offline',
+        notes: '[自动对拍] 改 3 文件',
+        auditTier: 'rule_auto',
+        deepStatus: 'none',
+        riskLevel: 'high',
+        riskScore: 70,
+        riskReasons: ['跨 2 个源码模块改动'],
+        evidence: {
+          conversationId: 'conv-v4-deep',
+          fileExists: true,
+          totalSteps: 4,
+          lastStepIndex: 3,
+          commands: [],
+          modifiedFiles: ['src/core/a.ts', 'src/mcp/b.ts', 'src/ui/c.tsx'],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '',
+          lastAssistantReply: '',
+          claimRisks: [],
+          suggestedVerdict: 'pass_offline',
+        },
+      });
+
+      const updatedDeep = db.updateAuditDeepState(autoRuleAudit.id, {
+        deepStatus: 'running',
+        auditTier: 'deep_ai',
+        auditorConversationId: 'conv-aud-running',
+        riskLevel: 'high',
+        riskScore: 75,
+        riskReasons: ['跨 2 个源码模块改动', '触发独立二审'],
+      });
+      expect(updatedDeep?.deepStatus).toBe('running');
+      expect(updatedDeep?.auditorConversationId).toBe('conv-aud-running');
+      expect(db.listAuditsByDeepStatus(['running', 'queued']).map((a) => a.id)).toEqual([
+        autoRuleAudit.id,
+      ]);
+
+      const closedCount = db.completeRunningAuditsForConversation('conv-v4-deep', 'conv-aud-running');
+      expect(closedCount).toBe(1);
+      expect(db.getAudit(autoRuleAudit.id)?.deepStatus).toBe('completed');
+      expect(db.listAuditsByDeepStatus(['running'])).toHaveLength(0);
+
+      db.insertActivityEvent('conv-v4-deep', 'proj-v4', 'audit', {
+        autoDeepDispatch: true,
+        auditorConversationId: 'conv-aud-running',
+      });
+      db.insertActivityEvent('conv-v4-deep', 'proj-v4', 'audit', {
+        autoDeepDispatch: false,
+      });
+      expect(
+        db.countAutoDeepAuditDispatchesSince(new Date(Date.now() - 60_000).toISOString()),
+      ).toBe(1);
     } finally {
       db.close();
     }

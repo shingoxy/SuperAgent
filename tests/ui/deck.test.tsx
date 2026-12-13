@@ -28,12 +28,16 @@ import type {
   DeckBridge,
   DeckSurface,
   HostCapabilitiesSummary,
+  UiBridgeControlInput,
+  UiBridgeControlResult,
   UiDispatchTicketInput,
   UiDispatchTicketResult,
   UiMemoryControlInput,
   UiMemoryControlResult,
   UiSendChatInput,
   UiSendChatResult,
+  UiRoutePreviewInput,
+  UiRoutePreviewResult,
   UiSettingsControlInput,
   UiSettingsControlResult,
 } from '../../src/ui/bridge';
@@ -343,6 +347,39 @@ function createMockBridge(opts: {
             ? `${params.memoryStorageDir ?? currentSettings?.memoryStorageDir}\\superagent.db`
             : 'C:\\mock\\plugin_data\\superagent.db',
         defaultDbPath: 'C:\\mock\\plugin_data\\superagent.db',
+        ...(params.masterConversationId !== undefined
+          ? { masterConversationId: params.masterConversationId }
+          : currentSettings?.masterConversationId !== undefined
+            ? { masterConversationId: currentSettings.masterConversationId }
+            : {}),
+        ...(typeof params.autoLlmAudit === 'boolean'
+          ? { autoLlmAudit: params.autoLlmAudit }
+          : currentSettings?.autoLlmAudit !== undefined
+            ? { autoLlmAudit: currentSettings.autoLlmAudit }
+            : {}),
+        ...(params.autoAuditPolicy !== undefined
+          ? {
+              autoAuditPolicy: params.autoAuditPolicy,
+              autoLlmAudit: params.autoAuditPolicy !== 'off',
+            }
+          : currentSettings?.autoAuditPolicy !== undefined
+            ? { autoAuditPolicy: currentSettings.autoAuditPolicy }
+            : {}),
+        ...(typeof params.maxAutoAuditsPerHour === 'number'
+          ? { maxAutoAuditsPerHour: params.maxAutoAuditsPerHour }
+          : currentSettings?.maxAutoAuditsPerHour !== undefined
+            ? { maxAutoAuditsPerHour: currentSettings.maxAutoAuditsPerHour }
+            : {}),
+        ...(typeof params.watcherEnabled === 'boolean'
+          ? { watcherEnabled: params.watcherEnabled }
+          : currentSettings?.watcherEnabled !== undefined
+            ? { watcherEnabled: currentSettings.watcherEnabled }
+            : {}),
+        ...(params.auditorCleanupPolicy !== undefined
+          ? { auditorCleanupPolicy: params.auditorCleanupPolicy }
+          : currentSettings?.auditorCleanupPolicy !== undefined
+            ? { auditorCleanupPolicy: currentSettings.auditorCleanupPolicy }
+            : {}),
         models: {
           superagent: params.models?.superagent ?? currentSettings?.models.superagent ?? 'pro',
           worker: params.models?.worker ?? currentSettings?.models.worker ?? 'flash',
@@ -514,10 +551,80 @@ function createMockBridge(opts: {
     },
   );
 
+  let currentBridgeStatus = opts.state.bridgeStatus;
+  const controlBridge = vi.fn(
+    async (params: UiBridgeControlInput): Promise<UiBridgeControlResult> => {
+      const base = currentBridgeStatus ?? {
+        enabled: currentSettings?.watcherEnabled !== false,
+        leaseHeld: false,
+        masterConversationId: currentSettings?.masterConversationId ?? null,
+        pendingCount: 0,
+        failedCount: 0,
+        sentLastHour: 0,
+        maxWakeupsPerHour: 20,
+        circuitOpen: false,
+        lastError: null,
+      };
+      const next =
+        params.action === 'flush'
+          ? { ...base, pendingCount: 0 }
+          : params.action === 'set_enabled' && typeof params.enabled === 'boolean'
+            ? { ...base, enabled: params.enabled }
+            : base;
+      currentBridgeStatus = next;
+      return {
+        bridgeStatus: next,
+        policy: {
+          notifyWorkerOnResolve: true,
+          wakeOnAttention: true,
+          wakeOnStalled: true,
+          wakeOnAuditHighRisk: true,
+          wakeOnWorkerReady: false,
+          wakeOnReportOverdue: false,
+          coalesceWindowSec: 10,
+          cooldownSec: 30,
+          maxWakeupsPerHour: next.maxWakeupsPerHour,
+          pollIntervalSec: 6,
+        },
+        deliveries: [],
+      };
+    },
+  );
+
+  const previewRoute = vi.fn(
+    async (params: UiRoutePreviewInput): Promise<UiRoutePreviewResult> => ({
+      route: {
+        query: params.query,
+        confidence: 'high',
+        ambiguityReason: null,
+        safeIdleConversationId: 'conv-idle-route-1',
+        candidates: [
+          {
+            projectId: opts.state.projects[0]?.project.id ?? 'p_wrk',
+            projectName: opts.state.projects[0]?.project.name ?? 'ProjWorking',
+            score: 95,
+            reasons: [`直接命中 ${opts.state.projects[0]?.project.name ?? 'ProjWorking'}`],
+            activeConversationIds: [],
+            idleConversationIds: ['conv-idle-route-1'],
+            runningCount: 0,
+            openTicketCount: 0,
+            safeIdleConversationId: 'conv-idle-route-1',
+          },
+        ],
+      },
+    }),
+  );
+
   const bridge: DeckBridge = {
     connect: async () => ({ capabilities: opts.capabilities, surfaceHint: opts.surfaceHint }),
     disconnect: () => {},
-    getLiveState: opts.getLiveStateImpl ?? (async () => ({ ...opts.state, settings: currentSettings })),
+    getLiveState:
+      opts.getLiveStateImpl ??
+      (async () => ({
+        ...opts.state,
+        settings: currentSettings,
+        ...(currentBridgeStatus ? { bridgeStatus: currentBridgeStatus } : {}),
+      })),
     getTicketDetail,
     getConversationThread,
     controlTicket,
@@ -525,6 +632,8 @@ function createMockBridge(opts: {
     sendSuperAgentMessage,
     controlMemory,
     controlSettings,
+    controlBridge,
+    previewRoute,
     sendMessageToAgent,
     attachContextToAgent,
     openWorkspaceFolder: async () => true,
@@ -539,6 +648,8 @@ function createMockBridge(opts: {
     sendSuperAgentMessage,
     controlMemory,
     controlSettings,
+    controlBridge,
+    previewRoute,
     getTicketDetail,
     getConversationThread,
   };
@@ -1437,15 +1548,15 @@ describe('SuperAgent Deck UI', () => {
     );
     const workerSelect = container.querySelector('[data-testid="model-select-worker"]') as HTMLSelectElement;
     const auditorSelect = container.querySelector('[data-testid="model-select-auditor"]') as HTMLSelectElement;
-    const autoAuditCheck = container.querySelector(
-      '[data-testid="settings-auto-audit-checkbox"]',
-    ) as HTMLInputElement;
-    expect(autoAuditCheck.checked).toBe(true);
+    const policySelect = container.querySelector(
+      '[data-testid="settings-audit-policy-select"]',
+    ) as HTMLSelectElement;
+    expect(policySelect.value).toBe('risk_based');
     const saveSettingsBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
     await act(async () => {
       setNativeValue(workerSelect, 'flash_lite');
       setNativeValue(auditorSelect, 'MODEL_PLACEHOLDER_M532');
-      autoAuditCheck.click();
+      setNativeValue(policySelect, 'off');
     });
     await act(async () => {
       saveSettingsBtn.click();
@@ -2508,5 +2619,295 @@ describe('SuperAgent Deck UI', () => {
       document.documentElement.style.removeProperty('--color-background-primary');
       document.documentElement.style.removeProperty('--color-text-primary');
     }
+  });
+
+  it('renders hub bridge queue pill, bridge status summary, flush button, and watcherEnabled toggle', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const state: DeckLiveState = {
+      generatedAt: '2026-12-13T03:00:00Z',
+      runtimeEnv: { hasLsAddress: true, hasCsrfToken: true },
+      kpis: {
+        attention: 0,
+        blockedOrStalled: 0,
+        review: 0,
+        working: 1,
+        idleProjects: 0,
+        totalProjects: 1,
+        activeConversations: 1,
+        needsMyAction: 0,
+        auditPending: 0,
+        reportOverdue: 0,
+      },
+      superAgentBrief: {
+        headline: '事件桥 UI 测试',
+        subheadline: '后台事件桥 UI 验证',
+        overdueCount: 0,
+        auditInboxCount: 0,
+        auditBlockedProjects: [],
+        actionItems: [],
+      },
+      settings: {
+        memoryConsent: 'granted',
+        memoryConsentAt: '2026-12-13T02:00:00Z',
+        memoryStorageDir: null,
+        activeDbPath: 'C:\\mock\\superagent.db',
+        defaultDbPath: 'C:\\mock\\superagent.db',
+        masterConversationId: 'conv-master-1',
+        autoLlmAudit: true,
+        watcherEnabled: true,
+        models: { superagent: 'pro', worker: 'flash', auditor: 'pro' },
+      },
+      bridgeStatus: {
+        enabled: true,
+        leaseHeld: true,
+        masterConversationId: 'conv-master-1',
+        pendingCount: 2,
+        failedCount: 0,
+        sentLastHour: 3,
+        maxWakeupsPerHour: 20,
+        circuitOpen: false,
+        lastError: null,
+      },
+      attentionQueue: [],
+      projects: [makeCard('p_wrk', 'ProjWorking', 'working')],
+      recentEvents: [],
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+
+    const pill = container.querySelector('[data-testid="hub-bridge-pill"]') as HTMLButtonElement | null;
+    expect(pill).not.toBeNull();
+    expect(pill!.textContent).toBe('队列 2');
+
+    // 点击队列胶囊打开设置弹窗，展示事件桥摘要与立即补发按钮
+    await act(async () => {
+      pill!.click();
+    });
+    const statusLine = container.querySelector('[data-testid="settings-bridge-status"]');
+    expect(statusLine?.textContent).toContain('待补发 2');
+    expect(statusLine?.textContent).toContain('3/20');
+
+    const flushBtn = container.querySelector(
+      '[data-testid="settings-flush-bridge-btn"]',
+    ) as HTMLButtonElement | null;
+    expect(flushBtn).not.toBeNull();
+    await act(async () => {
+      flushBtn!.click();
+    });
+    expect(mock.controlBridge).toHaveBeenCalledWith({ action: 'flush' });
+
+    const watcherCheckbox = container.querySelector(
+      '[data-testid="settings-watcher-checkbox"]',
+    ) as HTMLInputElement;
+    expect(watcherCheckbox.checked).toBe(true);
+    await act(async () => {
+      watcherCheckbox.click();
+    });
+    expect(watcherCheckbox.checked).toBe(false);
+
+    const saveBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(mock.controlSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'update',
+        watcherEnabled: false,
+      }),
+    );
+  });
+
+  it('updates Stage 2 autoAuditPolicy and maxAutoAuditsPerHour via SettingsModal and renders structured findings in DetailDrawer', async () => {
+    const card = makeCard('p_risk', 'CoreRiskProj', 'review');
+    const structuredAudit: AuditRecord = {
+      id: 'aud_ui_struct_1',
+      ticketId: card.activeTicket!.id,
+      conversationId: 'conv-ui-risk-1',
+      verdict: 'incomplete',
+      evidence: {
+        conversationId: 'conv-ui-risk-1',
+        fileExists: true,
+        totalSteps: 4,
+        lastStepIndex: 3,
+        commands: [],
+        modifiedFiles: ['src/core/db.ts'],
+        errors: [],
+        truncatedStepsCount: 0,
+        lastUserInput: '更新 schema',
+        lastAssistantReply: '已更新',
+        claimRisks: ['未执行测试命令'],
+        suggestedVerdict: 'incomplete',
+      },
+      notes: '[独立二审 · [退回整改] incomplete] 缺少迁移单测',
+      auditedAt: '2026-12-13T10:00:00Z',
+      auditTier: 'deep_ai',
+      deepStatus: 'completed',
+      recommendation: 'revise',
+      requirementSummary: '发现缺少 Schema v4 单测覆盖',
+      auditorConversationId: 'conv-aud-ui-1',
+      riskLevel: 'high',
+      riskScore: 85,
+      riskReasons: ['触及核心架构/契约文件 (db.ts)', '缺少 exit=0 验证'],
+      findings: [
+        {
+          severity: 'high',
+          title: '缺少迁移校验',
+          filePath: 'src/core/db.ts',
+          evidence: 'commands=0',
+          recommendation: '补充单测后再交付',
+        },
+      ],
+    };
+
+    const cardWithAudit: ProjectDeckCard = {
+      ...card,
+      latestAudit: structuredAudit,
+    };
+    const state = makeMockState([cardWithAudit], 'global');
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      detail: {
+        ticket: card.activeTicket,
+        project: card.project,
+        assignments: [],
+        reports: [],
+        attentions: [],
+        audits: [structuredAudit],
+        events: [],
+        liveSnapshots: [],
+        evidence: structuredAudit.evidence,
+        conversations: [],
+        summaryPacket: card.summaryPacket,
+        turnDigest: null,
+        memories: [],
+        catalogSessions: [],
+      },
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+
+    // 1) SettingsModal 修改三档策略与每小时配额并保存
+    const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      openSettingsBtn.click();
+    });
+
+    const policySelect = container.querySelector(
+      '[data-testid="settings-audit-policy-select"]',
+    ) as HTMLSelectElement;
+    const maxInput = container.querySelector(
+      '[data-testid="settings-max-audits-input"]',
+    ) as HTMLInputElement;
+    expect(policySelect.value).toBe('risk_based');
+    expect(maxInput.value).toBe('8');
+
+    await act(async () => {
+      setNativeValue(policySelect, 'all_code_changes');
+      setNativeValue(maxInput, '15');
+    });
+
+    const saveBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(mock.controlSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'update',
+        autoAuditPolicy: 'all_code_changes',
+        maxAutoAuditsPerHour: 15,
+        autoLlmAudit: true,
+      }),
+    );
+
+    // 2) 打开 DetailDrawer 查看结构化 riskReasons 与 findings
+    const inspectBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('查看对照'),
+    ) as HTMLButtonElement;
+    expect(inspectBtn).toBeDefined();
+    await act(async () => {
+      inspectBtn.click();
+    });
+
+    const findingsBox = container.querySelector('[data-testid="drawer-audit-findings"]');
+    expect(findingsBox).not.toBeNull();
+    expect(findingsBox?.textContent).toContain('结构化审核发现 (1)');
+    expect(findingsBox?.textContent).toContain('[high] 缺少迁移校验：commands=0');
+    expect(container.textContent).toContain('风险因子：触及核心架构/契约文件 (db.ts)');
+  });
+
+  it('triggers debounced ui_route_preview in TaskComposer and switches target project on chip click', async () => {
+    const cards = [makeCard('p_ois', 'OISCal_2025', 'working')];
+    const state = makeMockState(cards, 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+
+    const promptInput = container.querySelector(
+      '[data-testid="composer-prompt-input"]',
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeValue(promptInput, '检查 OISCal_2025 Stage 5 SR 容差');
+    });
+
+    // 等待 >300ms 防抖窗口让 previewRoute 完成并渲染候选芯片
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 360));
+    });
+
+    expect(mock.previewRoute).toHaveBeenCalledWith(
+      expect.objectContaining({ query: '检查 OISCal_2025 Stage 5 SR 容差', limit: 3 }),
+    );
+    const previewBar = container.querySelector('[data-testid="route-preview-bar"]');
+    expect(previewBar).not.toBeNull();
+    expect(previewBar?.textContent).toContain('路由识别[高置信]');
+
+    const routeChip = container.querySelector(
+      '[data-testid="route-chip-p_ois"]',
+    ) as HTMLButtonElement;
+    expect(routeChip).not.toBeNull();
+    await act(async () => {
+      routeChip.click();
+    });
+
+    const advToggle = container.querySelector(
+      '[data-testid="composer-advanced-toggle"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      advToggle.click();
+    });
+    const targetSelect = container.querySelector(
+      '[data-testid="composer-target-select"]',
+    ) as HTMLSelectElement;
+    expect(targetSelect.value).toBe('p_ois');
   });
 });

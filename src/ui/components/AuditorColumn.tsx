@@ -178,7 +178,15 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   )}
                 </div>
                 <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
-                  {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
+                  {formatLocalClockTime(audit.auditedAt)}
+                  {audit.auditTier === 'deep_ai'
+                    ? ' · 独立二审'
+                    : audit.riskLevel === 'high'
+                      ? ' · 高风险'
+                      : audit.riskLevel === 'low' || audit.riskLevel === 'none'
+                        ? ' · L1低风险免二审'
+                        : ''}{' '}
+                  · {audit.notes}
                 </div>
               </button>
               <div className="card-actions" style={{ marginTop: 4 }}>

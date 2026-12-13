@@ -15,7 +15,11 @@ import {
   searchConversationsFts,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
-import { runAutoEvidenceAudit, shouldTriggerAutoLlmAudit } from '../core/auto-audit.js';
+import { evaluateAuditRisk } from '../core/audit-risk.js';
+import {
+  evaluateAutoLlmAuditDecision,
+  runAutoEvidenceAudit,
+} from '../core/auto-audit.js';
 import {
   fetchAvailableModels,
   resolveLanguageServerEndpoint,
@@ -23,6 +27,7 @@ import {
 } from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
+import { routeQueryAcrossProjects } from '../core/router.js';
 import {
   getTranscriptPath,
   isDirectEntryModule,
@@ -42,8 +47,13 @@ import {
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
+  AttentionRecord,
   AuditorCleanupPolicy,
+  AuditFinding,
   AuditVerdict,
+  AutoAuditPolicy,
+  ConversationSummary,
+  DeckBridgeStatus,
   DeckUserSettings,
   MemoryConsentStatus,
   MemoryKind,
@@ -54,7 +64,18 @@ import type {
   TicketControlAction,
   TicketRecord,
   TicketStage,
+  WatcherPolicy,
 } from '../core/types.js';
+import {
+  attemptSingleBridgeDelivery,
+  buildBridgeStatusSummary,
+  createWatcherLoop,
+  flushPendingBridgeDeliveries,
+  loadWatcherPolicy,
+  resolveMasterConversationId,
+  saveWatcherPolicy,
+  type WatcherLoopController,
+} from '../core/watcher.js';
 import {
   buildAuditorReviewPrompt,
   cleanupAuditorConversations,
@@ -77,6 +98,8 @@ export interface SuperAgentServerOptions extends PathOverrides {
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
   readonly bundledHtmlPath?: string;
+  readonly enableBackgroundWatcher?: boolean;
+  readonly watcherPollIntervalMs?: number;
 }
 
 export interface SuperAgentServerInstance {
@@ -190,6 +213,8 @@ export function createSuperAgentServer(
 
   let isClosed = false;
   let lastAuditorCleanupMs = 0;
+  let decisionSeq = 0;
+  let watcherLoop: WatcherLoopController | null = null;
   const inFlightLlmAudits = new Map<string, string>(); // convId -> projectId
   const pendingBgTasks = new Set<Promise<void>>();
 
@@ -232,27 +257,54 @@ export function createSuperAgentServer(
     trackBgTask(task);
   };
 
-  // 从实时状态卡片中筛选最多 1 个满足条件且改动了代码的刚结束对话，幂等拉起独立 LLM 二审
+  // 从实时状态卡片（含受管工单与普通会话）按风险分级与小时配额幂等拉起独立 LLM 二审，并把运行态持久化至 audits.deep_status
   const maybeTriggerAutoLlmAudit = (
     cards: readonly ProjectDeckCard[],
     currentSettings: DeckUserSettings,
     lsEndpoint: ResolvedLsEndpoint | null,
     nowMs = Date.now(),
   ): string | null => {
+    const effectivePolicy =
+      currentSettings.autoAuditPolicy ??
+      (currentSettings.autoLlmAudit === false ? 'off' : 'risk_based');
     if (
       isClosed ||
       !lsEndpoint ||
       currentSettings.memoryConsent !== 'granted' ||
+      effectivePolicy === 'off' ||
       currentSettings.autoLlmAudit === false
     ) {
       return null;
     }
 
+    const sinceHourIso = new Date(nowMs - 3_600_000).toISOString();
+    const autoAuditsLastHour = store.countAutoDeepAuditDispatchesSince(sinceHourIso);
+    const maxPerHour = currentSettings.maxAutoAuditsPerHour ?? 8;
+
     for (const card of cards) {
       if (card.project.isSystem || card.project.isOutsideProject) continue;
       if (card.deepAuditRunning) continue;
-      for (const targetConv of card.recentConversations) {
-        if (targetConv.notFullyIdle || targetConv.stepCount < 2) continue;
+
+      const candidateConvs: ConversationSummary[] = [];
+      const seenConvIds = new Set<string>();
+      for (const rc of card.recentConversations) {
+        if (!rc.notFullyIdle && rc.stepCount >= 2 && !seenConvIds.has(rc.conversationId)) {
+          seenConvIds.add(rc.conversationId);
+          candidateConvs.push(rc);
+        }
+      }
+      if (card.activeTicket && card.activeTicket.stage === 'person/review') {
+        for (const asg of store.listAssignmentsByTicket(card.activeTicket.id)) {
+          if (seenConvIds.has(asg.conversationId)) continue;
+          const summary = getConversationSummary(paths.summariesDbPath, asg.conversationId);
+          if (summary && !summary.notFullyIdle && summary.stepCount >= 2) {
+            seenConvIds.add(summary.conversationId);
+            candidateConvs.unshift(summary);
+          }
+        }
+      }
+
+      for (const targetConv of candidateConvs) {
         const ackMs = Number(store.getMetaValue(`ack_conv:${targetConv.conversationId}`) ?? '0') || 0;
         const lastDispatchedMs =
           Number(store.getMetaValue(`llm_audit_dispatched:${targetConv.conversationId}`) ?? '0') || 0;
@@ -264,32 +316,64 @@ export function createSuperAgentServer(
           .listActivityEvents({ conversationId: targetConv.conversationId, limit: 10 })
           .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
 
-        if (
-          !shouldTriggerAutoLlmAudit({
-            conv: targetConv,
-            projectIsSystem: card.project.isSystem,
-            projectIsOutsideProject: card.project.isOutsideProject,
-            latestAudit,
-            ackMs,
-            lastDispatchedMs,
-            masterConversationId: currentSettings.masterConversationId,
-            isAuditorConversation,
-            isInFlight: inFlightLlmAudits.has(targetConv.conversationId),
-            hasLsEndpoint: Boolean(lsEndpoint),
-            memoryConsent: currentSettings.memoryConsent,
-            autoLlmAudit: currentSettings.autoLlmAudit,
-            ticketId: card.activeTicket?.id ?? null,
-            nowMs,
-          })
-        ) {
+        const decision = evaluateAutoLlmAuditDecision({
+          conv: targetConv,
+          projectIsSystem: card.project.isSystem,
+          projectIsOutsideProject: card.project.isOutsideProject,
+          latestAudit,
+          ackMs,
+          lastDispatchedMs,
+          masterConversationId: currentSettings.masterConversationId,
+          isAuditorConversation,
+          isInFlight: inFlightLlmAudits.has(targetConv.conversationId),
+          hasLsEndpoint: Boolean(lsEndpoint),
+          memoryConsent: currentSettings.memoryConsent,
+          autoLlmAudit: currentSettings.autoLlmAudit,
+          autoAuditPolicy: effectivePolicy,
+          maxAutoAuditsPerHour: maxPerHour,
+          autoAuditsLastHour,
+          ticketId: card.activeTicket?.id ?? null,
+          nowMs,
+        });
+
+        if (!decision.trigger) {
+          if (decision.skipReason === 'quota_exceeded' && latestAudit) {
+            const quotaKey = `quota_skip:${targetConv.conversationId}:${targetConv.lastModifiedMs}`;
+            if (!store.getMetaValue(quotaKey)) {
+              store.setMetaValue(quotaKey, String(nowMs));
+              store.insertActivityEvent(targetConv.conversationId, card.project.id, 'audit', {
+                skippedQuota: true,
+                skipReason: 'quota_exceeded',
+                auditId: latestAudit.id,
+                verdict: latestAudit.verdict,
+                riskLevel: decision.risk?.riskLevel ?? latestAudit.riskLevel ?? 'high',
+                notes: `[配额熔断·保留 L1 初审] 近 1 小时自动二审已达上限 (${maxPerHour}/h)，跳过本次 LLM 二审，可手动点击「深度复核」`,
+              });
+            }
+          }
           continue;
         }
 
-        // 先同步落盘触发游标并登记在途锁，确保下一次 2s 轮询绝不重复创建二审对话
+        // 先同步落盘触发游标、audits.deep_status='running' 与在途锁，确保热重启与并发轮询均不重复派审
         store.setMetaValue(
           `llm_audit_dispatched:${targetConv.conversationId}`,
           String(targetConv.lastModifiedMs),
         );
+        if (latestAudit) {
+          store.updateAuditDeepState(latestAudit.id, {
+            deepStatus: 'running',
+            riskLevel: decision.risk?.riskLevel,
+            riskScore: decision.risk?.riskScore,
+            riskReasons: decision.risk?.riskReasons,
+          });
+          store.insertActivityEvent(targetConv.conversationId, card.project.id, 'audit', {
+            autoDeepDispatch: true,
+            auditId: latestAudit.id,
+            verdict: latestAudit.verdict,
+            riskLevel: decision.risk?.riskLevel ?? latestAudit.riskLevel ?? 'high',
+            riskScore: decision.risk?.riskScore ?? latestAudit.riskScore ?? 0,
+          });
+        }
         inFlightLlmAudits.set(targetConv.conversationId, card.project.id);
 
         const promptText = buildAuditorReviewPrompt({
@@ -306,7 +390,7 @@ export function createSuperAgentServer(
         const task = (async () => {
           try {
             if (isClosed) return;
-            await sendSuperAgentMessage(
+            const sendRes = await sendSuperAgentMessage(
               store,
               paths,
               {
@@ -324,7 +408,20 @@ export function createSuperAgentServer(
                 masterConversationId: currentSettings.masterConversationId,
               },
             );
+            if (latestAudit) {
+              if (sendRes.delivered && sendRes.conversationId) {
+                store.updateAuditDeepState(latestAudit.id, {
+                  deepStatus: 'running',
+                  auditorConversationId: sendRes.conversationId,
+                });
+              } else if (!sendRes.delivered) {
+                store.updateAuditDeepState(latestAudit.id, { deepStatus: 'failed' });
+              }
+            }
           } catch (err) {
+            if (latestAudit) {
+              store.updateAuditDeepState(latestAudit.id, { deepStatus: 'failed' });
+            }
             if (!isClosed) {
               process.stderr.write(
                 `[superagent-deck] auto LLM audit failed: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -340,6 +437,108 @@ export function createSuperAgentServer(
     }
     return null;
   };
+
+  // 组装事件桥运行态摘要供 Deck 视图与状态接口共享
+  const getRuntimeBridgeStatus = (currentSettings: DeckUserSettings): DeckBridgeStatus =>
+    buildBridgeStatusSummary(store, currentSettings, {
+      leaseHeld: watcherLoop?.isLeaseHeld() ?? false,
+      lastError: watcherLoop?.getLastError() ?? null,
+    });
+
+  // 把人工/主控拍板决策写入 Outbox 并尝试立即投递给原 Worker；忙态自动留队待空闲补发
+  const enqueueAndAttemptWorkerDecision = async (input: {
+    readonly targetConversationId: string;
+    readonly ticketId: string | null;
+    readonly decision: string;
+    readonly note: string;
+    readonly question?: string;
+    readonly dedupeKey: string;
+  }): Promise<Record<string, unknown> | null> => {
+    const convId = input.targetConversationId.trim();
+    if (!convId) return null;
+    const isAuditorConv = store
+      .listActivityEvents({ conversationId: convId, limit: 10 })
+      .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
+    if (isAuditorConv) return null;
+
+    const projName =
+      (input.ticketId ? store.getTicket(input.ticketId)?.projectName : null) ??
+      (() => {
+        const summary = getConversationSummary(paths.summariesDbPath, convId);
+        if (!summary?.projectId || summary.projectId === 'outside-of-project') return null;
+        return loadProjects(paths.projectsDir).find((p) => p.id === summary.projectId)?.name ?? null;
+      })() ??
+      '受管项目';
+    const actionLabelMap: Readonly<Record<string, string>> = {
+      approve: '通过/放行',
+      resolve: '已拍板继续',
+      requeue: '重新排队执行',
+      reject: '退回修改',
+      resume: '恢复执行',
+      stop: '停止任务',
+    };
+    const payloadText = [
+      `[SuperAgent Deck 用户/主控决策回传 · ${projName}]`,
+      ...(input.ticketId ? [`- 工单：${input.ticketId}`] : []),
+      `- 决策动作：${actionLabelMap[input.decision] ?? input.decision}`,
+      ...(input.question ? [`- 原请示问题：${input.question}`] : []),
+      `- 批复指令：${input.note}`,
+      input.decision === 'stop'
+        ? '请立即停止当前实现收尾，不要继续修改代码。'
+        : '请按上述批复继续执行，并按需调用 worker_report 上报最新进展。',
+    ].join('\n');
+
+    const { record: delivery, inserted } = store.enqueueBridgeDelivery({
+      dedupeKey: input.dedupeKey,
+      direction: 'to_worker',
+      targetConversationId: convId,
+      sourceTicketId: input.ticketId,
+      sourceConversationId: null,
+      triggerType: 'attention_resolved',
+      payloadText,
+      payloadPreview: `${projName} 决策[${actionLabelMap[input.decision] ?? input.decision}]：${input.note}`,
+    });
+    if (!inserted && delivery.status === 'sent') {
+      return null;
+    }
+
+    const currentSettings = loadDeckSettings(paths);
+    const outcome = await attemptSingleBridgeDelivery(
+      {
+        store,
+        paths,
+        settings: currentSettings,
+        env,
+        fetchImpl: options.fetchImpl,
+      },
+      delivery,
+    );
+    return {
+      targetConversationId: outcome.delivery.targetConversationId,
+      deliveryId: outcome.delivery.id,
+      queued: !outcome.delivered && outcome.delivery.status === 'pending',
+      mode: outcome.mode,
+      delivered: outcome.delivered,
+      ...(outcome.targetBusy ? { targetBusy: true, targetRunState: outcome.targetRunState } : {}),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    };
+  };
+
+  // 仅在独立 stdio 服务（或显式启用）时拉起无头事件桥定时巡检，脱离 UI 2s 轮询
+  if (options.enableBackgroundWatcher === true) {
+    watcherLoop = createWatcherLoop({
+      getStore: () => store,
+      paths,
+      env,
+      fetchImpl: options.fetchImpl,
+      pollIntervalMs: options.watcherPollIntervalMs,
+      getActiveAuditProjectIds: () => new Set(inFlightLlmAudits.values()),
+      onLiveState: (live, currentSettings, lsEndpoint, nowMs) => {
+        maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint, nowMs);
+        maybeCleanupAuditorConversations(currentSettings, lsEndpoint, nowMs);
+      },
+    });
+  }
 
   const mcpServer = new McpServer(
     { name: 'superagent-deck', version: '0.1.0' },
@@ -419,6 +618,8 @@ export function createSuperAgentServer(
         lsEndpoint,
         settings: currentSettings,
         availableModels,
+        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
+        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
       });
       const text = clampToolText(
         [
@@ -475,6 +676,8 @@ export function createSuperAgentServer(
         lsEndpoint,
         settings: currentSettings,
         availableModels,
+        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
+        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
       });
       const limit = args.limit ?? 5;
       const filter = args.filter ?? 'all';
@@ -678,6 +881,22 @@ export function createSuperAgentServer(
           .string()
           .optional()
           .describe('1-2 句概括需求对齐程度与是否有漏做项'),
+        auditorConversationId: z
+          .string()
+          .optional()
+          .describe('可选执行本次二审的独立审核会话 ID'),
+        findings: z
+          .array(
+            z.object({
+              severity: z.enum(['high', 'medium', 'low']),
+              title: z.string(),
+              filePath: z.string().optional(),
+              evidence: z.string(),
+              recommendation: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe('可选结构化审核发现清单'),
         notes: z.string().optional().describe('审核补充说明'),
         notifyMaster: z
           .boolean()
@@ -706,7 +925,19 @@ export function createSuperAgentServer(
         };
       }
 
-      const evidence = extractAuditEvidence(convId, getTranscriptPath(paths.brainDir, convId));
+      const targetAsg = store.getAssignmentByConversation(convId);
+      const extractOpts =
+        targetAsg &&
+        (!ticketId || targetAsg.ticketId === ticketId) &&
+        typeof targetAsg.startStepIndex === 'number'
+          ? { sinceStepIndex: targetAsg.startStepIndex }
+          : {};
+      const evidence = extractAuditEvidence(
+        convId,
+        getTranscriptPath(paths.brainDir, convId),
+        extractOpts,
+      );
+      const risk = evaluateAuditRisk(evidence, { ticketId });
       const saveAudit = args.saveAudit ?? true;
       const hasLlmVerdict = Boolean(
         args.verdict || args.recommendation || args.requirementSummary?.trim(),
@@ -748,17 +979,48 @@ export function createSuperAgentServer(
               : `已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件`);
         }
 
+        const runningStub = store
+          .listAuditsByConversation(convId, 5)
+          .find((a) => a.auditorConversationId || a.deepStatus === 'running');
+        const resolvedAuditorConvId =
+          args.auditorConversationId?.trim() ||
+          runningStub?.auditorConversationId ||
+          store
+            .listActivityEvents({ limit: 30 })
+            .find(
+              (e) =>
+                e.eventType === 'chat' &&
+                e.payload.role === 'auditor' &&
+                e.payload.targetConversationId === convId,
+            )?.conversationId ||
+          null;
+        if (hasLlmVerdict) {
+          store.completeRunningAuditsForConversation(convId, resolvedAuditorConvId);
+        }
+
         auditRecord = store.insertAudit({
           ticketId,
           conversationId: convId,
           verdict: finalVerdict,
           evidence,
           notes,
+          auditTier: hasLlmVerdict ? 'deep_ai' : 'manual_rule',
+          deepStatus: hasLlmVerdict ? 'completed' : 'none',
+          recommendation: args.recommendation ?? null,
+          requirementSummary: args.requirementSummary?.trim() || null,
+          auditorConversationId: resolvedAuditorConvId,
+          riskLevel: risk.riskLevel,
+          riskScore: risk.riskScore,
+          riskReasons: risk.riskReasons,
+          findings: (args.findings ?? []) as AuditFinding[],
         });
         store.insertActivityEvent(convId, targetProjectId, 'audit', {
           auditId: auditRecord.id,
           verdict: auditRecord.verdict,
           notes: auditRecord.notes,
+          auditTier: auditRecord.auditTier,
+          riskLevel: risk.riskLevel,
+          riskScore: risk.riskScore,
           ...(args.recommendation ? { recommendation: args.recommendation } : {}),
           ...(args.requirementSummary?.trim()
             ? { requirementSummary: args.requirementSummary.trim() }
@@ -766,20 +1028,9 @@ export function createSuperAgentServer(
         });
 
         const shouldNotifyMaster = args.notifyMaster ?? hasLlmVerdict;
-        if (shouldNotifyMaster) {
+        if (shouldNotifyMaster && auditRecord) {
           const currentSettings = loadDeckSettings(paths);
-          const fallbackMaster =
-            currentSettings.masterConversationId?.trim() ||
-            store
-              .listActivityEvents({ limit: 40 })
-              .find(
-                (e) =>
-                  e.eventType === 'chat' &&
-                  e.conversationId &&
-                  e.payload.role !== 'auditor' &&
-                  (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
-              )?.conversationId ||
-            null;
+          const fallbackMaster = resolveMasterConversationId(store, currentSettings);
           if (fallbackMaster && fallbackMaster !== convId) {
             const loadedProjects = loadProjects(paths.projectsDir);
             const projName =
@@ -805,28 +1056,35 @@ export function createSuperAgentServer(
               `请主控结合上述独立二审结论决定是放行确认、退回重改，还是提炼要点请用户拍板。`,
             ].join('\n');
 
-            const sendRes = await sendSuperAgentMessage(
-              store,
-              paths,
+            // 先入 Outbox 持久化再尝试即时投递：主控正忙时保留为 pending，待空闲自动补发
+            const { record: delivery } = store.enqueueBridgeDelivery({
+              dedupeKey: `audit_master:${auditRecord.id}`,
+              direction: 'to_commander',
+              targetConversationId: fallbackMaster,
+              sourceTicketId: ticketId,
+              sourceConversationId: convId,
+              triggerType: 'audit_master_report',
+              payloadText: briefing,
+              payloadPreview: `${projName} 二审[${finalVerdict}]：${rawCustomNotes || notes}`,
+            });
+            const outcome = await attemptSingleBridgeDelivery(
               {
-                conversationId: fallbackMaster,
-                projectId: targetProjectId ?? undefined,
-                message: briefing,
-              },
-              {
+                store,
+                paths,
+                settings: currentSettings,
                 env,
                 fetchImpl: options.fetchImpl,
-                defaultModels: currentSettings.models,
-                masterConversationId: fallbackMaster,
-                skipFollowUpContext: true,
               },
+              delivery,
             );
             masterDelivery = {
               masterConversationId: fallbackMaster,
-              mode: sendRes.mode,
-              delivered: sendRes.delivered,
-              ...(sendRes.targetBusy ? { targetBusy: true, targetRunState: sendRes.targetRunState } : {}),
-              ...(sendRes.error ? { error: sendRes.error } : {}),
+              deliveryId: outcome.delivery.id,
+              queued: !outcome.delivered && outcome.delivery.status === 'pending',
+              mode: outcome.mode,
+              delivered: outcome.delivered,
+              ...(outcome.targetBusy ? { targetBusy: true, targetRunState: outcome.targetRunState } : {}),
+              ...(outcome.error ? { error: outcome.error } : {}),
             };
           }
         }
@@ -866,6 +1124,10 @@ export function createSuperAgentServer(
           .enum(['approve', 'reject', 'resolve', 'dismiss', 'requeue', 'ack'])
           .describe('决策动作（approve/ack/resolve/dismiss 均会清除已完成对话的待确认高亮）'),
         note: z.string().optional().describe('决策说明或指令备注'),
+        notifyWorker: z
+          .boolean()
+          .optional()
+          .describe('决策后是否自动把批复回推给原 Worker 对话（默认按事件桥策略对 pending 拍板回推）'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
@@ -889,6 +1151,7 @@ export function createSuperAgentServer(
             null)
           : null;
 
+      const wasAttentionPending = attention?.status === 'pending';
       const resolvedAttention = attention
         ? store.resolveAttention(
             attention.id,
@@ -983,10 +1246,46 @@ export function createSuperAgentServer(
         },
       );
 
+      let workerDelivery: Record<string, unknown> | null = null;
+      const bridgePolicy = loadWatcherPolicy(store);
+      const isWorkerActionableDecision =
+        args.decision === 'resolve' ||
+        args.decision === 'approve' ||
+        args.decision === 'requeue' ||
+        args.decision === 'reject';
+      const shouldNotifyWorker =
+        args.notifyWorker === true ||
+        (args.notifyWorker !== false &&
+          bridgePolicy.notifyWorkerOnResolve &&
+          wasAttentionPending &&
+          resolvedAttention !== null &&
+          isWorkerActionableDecision);
+      if (shouldNotifyWorker) {
+        const targetWorkerConv =
+          resolvedAttention?.conversationId ||
+          attention?.conversationId ||
+          inputConvId ||
+          (targetTicketId ? store.listAssignmentsByTicket(targetTicketId)[0]?.conversationId : undefined) ||
+          null;
+        if (targetWorkerConv) {
+          workerDelivery = await enqueueAndAttemptWorkerDecision({
+            targetConversationId: targetWorkerConv,
+            ticketId: targetTicketId,
+            decision: args.decision,
+            note,
+            question: resolvedAttention?.question ?? attention?.question,
+            dedupeKey: resolvedAttention
+              ? `att_res:${resolvedAttention.id}`
+              : `att_res:manual:${targetWorkerConv}:${++decisionSeq}`,
+          });
+        }
+      }
+
       const payload = {
         attention: resolvedAttention,
         ticket: updatedTicket,
         acknowledgedConversations,
+        ...(workerDelivery ? { workerDelivery } : {}),
       };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
@@ -1155,6 +1454,7 @@ export function createSuperAgentServer(
         settings: currentSettings,
         availableModels,
         activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
+        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
       });
       const triggeredProjId = maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint);
       maybeCleanupAuditorConversations(currentSettings, lsEndpoint);
@@ -1252,17 +1552,37 @@ export function createSuperAgentServer(
             content: [{ type: 'text', text: '无可重抽证据的对话 ID' }],
           };
         }
-        const evidence = extractAuditEvidence(convId, getTranscriptPath(paths.brainDir, convId));
+        const reauditAsg = store.getAssignmentByConversation(convId);
+        const reauditExtractOpts =
+          reauditAsg &&
+          (!ticket || reauditAsg.ticketId === ticket.id) &&
+          typeof reauditAsg.startStepIndex === 'number'
+            ? { sinceStepIndex: reauditAsg.startStepIndex }
+            : {};
+        const evidence = extractAuditEvidence(
+          convId,
+          getTranscriptPath(paths.brainDir, convId),
+          reauditExtractOpts,
+        );
+        const risk = evaluateAuditRisk(evidence, { ticketId: ticket?.id ?? null });
         const audit = store.insertAudit({
           ticketId: ticket?.id ?? null,
           conversationId: convId,
           verdict: evidence.suggestedVerdict,
           evidence,
           notes: args.note?.trim() || '看板触发重新抽证',
+          auditTier: 'manual_rule',
+          deepStatus: 'none',
+          riskLevel: risk.riskLevel,
+          riskScore: risk.riskScore,
+          riskReasons: risk.riskReasons,
         });
         store.insertActivityEvent(convId, ticket?.projectId ?? null, 'audit', {
           auditId: audit.id,
           verdict: audit.verdict,
+          auditTier: 'manual_rule',
+          riskLevel: risk.riskLevel,
+          riskScore: risk.riskScore,
           notes: audit.notes,
         });
         return {
@@ -1302,6 +1622,7 @@ export function createSuperAgentServer(
         };
       }
 
+      let workerDelivery: Record<string, unknown> | null = null;
       if (action === 'pin' || action === 'unpin') {
         ticket = store.setTicketPinned(ticket.id, action === 'pin');
       } else {
@@ -1309,15 +1630,47 @@ export function createSuperAgentServer(
         if (nextStage) {
           ticket = store.updateTicketStage(ticket.id, nextStage);
         }
+        const newlyResolvedAttentions: AttentionRecord[] = [];
         if (args.attentionId) {
-          store.resolveAttention(
+          const prevAtt = store.getAttention(args.attentionId);
+          const resolvedAtt = store.resolveAttention(
             args.attentionId,
             action === 'stop' || action === 'drop' ? 'dismissed' : 'resolved',
             args.note?.trim() || action,
           );
+          if (prevAtt?.status === 'pending' && resolvedAtt) {
+            newlyResolvedAttentions.push(resolvedAtt);
+          }
         } else if (action === 'approve') {
           for (const att of store.listAttentions({ ticketId: ticket!.id, status: 'pending' })) {
-            store.resolveAttention(att.id, 'resolved', args.note?.trim() || 'approve');
+            const resolvedAtt = store.resolveAttention(
+              att.id,
+              'resolved',
+              args.note?.trim() || 'approve',
+            );
+            if (resolvedAtt) newlyResolvedAttentions.push(resolvedAtt);
+          }
+        }
+        if (
+          newlyResolvedAttentions.length > 0 &&
+          (action === 'resume' || action === 'approve' || action === 'requeue' || action === 'stop') &&
+          loadWatcherPolicy(store).notifyWorkerOnResolve
+        ) {
+          const primaryAtt = newlyResolvedAttentions[0]!;
+          const targetWorkerConv =
+            primaryAtt.conversationId ||
+            args.conversationId?.trim() ||
+            store.listAssignmentsByTicket(ticket!.id)[0]?.conversationId ||
+            null;
+          if (targetWorkerConv) {
+            workerDelivery = await enqueueAndAttemptWorkerDecision({
+              targetConversationId: targetWorkerConv,
+              ticketId: ticket!.id,
+              decision: action,
+              note: args.note?.trim() || action,
+              question: primaryAtt.question,
+              dedupeKey: `att_res:${primaryAtt.id}`,
+            });
           }
         }
         if (action === 'approve' || action === 'stop' || action === 'drop') {
@@ -1345,7 +1698,10 @@ export function createSuperAgentServer(
 
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { ticket } as unknown as Record<string, unknown>,
+        structuredContent: {
+          ticket,
+          ...(workerDelivery ? { workerDelivery } : {}),
+        } as unknown as Record<string, unknown>,
       };
     },
   );
@@ -1484,8 +1840,21 @@ export function createSuperAgentServer(
         projectId: args.projectId,
         budgetChars: args.budgetChars ?? 1800,
       });
+      const routeSuggestions =
+        args.query?.trim() || args.projectId?.trim()
+          ? routeQueryAcrossProjects(store, paths, args.query?.trim() ?? '', {
+              explicitProjectId: args.projectId?.trim() ?? null,
+              limit: 3,
+            })
+          : undefined;
       const stats = store.getMemoryStats();
-      const payload = { stats, memories, sessions, contextBlock };
+      const payload = {
+        stats,
+        memories,
+        sessions,
+        contextBlock,
+        ...(routeSuggestions ? { routeSuggestions } : {}),
+      };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -1725,7 +2094,22 @@ export function createSuperAgentServer(
         autoLlmAudit: z
           .boolean()
           .optional()
-          .describe('是否对复杂/易错/高风险已完成任务自动触发独立 LLM 二审（默认 true）'),
+          .describe('兼容开关：是否开启自动二审（为 false 等效 autoAuditPolicy="off"）'),
+        autoAuditPolicy: z
+          .enum(['risk_based', 'off', 'all_code_changes'])
+          .optional()
+          .describe('自动二审策略：risk_based（推荐默认按风险按需）/ all_code_changes / off'),
+        maxAutoAuditsPerHour: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('每小时自动触发独立 LLM 二审的最大次数配额（默认 8）'),
+        watcherEnabled: z
+          .boolean()
+          .optional()
+          .describe('是否开启后台事件桥与自动唤醒（默认 true）'),
         auditorCleanupPolicy: z
           .enum(['archive_then_delete', 'archive_only', 'off'])
           .optional()
@@ -1770,6 +2154,9 @@ export function createSuperAgentServer(
           memoryStorageDir?: string | null;
           masterConversationId?: string | null;
           autoLlmAudit?: boolean;
+          autoAuditPolicy?: AutoAuditPolicy;
+          maxAutoAuditsPerHour?: number;
+          watcherEnabled?: boolean;
           auditorCleanupPolicy?: AuditorCleanupPolicy;
           models?: { superagent?: string; worker?: string; auditor?: string };
         } = {};
@@ -1787,6 +2174,15 @@ export function createSuperAgentServer(
         if (typeof args.autoLlmAudit === 'boolean') {
           consentPatch.autoLlmAudit = args.autoLlmAudit;
         }
+        if (args.autoAuditPolicy !== undefined) {
+          consentPatch.autoAuditPolicy = args.autoAuditPolicy;
+        }
+        if (typeof args.maxAutoAuditsPerHour === 'number') {
+          consentPatch.maxAutoAuditsPerHour = args.maxAutoAuditsPerHour;
+        }
+        if (typeof args.watcherEnabled === 'boolean') {
+          consentPatch.watcherEnabled = args.watcherEnabled;
+        }
         if (args.auditorCleanupPolicy !== undefined) {
           consentPatch.auditorCleanupPolicy = args.auditorCleanupPolicy;
         }
@@ -1798,7 +2194,16 @@ export function createSuperAgentServer(
         const migration = migrateLedgerDbIfNeeded(
           prevSettings.activeDbPath,
           nextSettings.activeDbPath,
-          () => store.close(),
+          () => {
+            if (watcherLoop) {
+              try {
+                store.releaseWatcherLease(watcherLoop.instanceId);
+              } catch {
+                // 忽略切库前释放旧租约的瞬时异常
+              }
+            }
+            store.close();
+          },
         );
         if (
           migration.migrated ||
@@ -1842,7 +2247,118 @@ export function createSuperAgentServer(
     },
   );
 
-  // 19. ui_get_conversation_thread — 纯前端读取多轮对话上下文与派单关联链路（visibility: ["app"]）
+  // 19. ui_bridge_control — 事件桥启停、护栏策略与 Outbox 投递控制（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_bridge_control',
+    {
+      title: '后台事件桥与消息队列控制',
+      description: 'App-only 后台事件桥启停、策略调整、投递列表查看与立即补发/重试接口',
+      inputSchema: {
+        action: z.enum(['status', 'set_enabled', 'update_policy', 'retry', 'flush', 'list_deliveries']),
+        enabled: z.boolean().optional().describe('action=set_enabled 时的目标开关状态'),
+        policy: z
+          .object({
+            notifyWorkerOnResolve: z.boolean().optional(),
+            wakeOnAttention: z.boolean().optional(),
+            wakeOnStalled: z.boolean().optional(),
+            wakeOnAuditHighRisk: z.boolean().optional(),
+            wakeOnWorkerReady: z.boolean().optional(),
+            wakeOnReportOverdue: z.boolean().optional(),
+            coalesceWindowSec: z.number().int().min(0).max(300).optional(),
+            cooldownSec: z.number().int().min(0).max(600).optional(),
+            maxWakeupsPerHour: z.number().int().min(1).max(200).optional(),
+            pollIntervalSec: z.number().int().min(2).max(120).optional(),
+          })
+          .optional()
+          .describe('action=update_policy 时的策略补丁'),
+        deliveryId: z.string().optional().describe('action=retry 时的 Outbox 记录 ID'),
+        limit: z.number().int().min(1).max(200).optional().describe('返回投递记录条数上限'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        let currentSettings = loadDeckSettings(paths);
+        let policy: WatcherPolicy = loadWatcherPolicy(store);
+        let flushResult: Awaited<ReturnType<typeof flushPendingBridgeDeliveries>> | null = null;
+        let retryOutcome: Awaited<ReturnType<typeof attemptSingleBridgeDelivery>> | null = null;
+
+        if (args.action === 'set_enabled' && typeof args.enabled === 'boolean') {
+          currentSettings = saveDeckSettings(paths, { watcherEnabled: args.enabled });
+        } else if (args.action === 'update_policy' && args.policy) {
+          policy = saveWatcherPolicy(store, args.policy);
+        } else if (args.action === 'flush') {
+          flushResult = await flushPendingBridgeDeliveries(
+            {
+              store,
+              paths,
+              settings: currentSettings,
+              env,
+              fetchImpl: options.fetchImpl,
+            },
+            { force: true, ignoreSchedule: true, ignoreLimits: true },
+          );
+        } else if (args.action === 'retry') {
+          const targetId = args.deliveryId?.trim();
+          if (!targetId) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: 'action=retry 必须提供 deliveryId' }],
+            };
+          }
+          const existing = store.getBridgeDelivery(targetId);
+          if (!existing) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: `未找到 Outbox 投递记录: ${targetId}` }],
+            };
+          }
+          const resetRecord =
+            store.updateBridgeDeliveryStatus(targetId, {
+              status: 'pending',
+              nextRetryAt: null,
+              lastError: null,
+            }) ?? existing;
+          retryOutcome = await attemptSingleBridgeDelivery(
+            {
+              store,
+              paths,
+              settings: currentSettings,
+              env,
+              fetchImpl: options.fetchImpl,
+            },
+            resetRecord,
+          );
+        }
+
+        const deliveries = store.listBridgeDeliveries({
+          limit: args.limit ?? (args.action === 'list_deliveries' ? 50 : 20),
+        });
+        const bridgeStatus = getRuntimeBridgeStatus(currentSettings);
+        const payload = {
+          bridgeStatus,
+          policy,
+          deliveries,
+          ...(flushResult ? { flushResult } : {}),
+          ...(retryOutcome ? { retryOutcome } : {}),
+        };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_bridge_control 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
+  // 20. ui_get_conversation_thread — 纯前端读取多轮对话上下文与派单关联链路（visibility: ["app"]）
   mcpServer.registerTool(
     'ui_get_conversation_thread',
     {
@@ -1883,6 +2399,42 @@ export function createSuperAgentServer(
     },
   );
 
+  // 21. ui_route_preview — 前端防抖预览确定性多信号项目路由评分（visibility: ["app"]，零 Token）
+  mcpServer.registerTool(
+    'ui_route_preview',
+    {
+      title: '多信号路由实时预览',
+      description: 'App-only 零 Token 确定性多信号路由器预览，识别草稿提及的目标项目、歧义与安全空闲会话',
+      inputSchema: {
+        query: z.string().describe('用户输入的自由对话或派单草稿'),
+        projectId: z.string().optional().describe('可选显式选定项目 ID'),
+        limit: z.number().int().min(1).max(5).optional().describe('返回 Top N 候选项目，默认 3'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const route = routeQueryAcrossProjects(store, paths, args.query ?? '', {
+          explicitProjectId: args.projectId?.trim() || null,
+          limit: args.limit ?? 3,
+        });
+        const payload = { route };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_route_preview 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
   return {
     mcpServer,
     get store() {
@@ -1891,6 +2443,7 @@ export function createSuperAgentServer(
     paths,
     async close(): Promise<void> {
       isClosed = true;
+      watcherLoop?.stop();
       try {
         await mcpServer.close();
       } finally {
@@ -1903,7 +2456,7 @@ export function createSuperAgentServer(
 
 // 仅作为命令行主入口运行时启动 stdio 传输（穿透 Windows Junction / Symlink）
 if (isDirectEntryModule(import.meta.url)) {
-  const instance = createSuperAgentServer();
+  const instance = createSuperAgentServer({ enableBackgroundWatcher: true });
   const transport = new StdioServerTransport();
 
   const shutdown = async () => {

@@ -39,6 +39,7 @@ import type {
   ConversationSummary,
   ConversationThreadPayload,
   ConversationThreadSummary,
+  DeckBridgeStatus,
   DeckLiveState,
   DeckUserSettings,
   LiveActionSnapshot,
@@ -60,6 +61,7 @@ export interface LiveStateOptions {
   readonly settings?: DeckUserSettings;
   readonly availableModels?: readonly ModelOption[];
   readonly activeAuditProjectIds?: ReadonlySet<string>;
+  readonly bridgeStatus?: DeckBridgeStatus;
 }
 
 export interface TicketDetailQuery {
@@ -433,7 +435,7 @@ export function buildLiveState(
   );
   const superAgentMainConvIds = new Set(superAgentThreads.map((t) => t.conversationId));
 
-  // 识别所有独立二审 LLM 对话并追踪当前正在二审中的目标业务项目，确保审核会话彻底隔离在 outside-of-project
+  // 优先依据结构化 audits.deep_status 与 activity_events 识别在途及已隔离的独立二审会话（热重启后不丢失）
   const convSummaryById = new Map<string, ConversationSummary>();
   for (const c of recentConvs) convSummaryById.set(c.conversationId, c);
   for (const c of activeConvs) convSummaryById.set(c.conversationId, c);
@@ -442,7 +444,8 @@ export function buildLiveState(
   for (const ev of allRecentEvents) {
     if (ev.eventType !== 'audit' || !ev.projectId) continue;
     const notes = typeof ev.payload.notes === 'string' ? ev.payload.notes : '';
-    if (!notes.startsWith('[独立二审')) continue;
+    const isDeepEvent = ev.payload.auditTier === 'deep_ai' || notes.startsWith('[独立二审');
+    if (!isDeepEvent) continue;
     const evMs = Date.parse(ev.createdAt) || 0;
     const prev = llmAuditMaxMsByProj.get(ev.projectId) ?? 0;
     if (evMs > prev) llmAuditMaxMsByProj.set(ev.projectId, evMs);
@@ -450,6 +453,35 @@ export function buildLiveState(
 
   const auditorConvIds = new Set<string>();
   const auditingProjectIds = new Set<string>(opts.activeAuditProjectIds ?? []);
+  for (const aud of store.listAuditsByDeepStatus(['running', 'queued'], 50)) {
+    if (aud.auditorConversationId) {
+      auditorConvIds.add(aud.auditorConversationId);
+    }
+    const projId =
+      (aud.ticketId ? store.getTicket(aud.ticketId)?.projectId : null) ??
+      convSummaryById.get(aud.conversationId)?.projectId ??
+      getConversationSummary(paths.summariesDbPath, aud.conversationId)?.projectId ??
+      null;
+    if (!projId || projId === outsideProject.id) continue;
+
+    if (aud.auditorConversationId) {
+      const existingAuditor = convSummaryById.get(aud.auditorConversationId);
+      if (activeConvIdSet.has(aud.auditorConversationId)) {
+        auditingProjectIds.add(projId);
+      } else if (!existingAuditor) {
+        const audMs = Date.parse(aud.auditedAt) || 0;
+        if (audMs > 0 && nowMs - audMs < 10 * 60_000) {
+          auditingProjectIds.add(projId);
+        }
+      }
+    } else {
+      const audMs = Date.parse(aud.auditedAt) || 0;
+      if (audMs > 0 && nowMs - audMs < 90_000) {
+        auditingProjectIds.add(projId);
+      }
+    }
+  }
+
   for (const ev of allRecentEvents) {
     if (ev.eventType !== 'chat' || ev.payload.role !== 'auditor' || !ev.conversationId) continue;
     auditorConvIds.add(ev.conversationId);
@@ -814,6 +846,7 @@ export function buildLiveState(
     memoryStats: store.getMemoryStats(),
     ...(opts.settings ? { settings: opts.settings } : {}),
     ...(opts.availableModels ? { availableModels: opts.availableModels } : {}),
+    ...(opts.bridgeStatus ? { bridgeStatus: opts.bridgeStatus } : {}),
     attentionQueue: pendingAttentions,
     projects: cards,
     recentEvents: store.listActivityEvents({ limit: 30 }),
@@ -913,11 +946,20 @@ export function buildTicketDetail(
     if (snap) liveSnapshots.push(snap);
   }
 
+  const primaryAsg = primaryConvId
+    ? assignments.find((a) => a.conversationId === primaryConvId) ?? null
+    : null;
+  const detailExtractOpts =
+    primaryAsg && typeof primaryAsg.startStepIndex === 'number'
+      ? { sinceStepIndex: primaryAsg.startStepIndex }
+      : !ticket
+        ? { latestTurnOnly: true }
+        : {};
   const evidence: AuditEvidence | null = primaryConvId
     ? extractAuditEvidence(
         primaryConvId,
         getTranscriptPath(paths.brainDir, primaryConvId),
-        !ticket ? { latestTurnOnly: true } : {},
+        detailExtractOpts,
       )
     : null;
 

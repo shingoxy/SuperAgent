@@ -27,6 +27,55 @@ export type AuditVerdict =
   | 'contradiction'
   | 'failed';
 
+export type AuditTier = 'rule_auto' | 'manual_rule' | 'deep_ai';
+
+export type DeepAuditStatus = 'none' | 'queued' | 'running' | 'completed' | 'failed';
+
+export type AuditRecommendation = 'approve' | 'revise' | 'needs_human';
+
+export type AuditRiskLevel = 'none' | 'low' | 'medium' | 'high';
+
+export type AutoAuditPolicy = 'risk_based' | 'off' | 'all_code_changes';
+
+export type RouteConfidence = 'high' | 'medium' | 'ambiguous' | 'none';
+
+export interface AuditFinding {
+  readonly severity: 'high' | 'medium' | 'low';
+  readonly title: string;
+  readonly filePath?: string;
+  readonly evidence: string;
+  readonly recommendation?: string;
+}
+
+export interface AuditRiskAssessment {
+  readonly riskLevel: AuditRiskLevel;
+  readonly riskScore: number;
+  readonly riskReasons: readonly string[];
+  readonly shouldAutoDeepAudit: boolean;
+  readonly substantiveFiles: readonly string[];
+  readonly moduleDirs: readonly string[];
+}
+
+export interface RouteCandidate {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly score: number;
+  readonly reasons: readonly string[];
+  readonly activeConversationIds: readonly string[];
+  readonly idleConversationIds: readonly string[];
+  readonly runningCount: number;
+  readonly openTicketCount: number;
+  readonly safeIdleConversationId: string | null;
+}
+
+export interface RoutePlanResult {
+  readonly query: string;
+  readonly confidence: RouteConfidence;
+  readonly ambiguityReason: string | null;
+  readonly safeIdleConversationId: string | null;
+  readonly candidates: readonly RouteCandidate[];
+}
+
 export type ActivityEventType =
   | 'session_start'
   | 'stop'
@@ -108,6 +157,9 @@ export interface DeckUserSettings {
   readonly defaultDbPath: string;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly autoAuditPolicy?: AutoAuditPolicy;
+  readonly maxAutoAuditsPerHour?: number;
+  readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models: RoleModelSettings;
 }
@@ -293,6 +345,7 @@ export interface AssignmentRecord {
   readonly conversationId: string;
   readonly projectId: string;
   readonly status: AssignmentStatus;
+  readonly startStepIndex?: number | null;
   readonly startedAt: string;
   readonly endedAt: string | null;
   readonly lastHeartbeatAt: string | null;
@@ -333,6 +386,79 @@ export interface AuditRecord {
   readonly evidence: AuditEvidence;
   readonly notes: string;
   readonly auditedAt: string;
+  readonly auditTier?: AuditTier;
+  readonly deepStatus?: DeepAuditStatus;
+  readonly recommendation?: AuditRecommendation | null;
+  readonly requirementSummary?: string | null;
+  readonly auditorConversationId?: string | null;
+  readonly riskLevel?: AuditRiskLevel;
+  readonly riskScore?: number;
+  readonly riskReasons?: readonly string[];
+  readonly findings?: readonly AuditFinding[];
+}
+
+export type BridgeDirection = 'to_commander' | 'to_worker' | 'to_auditor';
+
+export type BridgeDeliveryStatus = 'pending' | 'sent' | 'skipped' | 'suppressed' | 'failed';
+
+export type BridgeTriggerType =
+  | 'audit_master_report'
+  | 'attention_resolved'
+  | 'worker_attention'
+  | 'worker_stalled'
+  | 'audit_high_risk'
+  | 'worker_ready'
+  | 'report_overdue'
+  | 'deep_audit_dispatch';
+
+export interface BridgeDeliveryRecord {
+  readonly id: string;
+  readonly dedupeKey: string;
+  readonly direction: BridgeDirection;
+  readonly targetConversationId: string;
+  readonly sourceTicketId: string | null;
+  readonly sourceConversationId: string | null;
+  readonly triggerType: BridgeTriggerType;
+  readonly payloadText: string;
+  readonly payloadPreview: string;
+  readonly status: BridgeDeliveryStatus;
+  readonly attemptCount: number;
+  readonly nextRetryAt: string | null;
+  readonly lastError: string | null;
+  readonly createdAt: string;
+  readonly sentAt: string | null;
+}
+
+export interface WatcherPolicy {
+  readonly notifyWorkerOnResolve: boolean;
+  readonly wakeOnAttention: boolean;
+  readonly wakeOnStalled: boolean;
+  readonly wakeOnAuditHighRisk: boolean;
+  readonly wakeOnWorkerReady: boolean;
+  readonly wakeOnReportOverdue: boolean;
+  readonly coalesceWindowSec: number;
+  readonly cooldownSec: number;
+  readonly maxWakeupsPerHour: number;
+  readonly pollIntervalSec: number;
+}
+
+export interface WatcherLease {
+  readonly ownerPid: number;
+  readonly instanceId: string;
+  readonly acquiredAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface DeckBridgeStatus {
+  readonly enabled: boolean;
+  readonly leaseHeld: boolean;
+  readonly masterConversationId: string | null;
+  readonly pendingCount: number;
+  readonly failedCount: number;
+  readonly sentLastHour: number;
+  readonly maxWakeupsPerHour: number;
+  readonly circuitOpen: boolean;
+  readonly lastError: string | null;
 }
 
 export interface ActivityEventRecord {
@@ -537,6 +663,7 @@ export interface DeckLiveState {
   readonly memoryStats?: MemoryStats;
   readonly settings?: DeckUserSettings;
   readonly availableModels?: readonly ModelOption[];
+  readonly bridgeStatus?: DeckBridgeStatus;
   readonly attentionQueue: readonly AttentionRecord[];
   readonly projects: readonly ProjectDeckCard[];
   readonly recentEvents: readonly ActivityEventRecord[];

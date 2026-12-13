@@ -230,7 +230,9 @@ describe('SuperAgent MCP Server', () => {
           'ui_send_message',
           'ui_memory_control',
           'ui_settings_control',
+          'ui_bridge_control',
           'ui_get_conversation_thread',
+          'ui_route_preview',
         ].sort(),
       );
 
@@ -251,7 +253,9 @@ describe('SuperAgent MCP Server', () => {
         'ui_send_message',
         'ui_memory_control',
         'ui_settings_control',
+        'ui_bridge_control',
         'ui_get_conversation_thread',
+        'ui_route_preview',
       ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
@@ -2621,7 +2625,7 @@ describe('SuperAgent MCP Server', () => {
             created_at: codeIso,
             tool_calls: [
               { name: 'edit_file', args: { Path: '"src/app.ts"' } },
-              { name: 'edit_file', args: { Path: '"src/service.ts"' } },
+              { name: 'edit_file', args: { Path: '"src/mcp/service.ts"' } },
               {
                 name: 'run_command',
                 args: { CommandLine: '"pnpm test"', toolSummary: '"Run unit tests"' },
@@ -2901,6 +2905,786 @@ describe('SuperAgent MCP Server', () => {
       expect(result.archivedIds).toEqual(['conv-aud-archive-me']);
       expect(result.deletedIds).toEqual(['conv-aud-old-overflow']);
     } finally {
+      await srv.close();
+    }
+  });
+
+  it('queues busy-master audit reports in bridge_deliveries and delivers via ui_bridge_control', async () => {
+    const fx = createTestFixtureEnv();
+    const runStates = new Map<string, string>([
+      ['conv-master-q', 'RUN_STATE_RUNNING'],
+      ['conv-worker-q', 'RUN_STATE_IDLE'],
+    ]);
+    const sentMessages: Array<{ readonly cascadeId: string; readonly text: string }> = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/product.v1.ConversationService/GetConversation')) {
+        const cid = String(body.conversationId ?? '');
+        return new Response(
+          JSON.stringify({ conversation: { state: { runState: runStates.get(cid) ?? 'RUN_STATE_IDLE' } } }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+        const items = (body.items as Array<{ text?: string }>) ?? [];
+        sentMessages.push({ cascadeId: String(body.cascadeId ?? ''), text: items[0]?.text ?? '' });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41999',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-bridge-test',
+      },
+      fetchImpl,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-bridge-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      await client.callTool({
+        name: 'ui_settings_control',
+        arguments: {
+          action: 'update',
+          masterConversationId: 'conv-master-q',
+        },
+      });
+      const disp = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: 'Outbox 队列测试', prompt: '测试忙态补发' },
+      });
+      const ticketId = (disp.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: ticketId, conversationId: 'conv-worker-q' },
+      });
+      expect(srv.store.getAssignmentByConversation('conv-worker-q')?.startStepIndex).toBe(0);
+
+      // 主控 RUNNING 时二审回传进入 pending 队列，不丢失消息
+      const audRes = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ticketId,
+          conversationId: 'conv-worker-q',
+          verdict: 'pass_offline',
+          recommendation: 'approve',
+          requirementSummary: '所有单测通过',
+          notifyMaster: true,
+        },
+      });
+      const audSc = audRes.structuredContent as {
+        audit: {
+          id: string;
+          auditTier?: string;
+          deepStatus?: string;
+          recommendation?: string;
+        };
+        masterDelivery?: {
+          mode: string;
+          queued?: boolean;
+          deliveryId?: string;
+          delivered: boolean;
+          targetBusy?: boolean;
+        };
+      };
+      expect(audSc.audit.auditTier).toBe('deep_ai');
+      expect(audSc.audit.deepStatus).toBe('completed');
+      expect(audSc.audit.recommendation).toBe('approve');
+      expect(audSc.masterDelivery?.mode).toBe('busy');
+      expect(audSc.masterDelivery?.targetBusy).toBe(true);
+      expect(audSc.masterDelivery?.queued).toBe(true);
+      expect(audSc.masterDelivery?.delivered).toBe(false);
+      expect(audSc.masterDelivery?.deliveryId).toBeTruthy();
+      expect(sentMessages).toHaveLength(0);
+
+      const liveBusy = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const liveBridge = (
+        liveBusy.structuredContent as { bridgeStatus?: { pendingCount: number } }
+      ).bridgeStatus;
+      expect(liveBridge?.pendingCount).toBe(1);
+
+      // 主控转 IDLE 后执行 ui_bridge_control(flush) 自动补发
+      runStates.set('conv-master-q', 'RUN_STATE_IDLE');
+      const flushRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'flush' },
+      });
+      const flushSc = flushRes.structuredContent as {
+        bridgeStatus: { pendingCount: number; sentLastHour: number };
+        flushResult?: { sentCount: number };
+      };
+      expect(flushSc.flushResult?.sentCount).toBe(1);
+      expect(flushSc.bridgeStatus.pendingCount).toBe(0);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]?.cascadeId).toBe('conv-master-q');
+      expect(sentMessages[0]?.text).toContain('[独立审核 Agent 二审回传 · DemoProject]');
+
+      // 策略更新、开关控制与失败记录手动 retry
+      const polRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'update_policy', policy: { maxWakeupsPerHour: 12 } },
+      });
+      expect(
+        (polRes.structuredContent as { policy: { maxWakeupsPerHour: number } }).policy
+          .maxWakeupsPerHour,
+      ).toBe(12);
+
+      const disRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'set_enabled', enabled: false },
+      });
+      expect(
+        (disRes.structuredContent as { bridgeStatus: { enabled: boolean } }).bridgeStatus.enabled,
+      ).toBe(false);
+
+      const failedRow = srv.store.enqueueBridgeDelivery({
+        dedupeKey: 'manual:retry:1',
+        direction: 'to_commander',
+        targetConversationId: 'conv-master-q',
+        sourceConversationId: 'conv-worker-q',
+        triggerType: 'worker_attention',
+        payloadText: '手动重试消息',
+        status: 'failed',
+      }).record;
+      const retryRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'retry', deliveryId: failedRow.id },
+      });
+      expect(
+        (
+          retryRes.structuredContent as {
+            retryOutcome?: { delivered: boolean };
+          }
+        ).retryOutcome?.delivered,
+      ).toBe(true);
+
+      const listRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'list_deliveries', limit: 10 },
+      });
+      expect(
+        (listRes.structuredContent as { deliveries: unknown[] }).deliveries.length,
+      ).toBeGreaterThanOrEqual(2);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('pushes pending attention resolutions back to workers via attention_resolve and ui_ticket_control without waking unmanaged chats', async () => {
+    const fx = createTestFixtureEnv();
+    const runStates = new Map<string, string>([
+      ['conv-w-idle', 'RUN_STATE_IDLE'],
+      ['conv-w-busy', 'RUN_STATE_RUNNING'],
+      ['conv-w-ctrl', 'RUN_STATE_IDLE'],
+      ['conv-unmanaged-done', 'RUN_STATE_IDLE'],
+    ]);
+    const sentMessages: Array<{ readonly cascadeId: string; readonly text: string }> = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/product.v1.ConversationService/GetConversation')) {
+        const cid = String(body.conversationId ?? '');
+        return new Response(
+          JSON.stringify({ conversation: { state: { runState: runStates.get(cid) ?? 'RUN_STATE_IDLE' } } }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+        const items = (body.items as Array<{ text?: string }>) ?? [];
+        sentMessages.push({ cascadeId: String(body.cascadeId ?? ''), text: items[0]?.text ?? '' });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41998',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-worker-push',
+      },
+      fetchImpl,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-worker-push-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) attention_resolve 处理 pending 请求 -> idle Worker 立即收到拍板回传
+      const d1 = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: 'Worker 拍板回传', prompt: '执行' },
+      });
+      const t1 = (d1.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: t1, conversationId: 'conv-w-idle' },
+      });
+      const ask1 = await client.callTool({
+        name: 'worker_ask_attention',
+        arguments: { conversationId: 'conv-w-idle', question: '确认采用方案 B？' },
+      });
+      const att1 = (ask1.structuredContent as { attention: { id: string } }).attention.id;
+
+      const res1 = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { attentionId: att1, decision: 'resolve', note: '确认采用方案 B' },
+      });
+      const res1Sc = res1.structuredContent as {
+        workerDelivery?: { targetConversationId: string; delivered: boolean; mode: string };
+      };
+      expect(res1Sc.workerDelivery?.targetConversationId).toBe('conv-w-idle');
+      expect(res1Sc.workerDelivery?.delivered).toBe(true);
+      expect(res1Sc.workerDelivery?.mode).toBe('sent_existing');
+      expect(sentMessages[0]?.cascadeId).toBe('conv-w-idle');
+      expect(sentMessages[0]?.text).toContain('确认采用方案 B');
+
+      // 2) busy Worker 拍板先入队，转 idle 后通过 flush 补发
+      const d2 = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: 'Busy Worker 队列', prompt: '执行' },
+      });
+      const t2 = (d2.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: t2, conversationId: 'conv-w-busy' },
+      });
+      const ask2 = await client.callTool({
+        name: 'worker_ask_attention',
+        arguments: { conversationId: 'conv-w-busy', question: '等待确认' },
+      });
+      const att2 = (ask2.structuredContent as { attention: { id: string } }).attention.id;
+
+      const res2 = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { attentionId: att2, decision: 'resolve', note: '继续执行步骤 2' },
+      });
+      const res2Sc = res2.structuredContent as {
+        workerDelivery?: { queued?: boolean; mode: string; delivered: boolean };
+      };
+      expect(res2Sc.workerDelivery?.mode).toBe('busy');
+      expect(res2Sc.workerDelivery?.queued).toBe(true);
+      expect(res2Sc.workerDelivery?.delivered).toBe(false);
+
+      runStates.set('conv-w-busy', 'RUN_STATE_IDLE');
+      const flushWorker = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'flush' },
+      });
+      expect(
+        (flushWorker.structuredContent as { flushResult?: { sentCount: number } }).flushResult
+          ?.sentCount,
+      ).toBe(1);
+      expect(sentMessages[1]?.cascadeId).toBe('conv-w-busy');
+      expect(sentMessages[1]?.text).toContain('继续执行步骤 2');
+
+      // 3) 无工单已结束会话 approve/ack（没有 pending attention）绝不唤醒原对话
+      const msgCountBeforeAck = sentMessages.length;
+      const unmanagedAck = await client.callTool({
+        name: 'attention_resolve',
+        arguments: {
+          decision: 'approve',
+          projectId: 'proj-1',
+          conversationId: 'conv-unmanaged-done',
+          note: '已知悉',
+        },
+      });
+      expect(
+        (unmanagedAck.structuredContent as { workerDelivery?: unknown }).workerDelivery,
+      ).toBeUndefined();
+      expect(sentMessages).toHaveLength(msgCountBeforeAck);
+
+      // 4) ui_ticket_control(resume) 解决 pending attention 时自动把指令发回 Worker
+      const d3 = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: '看板恢复测试', prompt: '执行' },
+      });
+      const t3 = (d3.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: t3, conversationId: 'conv-w-ctrl' },
+      });
+      const ask3 = await client.callTool({
+        name: 'worker_ask_attention',
+        arguments: { conversationId: 'conv-w-ctrl', question: '看板拍板' },
+      });
+      const att3 = (ask3.structuredContent as { attention: { id: string } }).attention.id;
+
+      const ctrlRes = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: {
+          action: 'resume',
+          ticketId: t3,
+          attentionId: att3,
+          note: '从看板恢复执行',
+        },
+      });
+      expect(
+        (
+          ctrlRes.structuredContent as {
+            workerDelivery?: { targetConversationId: string; delivered: boolean };
+          }
+        ).workerDelivery,
+      ).toMatchObject({
+        targetConversationId: 'conv-w-ctrl',
+        delivered: true,
+      });
+      expect(sentMessages[sentMessages.length - 1]?.text).toContain('从看板恢复执行');
+
+      // 5) ui_settings_control 支持读写 watcherEnabled
+      const setRes = await client.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'update', watcherEnabled: false },
+      });
+      expect(
+        (setRes.structuredContent as { settings: { watcherEnabled?: boolean } }).settings
+          .watcherEnabled,
+      ).toBe(false);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('supports Stage 2 risk_based / all_code_changes / hourly quota, startStepIndex slicing, hot-restart durability & structured findings', async () => {
+    const fx = createTestFixtureEnv();
+    const nowMs = Date.now();
+    const smallIso = new Date(nowMs - 40_000).toISOString();
+    const highIso = new Date(nowMs - 30_000).toISOString();
+    const hotIso = new Date(nowMs - 20_000).toISOString();
+    const createBodies: Array<Record<string, unknown>> = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+        createBodies.push(body);
+        return new Response(
+          JSON.stringify({ conversation: { id: `conv-aud-s2-${createBodies.length}` } }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const makeSrv = () =>
+      createSuperAgentServer({
+        dataDir: fx.dataDir,
+        projectsDir: fx.projectsDir,
+        summariesDbPath: fx.summariesDbPath,
+        brainDir: fx.brainDir,
+        daemonDir: fx.daemonDir,
+        codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41997',
+          ANTIGRAVITY_CSRF_TOKEN: 'csrf-stage2-risk',
+        },
+        fetchImpl,
+      });
+
+    const srv1 = makeSrv();
+    const [ct1, st1] = InMemoryTransport.createLinkedPair();
+    const client1 = new Client({ name: 'test-stage2-client-1', version: '1.0.0' }, {});
+    await Promise.all([srv1.mcpServer.connect(st1), client1.connect(ct1)]);
+
+    let client1Closed = false;
+    try {
+      await client1.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'grant_memory_consent' },
+      });
+      await client1.callTool({
+        name: 'ui_settings_control',
+        arguments: {
+          action: 'update',
+          masterConversationId: 'conv-master-s2',
+          autoAuditPolicy: 'all_code_changes',
+          maxAutoAuditsPerHour: 1,
+        },
+      });
+
+      // 1) 在 all_code_changes + maxAutoAuditsPerHour=1 下：首个小源码改动触发，随后新出现的高风险改动被配额熔断
+      const sumDb1 = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDb1
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'antigravity', 'proj-1', 'Worker', '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run('conv-s2-small', '小改动测试', 'tiny.ts', 4, smallIso, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', smallIso);
+      } finally {
+        sumDb1.close();
+      }
+
+      const writeTx = (cid: string, iso: string, files: string[]) => {
+        const dir = path.join(fx.brainDir, cid, '.system_generated', 'logs');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'transcript.jsonl'),
+          [
+            JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso, content: '修改并测试' }),
+            JSON.stringify({
+              step_index: 1,
+              source: 'MODEL',
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: iso,
+              tool_calls: [
+                ...files.map((p) => ({ name: 'edit_file', args: { Path: JSON.stringify(p) } })),
+                { name: 'run_command', args: { CommandLine: '"pnpm test"' } },
+              ],
+            }),
+            JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'GENERIC', status: 'DONE', created_at: iso, content: 'Command exited with code 0.' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso, content: '已完成并通过测试' }),
+          ].join('\n') + '\n',
+        );
+      };
+
+      writeTx('conv-s2-small', smallIso, ['src/features/tiny.ts']);
+      await client1.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createBodies).toHaveLength(1);
+
+      // 完成 conv-s2-small 二审，使卡片不再被 deepAuditRunning 阻挡，随后新出现的高风险改动命中小时配额熔断
+      await client1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: 'conv-s2-small',
+          verdict: 'pass_offline',
+          recommendation: 'approve',
+          requirementSummary: '微调确认通过',
+          notes: '完结首个二审以验证全局配额护栏',
+          notifyMaster: false,
+        },
+      });
+
+      const sumDb2 = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDb2
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'antigravity', 'proj-1', 'Worker', '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run('conv-s2-quota-cut', '核心db改动', 'db.ts', 4, highIso, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', highIso);
+      } finally {
+        sumDb2.close();
+      }
+      writeTx('conv-s2-quota-cut', highIso, ['src/core/db.ts']);
+      await client1.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createBodies).toHaveLength(1);
+      expect(
+        srv1.store.countAutoDeepAuditDispatchesSince(new Date(nowMs - 3_600_000).toISOString()),
+      ).toBe(1);
+      expect(
+        srv1.store
+          .listActivityEvents({ limit: 20 })
+          .some((ev) => ev.eventType === 'audit' && ev.payload.skippedQuota === true),
+      ).toBe(true);
+
+      // policy='off' 同步关闭 autoLlmAudit；切回 risk_based 后继续验证切片与热重启
+      const offRes = await client1.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'update', autoAuditPolicy: 'off' },
+      });
+      expect(
+        (offRes.structuredContent as { settings: { autoLlmAudit?: boolean; autoAuditPolicy?: string } }).settings,
+      ).toMatchObject({ autoAuditPolicy: 'off', autoLlmAudit: false });
+
+      await client1.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'update', autoAuditPolicy: 'risk_based', maxAutoAuditsPerHour: 8 },
+      });
+
+      // 2) assignments.start_step_index 切片抽证：复用既有会话时排除绑定前的旧编辑与旧失败命令
+      const reusedCid = 'conv-reused-slice';
+      const reusedDir = path.join(fx.brainDir, reusedCid, '.system_generated', 'logs');
+      fs.mkdirSync(reusedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(reusedDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: smallIso, content: '旧轮次任务' }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: smallIso,
+            tool_calls: [
+              { name: 'edit_file', args: { Path: '"src/legacy_broken.ts"' } },
+              { name: 'run_command', args: { CommandLine: '"pnpm fail-old"' } },
+            ],
+          }),
+          JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'GENERIC', status: 'DONE', created_at: smallIso, content: 'Command exited with code 1.' }),
+        ].join('\n') + '\n',
+      );
+
+      const dispRes = await client1.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: '切片工单测试', prompt: '修改 clean.ts' },
+      });
+      const sliceTicketId = (dispRes.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client1.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: sliceTicketId, conversationId: reusedCid, deliverPrompt: true },
+      });
+      expect(srv1.store.getAssignmentByConversation(reusedCid)?.startStepIndex).toBe(3);
+
+      fs.appendFileSync(
+        path.join(reusedDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: highIso, content: '新轮次开始' }),
+          JSON.stringify({
+            step_index: 4,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: highIso,
+            tool_calls: [
+              { name: 'edit_file', args: { Path: '"src/features/clean.ts"' } },
+              { name: 'run_command', args: { CommandLine: '"pnpm test"' } },
+            ],
+          }),
+          JSON.stringify({ step_index: 5, source: 'SYSTEM', type: 'GENERIC', status: 'DONE', created_at: highIso, content: 'Command exited with code 0.' }),
+        ].join('\n') + '\n',
+      );
+
+      const readySlice = await client1.callTool({
+        name: 'worker_report',
+        arguments: { conversationId: reusedCid, kind: 'ready', summary: '仅完成 clean.ts' },
+      });
+      const readyAudit = (
+        readySlice.structuredContent as {
+          audit: { verdict: string; riskLevel?: string; evidence: { modifiedFiles: string[]; commands: Array<{ exitCode: number | null }> } };
+        }
+      ).audit;
+      expect(readyAudit.evidence.modifiedFiles).toEqual(['src/features/clean.ts']);
+      expect(readyAudit.evidence.commands).toHaveLength(1);
+      expect(readyAudit.verdict).toBe('pass_offline');
+      expect(readyAudit.riskLevel).toBe('low');
+
+      const deepSlice = await client1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: reusedCid,
+          verdict: 'pass_offline',
+          recommendation: 'approve',
+          requirementSummary: '切片复核 clean.ts 通过',
+          notes: '人工触发结构化二审',
+          auditorConversationId: 'conv-aud-slice',
+          findings: [
+            {
+              severity: 'low',
+              title: '命名清晰',
+              filePath: 'src/features/clean.ts',
+              evidence: 'pnpm test exit=0',
+              recommendation: '可合入',
+            },
+          ],
+          notifyMaster: false,
+        },
+      });
+      const deepSliceAudit = (
+        deepSlice.structuredContent as {
+          audit: { auditTier?: string; deepStatus?: string; findings?: unknown[]; evidence: { modifiedFiles: string[] } };
+        }
+      ).audit;
+      expect(deepSliceAudit.auditTier).toBe('deep_ai');
+      expect(deepSliceAudit.deepStatus).toBe('completed');
+      expect(deepSliceAudit.findings).toHaveLength(1);
+      expect(deepSliceAudit.evidence.modifiedFiles).toEqual(['src/features/clean.ts']);
+
+      // 3) 热重启幂等性：deep_status='running' 落盘后重建服务器实例，不再重复触发二审且保留运行态标记
+      const sumDbHot = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDbHot
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, '热重启幂等会话', 'server.ts', 4, ?, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', 'CASCADE_RUN_STATUS_IDLE', 'antigravity', 'proj-1', 'Worker', '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run('conv-hot-restart', hotIso, hotIso);
+      } finally {
+        sumDbHot.close();
+      }
+      writeTx('conv-hot-restart', hotIso, ['src/mcp/server.ts']);
+      const createsBeforeHot = createBodies.length;
+      await client1.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createBodies.length).toBe(createsBeforeHot + 1);
+      expect(srv1.store.listAuditsByDeepStatus(['running'])).toHaveLength(1);
+
+      await client1.close();
+      await srv1.close();
+      client1Closed = true;
+
+      const srv2 = makeSrv();
+      const [ct2, st2] = InMemoryTransport.createLinkedPair();
+      const client2 = new Client({ name: 'test-stage2-client-2', version: '1.0.0' }, {});
+      await Promise.all([srv2.mcpServer.connect(st2), client2.connect(ct2)]);
+      try {
+        const liveAfterRestart = await client2.callTool({ name: 'ui_get_live_state', arguments: {} });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(createBodies.length).toBe(createsBeforeHot + 1);
+        const cardHot = (
+          liveAfterRestart.structuredContent as {
+            projects: Array<{ project: { id: string }; deepAuditRunning?: boolean }>;
+          }
+        ).projects.find((p) => p.project.id === 'proj-1');
+        expect(cardHot?.deepAuditRunning).toBe(true);
+      } finally {
+        await client2.close();
+        await srv2.close();
+      }
+    } finally {
+      if (!client1Closed) {
+        await client1.close();
+        await srv1.close();
+      }
+    }
+  });
+
+  it('supports Stage 3 memory_recall routeSuggestions and ui_route_preview anti-interruption & disambiguation', async () => {
+    const fx = createTestFixtureEnv();
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(fx.projectsDir, 'proj-2.json'),
+      JSON.stringify({
+        id: 'proj-2',
+        name: 'OISCal_2025',
+        projectResources: {
+          resources: [{ folderUri: 'file:///d%3A/Projects/OIS_Tester/OISCal_2025' }],
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(fx.projectsDir, 'proj-3.json'),
+      JSON.stringify({
+        id: 'proj-3',
+        name: 'AW86100_SoC_SDK_V1.0.1',
+        projectResources: {
+          resources: [{ folderUri: 'file:///d%3A/Projects/AW86100_SoC_SDK_V1.0.1' }],
+        },
+      }),
+    );
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const stmt = sumDb.prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, 5, ?, ?, ?, 'antigravity', ?, 'Worker', '', 0, ?, 0, ?, 0, '')`,
+      );
+      stmt.run(
+        'conv-aw100-idle-1',
+        'AW86100 PGA 校验任务',
+        '已完成离线单测',
+        nowIso,
+        '["file:///d%3A/Projects/AW86100_SoC_SDK_V1.0.1"]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'proj-3',
+        0,
+        nowIso,
+      );
+      stmt.run(
+        'conv-ois-run-1',
+        'OISCal FindBestGain 调试',
+        '正在运行中',
+        nowIso,
+        '["file:///d%3A/Projects/OIS_Tester/OISCal_2025"]',
+        'CASCADE_RUN_STATUS_RUNNING',
+        'proj-2',
+        1,
+        nowIso,
+      );
+    } finally {
+      sumDb.close();
+    }
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-stage3-route-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(st), client.connect(ct)]);
+
+    try {
+      // 1) memory_recall 返回 routeSuggestions 且识别运行中项目禁止复用会话
+      const recallRes = await client.callTool({
+        name: 'memory_recall',
+        arguments: { query: 'OISCal_2025 FindBestGain' },
+      });
+      const recallSc = recallRes.structuredContent as {
+        routeSuggestions?: {
+          confidence: string;
+          safeIdleConversationId: string | null;
+          ambiguityReason: string | null;
+          candidates: Array<{ projectId: string; runningCount: number }>;
+        };
+      };
+      expect(recallSc.routeSuggestions?.confidence).toBe('high');
+      expect(recallSc.routeSuggestions?.candidates[0]?.projectId).toBe('proj-2');
+      expect(recallSc.routeSuggestions?.candidates[0]?.runningCount).toBe(1);
+      expect(recallSc.routeSuggestions?.safeIdleConversationId).toBeNull();
+      expect(recallSc.routeSuggestions?.ambiguityReason).toContain('运行中会话');
+
+      // 2) ui_route_preview 单一空闲项目高置信推荐安全空闲会话
+      const previewAw = await client.callTool({
+        name: 'ui_route_preview',
+        arguments: { query: '继续处理 AW86100_SoC_SDK_V1.0.1 PGA 校验任务' },
+      });
+      const awRoute = (
+        previewAw.structuredContent as {
+          route: {
+            confidence: string;
+            safeIdleConversationId: string | null;
+            candidates: Array<{ projectId: string }>;
+          };
+        }
+      ).route;
+      expect(awRoute.confidence).toBe('high');
+      expect(awRoute.candidates[0]?.projectId).toBe('proj-3');
+      expect(awRoute.safeIdleConversationId).toBe('conv-aw100-idle-1');
+
+      // 3) ui_route_preview 识别双项目歧义
+      const previewAmb = await client.callTool({
+        name: 'ui_route_preview',
+        arguments: { query: '同时查看 AW86100_SoC_SDK_V1.0.1 和 OISCal_2025 状态' },
+      });
+      const ambRoute = (
+        previewAmb.structuredContent as {
+          route: { confidence: string; safeIdleConversationId: string | null };
+        }
+      ).route;
+      expect(ambRoute.confidence).toBe('ambiguous');
+      expect(ambRoute.safeIdleConversationId).toBeNull();
+    } finally {
+      await client.close();
       await srv.close();
     }
   });

@@ -4,6 +4,7 @@ import type {
   ModelOption,
   ProjectDeckCard,
   RoleModelSettings,
+  RoutePlanResult,
 } from '../../core/types.js';
 import {
   extractFilesFromClipboard,
@@ -44,6 +45,7 @@ export interface TaskComposerProps {
   readonly onSendSuperAgentChat: (params: UiSendChatInput) => Promise<UiSendChatResult>;
   readonly onDispatch: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
   readonly onSendToChat: (text: string) => Promise<boolean>;
+  readonly onPreviewRoute?: (query: string, projectId?: string) => Promise<RoutePlanResult | null>;
   readonly onDispatched?: () => void;
   readonly textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
@@ -89,6 +91,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   onSendSuperAgentChat,
   onDispatch,
   onSendToChat,
+  onPreviewRoute,
   onDispatched,
   textareaRef,
 }) => {
@@ -116,6 +119,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [attachments, setAttachments] = useState<readonly UiAttachmentItem[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [localAdvancedOpen, setLocalAdvancedOpen] = useState(false);
+  const [routePreview, setRoutePreview] = useState<RoutePlanResult | null>(null);
+  const routeSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isAdvancedOpen = embedded ? (advancedOpen ?? localAdvancedOpen) : true;
   const setAdvancedOpen = (next: boolean | ((prev: boolean) => boolean)) => {
@@ -229,7 +234,26 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     return [{ id: model, label: `${model} (当前)`, tier: 'catalog', remainingPct: null }, ...base];
   }, [availableModels, model]);
 
-  const directReady = runtimeEnv.hasLsAddress && runtimeEnv.hasCsrfToken;
+  useEffect(() => {
+    if (!onPreviewRoute || mode !== 'chat' || selectedProjectId !== SUPERAGENT_TARGET_ID) {
+      setRoutePreview(null);
+      return;
+    }
+    const clean = promptText.trim();
+    if (clean.length < 4) {
+      setRoutePreview(null);
+      return;
+    }
+    const seq = ++routeSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void onPreviewRoute(clean).then((res) => {
+        if (routeSeqRef.current === seq) {
+          setRoutePreview(res);
+        }
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [mode, onPreviewRoute, promptText, selectedProjectId]);
 
   const selectedProjectName = useMemo(() => {
     if (selectedProjectId === SUPERAGENT_TARGET_ID) return 'SuperAgent 总控';
@@ -460,6 +484,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       !availableSessions.some((s) => s.conversationId === selectedConversationId) &&
       (!showLastChatOption || lastChatSession?.conversationId !== selectedConversationId),
   );
+  const directReady = runtimeEnv.hasLsAddress && runtimeEnv.hasCsrfToken;
   const isBodyOpen = embedded || open;
 
   return (
@@ -723,6 +748,31 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               }
             }}
           />
+
+          {routePreview && routePreview.confidence !== 'none' && routePreview.candidates.length > 0 && (
+            <div className="card-actions" style={{ marginTop: 4 }} data-testid="route-preview-bar">
+              <span className="card-meta">
+                路由识别[{routePreview.confidence === 'high' ? '高置信' : routePreview.confidence === 'ambiguous' ? '疑似歧义' : '候选'}]：
+              </span>
+              {routePreview.candidates.map((cand) => (
+                <button
+                  key={cand.projectId}
+                  type="button"
+                  className="chat-link-chip"
+                  data-testid={`route-chip-${cand.projectId}`}
+                  title={cand.reasons.join('；')}
+                  onClick={() => onSelectedProjectIdChange(cand.projectId)}
+                >
+                  {cand.projectName} ({cand.score}分)
+                </button>
+              ))}
+              {routePreview.ambiguityReason && (
+                <span className="card-meta" style={{ color: 'var(--c-amber)' }}>
+                  {routePreview.ambiguityReason}
+                </span>
+              )}
+            </div>
+          )}
 
           <input
             ref={fileInputRef}

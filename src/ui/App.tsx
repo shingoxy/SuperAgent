@@ -501,6 +501,33 @@ export const App: React.FC<AppProps> = ({
     [detail, refreshLiveState],
   );
 
+  const handleFlushBridge = useCallback(async (): Promise<void> => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    setSettingsBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await bridge.controlBridge({ action: 'flush' });
+      await refreshLiveState();
+      setNoticeMsg(`✓ 已执行队列补发（剩余待补发 ${res.bridgeStatus.pendingCount} 条）`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettingsBusy(false);
+    }
+  }, [refreshLiveState]);
+
+  const handlePreviewRoute = useCallback(async (query: string, projectId?: string) => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return null;
+    try {
+      const res = await bridge.previewRoute({ query, projectId, limit: 3 });
+      return res.route;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const handleQuickReply = useCallback(
     async (
       conversationId: string,
@@ -1021,6 +1048,7 @@ export const App: React.FC<AppProps> = ({
       onSendSuperAgentChat={handleSendSuperAgentChat}
       onDispatch={handleDispatch}
       onSendToChat={handleSendMessage}
+      onPreviewRoute={handlePreviewRoute}
       textareaRef={composerInputRef}
     />
   );
@@ -1086,6 +1114,20 @@ export const App: React.FC<AppProps> = ({
                   }`
                 : '连接中...'}
             </small>
+            {liveState?.bridgeStatus &&
+              (liveState.bridgeStatus.pendingCount > 0 || liveState.bridgeStatus.circuitOpen) && (
+                <button
+                  type="button"
+                  className="hub-storage-pill"
+                  data-testid="hub-bridge-pill"
+                  title={`事件桥：待补发 ${liveState.bridgeStatus.pendingCount} · 近1h唤醒 ${liveState.bridgeStatus.sentLastHour}/${liveState.bridgeStatus.maxWakeupsPerHour}`}
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  {liveState.bridgeStatus.circuitOpen
+                    ? '熔断'
+                    : `队列 ${liveState.bridgeStatus.pendingCount}`}
+                </button>
+              )}
             {settings?.memoryConsent === 'granted' && (
               <button
                 type="button"
@@ -1512,10 +1554,12 @@ export const App: React.FC<AppProps> = ({
           open={settingsOpen}
           settings={liveState.settings}
           memoryStats={liveState.memoryStats}
+          bridgeStatus={liveState.bridgeStatus}
           availableModels={liveState.availableModels ?? []}
           busy={settingsBusy}
           onClose={() => setSettingsOpen(false)}
           onSave={handleSettingsControl}
+          onFlushBridge={handleFlushBridge}
         />
       )}
     </div>

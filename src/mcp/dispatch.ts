@@ -12,7 +12,8 @@ import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import { isOpenStage } from '../core/state-machine.js';
-import { extractChapterHandoffSummary } from '../core/transcript.js';
+import { routeQueryAcrossProjects } from '../core/router.js';
+import { extractChapterHandoffSummary, readTailSummary } from '../core/transcript.js';
 import type {
   AssignmentRecord,
   AuditEvidence,
@@ -276,14 +277,14 @@ async function runWithLsEndpoint<T>(
   return { ls, outcome };
 }
 
-interface ConversationBusyStatus {
+export interface ConversationBusyStatus {
   readonly busy: boolean;
   readonly runState: string;
   readonly source: 'live_ls' | 'summaries_db' | 'unknown';
 }
 
 // 探测目标会话当前是否正在执行中（优先询问 live LS GetConversation，不可用时回退只读 summaries.db）
-async function checkConversationBusy(
+export async function checkConversationBusy(
   paths: ResolvedPaths,
   env: NodeJS.ProcessEnv,
   fetchFn: typeof fetch,
@@ -463,11 +464,26 @@ export async function dispatchTicket(
       baseProject,
     );
 
+    // 仅在向已有会话投递新指令时从绑定前末尾之后切片；纯挂接 shell_fallback / 既定工单会话保留完整历史 (0)
+    const prevAsg = store.getAssignmentByConversation(convId);
+    let startStepIndex = 0;
+    if (input.deliverPrompt === true) {
+      const tailBeforeBind = readTailSummary(getTranscriptPath(paths.brainDir, convId), 16_384);
+      startStepIndex = tailBeforeBind.lastStepIndex >= 0 ? tailBeforeBind.lastStepIndex + 1 : 0;
+    } else if (
+      prevAsg &&
+      prevAsg.ticketId === reconciled.ticket.id &&
+      typeof prevAsg.startStepIndex === 'number'
+    ) {
+      startStepIndex = prevAsg.startStepIndex;
+    }
+
     const assignment = store.upsertAssignmentForConversation({
       ticketId: reconciled.ticket.id,
       conversationId: convId,
       projectId: reconciled.ticket.projectId,
       status: 'running',
+      startStepIndex,
     });
     const updatedTicket = store.updateTicketStage(
       reconciled.ticket.id,
@@ -634,11 +650,16 @@ export async function dispatchTicket(
       targetConvId,
       project,
     );
+    const tailBeforeReuse = readTailSummary(getTranscriptPath(paths.brainDir, targetConvId), 16_384);
+    const startStepIndex =
+      tailBeforeReuse.lastStepIndex >= 0 ? tailBeforeReuse.lastStepIndex + 1 : 0;
+
     const assignment = store.upsertAssignmentForConversation({
       ticketId: reconciled.ticket.id,
       conversationId: targetConvId,
       projectId: reconciled.ticket.projectId,
       status: 'running',
+      startStepIndex,
     });
     const activeTicket = store.updateTicketStage(
       reconciled.ticket.id,
@@ -778,6 +799,7 @@ export async function dispatchTicket(
       conversationId,
       projectId: project.id,
       status: 'running',
+      startStepIndex: 0,
     });
     const activeTicket = store.updateTicketStage(ticket.id, 'working/active', assignment.id)!;
     const lsSource = ls?.source ?? 'env';
@@ -983,7 +1005,7 @@ function deriveChatTitle(message: string): string {
   return (firstLine || 'SuperAgent 对话').slice(0, 36);
 }
 
-// 为主控会话后续追问自动拼装轻量实时进度与匹配记忆，不覆盖会话自选模型
+// 通过确定性多信号路由器按相关性排序 Top 3 项目会话、二审结论与记忆，并在 1350 字内注入防打断边界提示
 export function buildSuperAgentFollowUpContext(
   store: LedgerStore,
   paths: ResolvedPaths,
@@ -1003,11 +1025,18 @@ export function buildSuperAgentFollowUpContext(
   try {
     recentConvs = listConversationSummaries(paths.summariesDbPath, {
       includeSubagents: false,
-      limit: 25,
+      limit: 40,
     });
   } catch {
     recentConvs = [];
   }
+
+  const route = routeQueryAcrossProjects(store, paths, message, {
+    projects,
+    explicitProjectId: contextProject?.id ?? null,
+    recentConvs,
+    limit: 3,
+  });
 
   const allTickets = store.listTickets();
   const openTicketsByProj = new Map<string, TicketRecord[]>();
@@ -1026,18 +1055,11 @@ export function buildSuperAgentFollowUpContext(
     convsByProj.set(c.projectId, list);
   }
 
-  const activeProjIds = new Set<string>();
-  const activeLines: string[] = [];
-  for (const [pid, proj] of projectById) {
-    if (activeLines.length >= 6) break;
+  const formatProjLine = (pid: string, scoreTag?: string): string | null => {
+    const proj = projectById.get(pid);
+    if (!proj) return null;
     const pConvs = convsByProj.get(pid) ?? [];
     const pTickets = openTicketsByProj.get(pid) ?? [];
-    const hasRunning = pConvs.some(
-      (c) => c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING',
-    );
-    if (!hasRunning && pTickets.length === 0) continue;
-
-    activeProjIds.add(pid);
     const convParts = pConvs.slice(0, 2).map((c) => {
       const running = c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING';
       const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
@@ -1047,20 +1069,42 @@ export function buildSuperAgentFollowUpContext(
       convParts.length === 0 && pTickets[0]
         ? `工单[${pTickets[0].stage}:"${pTickets[0].title.slice(0, 22)}"]`
         : '';
-    activeLines.push(`- ${proj.name} (projectId=${pid}): ${convParts.join('; ') || ticketPart}`);
+    if (convParts.length === 0 && !ticketPart) {
+      return `- ${proj.name} (projectId=${pid})${scoreTag ? ` ${scoreTag}` : ''}: [暂无近期会话]`;
+    }
+    return `- ${proj.name} (projectId=${pid})${scoreTag ? ` ${scoreTag}` : ''}: ${convParts.join('; ') || ticketPart}`;
+  };
+
+  const routedProjIds = new Set<string>();
+  const routedLines: string[] = [];
+  if (route.candidates.length > 0 && route.confidence !== 'none') {
+    const rankSummary = route.candidates
+      .map((c) => `${c.projectName}(${c.score}分)`)
+      .join(' > ');
+    routedLines.push(`路由评估[${route.confidence}]: ${rankSummary}`);
+    if (route.ambiguityReason) {
+      routedLines.push(`! 路由边界提示: ${route.ambiguityReason}`);
+    } else if (route.safeIdleConversationId) {
+      routedLines.push(`可安全复用唯一空闲会话: ${route.safeIdleConversationId}`);
+    }
+    for (const cand of route.candidates) {
+      routedProjIds.add(cand.projectId);
+      const line = formatProjLine(cand.projectId, `[${cand.score}分]`);
+      if (line) routedLines.push(line);
+    }
   }
 
-  const idleLines: string[] = [];
-  for (const c of recentConvs) {
-    if (idleLines.length >= 2) break;
-    if (activeProjIds.has(c.projectId)) continue;
-    const proj = projectById.get(c.projectId);
-    if (!proj || proj.isSystem) continue;
-    if (c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING') continue;
-    const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
-    idleLines.push(
-      `- ${proj.name} (projectId=${c.projectId}): ${c.conversationId}[IDLE:"${title}"]`,
+  const otherActiveLines: string[] = [];
+  for (const [pid, proj] of projectById) {
+    if (routedProjIds.has(pid) || otherActiveLines.length >= 3 || proj.isSystem) continue;
+    const pConvs = convsByProj.get(pid) ?? [];
+    const pTickets = openTicketsByProj.get(pid) ?? [];
+    const hasRunning = pConvs.some(
+      (c) => c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING',
     );
+    if (!hasRunning && pTickets.length === 0) continue;
+    const line = formatProjLine(pid);
+    if (line) otherActiveLines.push(line);
   }
 
   const auditEvents = store.listActivityEvents({ limit: 30 });
@@ -1069,7 +1113,8 @@ export function buildSuperAgentFollowUpContext(
   for (const ev of auditEvents) {
     if (ev.eventType !== 'audit') continue;
     const rawNotes = typeof ev.payload.notes === 'string' ? ev.payload.notes.trim() : '';
-    if (!rawNotes.startsWith('[独立二审')) continue;
+    const isDeepEvent = ev.payload.auditTier === 'deep_ai' || rawNotes.startsWith('[独立二审');
+    if (!isDeepEvent) continue;
     const aid = typeof ev.payload.auditId === 'string' ? ev.payload.auditId : String(ev.id);
     if (seenAuditIds.has(aid)) continue;
     seenAuditIds.add(aid);
@@ -1078,18 +1123,21 @@ export function buildSuperAgentFollowUpContext(
     if (recentLlmAuditLines.length >= 2) break;
   }
 
+  const memProjectId =
+    contextProject?.id ??
+    (route.confidence === 'high' ? route.candidates[0]?.projectId : undefined);
   const memBlock = buildMemoryContextBlock(store, {
     query: message,
-    projectId: contextProject?.id,
-    budgetChars: 650,
+    projectId: memProjectId,
+    budgetChars: 580,
   });
 
   const sections: string[] = [];
-  if (activeLines.length > 0) {
-    sections.push('当前活跃/受管项目:', ...activeLines);
+  if (routedLines.length > 0) {
+    sections.push(...routedLines);
   }
-  if (idleLines.length > 0) {
-    sections.push('近期空闲项目会话:', ...idleLines);
+  if (otherActiveLines.length > 0) {
+    sections.push('其余活跃/受管项目:', ...otherActiveLines);
   }
   if (recentLlmAuditLines.length > 0) {
     sections.push('近期独立二审裁决:', ...recentLlmAuditLines);
@@ -1464,7 +1512,7 @@ export async function cleanupAuditorConversations(
     for (const ev of events) {
       if (ev.eventType === 'audit' && ev.projectId) {
         const notes = typeof ev.payload.notes === 'string' ? ev.payload.notes : '';
-        if (notes.startsWith('[独立二审')) {
+        if (ev.payload.auditTier === 'deep_ai' || notes.startsWith('[独立二审')) {
           const ms = Date.parse(ev.createdAt) || 0;
           if (ms > (llmAuditMaxByProj.get(ev.projectId) ?? 0)) {
             llmAuditMaxByProj.set(ev.projectId, ms);

@@ -216,13 +216,31 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
               {audits.length > 0 ? (
                 <>
                   <strong>
-                    {audits[0]!.notes.includes('[自动对拍')
+                    {(audits[0]!.auditTier
+                      ? audits[0]!.auditTier !== 'deep_ai'
+                      : audits[0]!.notes.includes('[自动对拍'))
                       ? '已完成方案 A 自动对拍'
                       : '已完成深度独立审核'}
                   </strong>
                   {' · '}
-                  {formatLocalClockTime(audits[0]!.auditedAt)} · 结论 {audits[0]!.verdict} ·{' '}
+                  {formatLocalClockTime(audits[0]!.auditedAt)} · 结论 {audits[0]!.verdict}
+                  {audits[0]!.riskLevel ? ` · 风险=${audits[0]!.riskLevel}` : ''} ·{' '}
                   {audits[0]!.notes}
+                  {audits[0]!.riskReasons && audits[0]!.riskReasons.length > 0 && (
+                    <div className="card-meta" style={{ marginTop: 2 }}>
+                      风险因子：{audits[0]!.riskReasons.join('；')}
+                    </div>
+                  )}
+                  {audits[0]!.findings && audits[0]!.findings.length > 0 && (
+                    <div className="risk-box" style={{ marginTop: 4 }} data-testid="drawer-audit-findings">
+                      <strong>结构化审核发现 ({audits[0]!.findings.length})</strong>
+                      {audits[0]!.findings.map((f, idx) => (
+                        <div key={idx}>
+                          • [{f.severity}] {f.title}：{f.evidence}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </>
               ) : summaryPacket?.ready ? (
                 '阶段汇总包已就绪，尚未写入 audits 正式裁决，可立即触发对拍或深度复核。'
@@ -376,7 +394,11 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                   <div key={a.id} className="audit-record-row">
                     <div>
                       <strong>
-                        [{a.notes.includes('[自动对拍') ? '方案 A 自动对拍' : '深度复核'}]
+                        [{(a.auditTier
+                          ? a.auditTier !== 'deep_ai'
+                          : a.notes.includes('[自动对拍'))
+                          ? '方案 A 自动对拍'
+                          : '深度复核'}]
                       </strong>{' '}
                       <span className="card-meta mono">{formatLocalClockTime(a.auditedAt)}</span> ·{' '}
                       <strong>{a.verdict}</strong>

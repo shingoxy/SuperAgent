@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sanitizeFtsQuery } from './antigravity-read.js';
+import { isPidAlive } from './ls-discovery.js';
 import { createId, STAGE_PRIORITY } from './state-machine.js';
 import type {
   ActivityEventRecord,
@@ -11,8 +12,17 @@ import type {
   AttentionRecord,
   AttentionStatus,
   AuditEvidence,
+  AuditFinding,
+  AuditRecommendation,
   AuditRecord,
+  AuditRiskLevel,
+  AuditTier,
   AuditVerdict,
+  BridgeDeliveryRecord,
+  BridgeDeliveryStatus,
+  BridgeDirection,
+  BridgeTriggerType,
+  DeepAuditStatus,
   LiveActionSnapshot,
   MemoryKind,
   MemorySourceType,
@@ -27,6 +37,7 @@ import type {
   TicketRecord,
   TicketStage,
   TranscriptCursorRecord,
+  WatcherLease,
 } from './types.js';
 
 const SCHEMA_SQL = `
@@ -58,6 +69,7 @@ CREATE TABLE IF NOT EXISTS assignments (
   conversation_id TEXT NOT NULL UNIQUE,
   project_id TEXT NOT NULL,
   status TEXT NOT NULL,
+  start_step_index INTEGER,
   started_at TEXT NOT NULL,
   ended_at TEXT,
   last_heartbeat_at TEXT
@@ -102,7 +114,16 @@ CREATE TABLE IF NOT EXISTS audits (
   verdict TEXT NOT NULL,
   evidence_json TEXT NOT NULL,
   notes TEXT NOT NULL,
-  audited_at TEXT NOT NULL
+  audited_at TEXT NOT NULL,
+  audit_tier TEXT NOT NULL DEFAULT 'rule_auto',
+  deep_status TEXT NOT NULL DEFAULT 'none',
+  recommendation TEXT,
+  requirement_summary TEXT,
+  auditor_conversation_id TEXT,
+  risk_level TEXT NOT NULL DEFAULT 'low',
+  risk_score INTEGER NOT NULL DEFAULT 0,
+  risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+  findings_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_audits_ticket ON audits(ticket_id, audited_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audits_conv ON audits(conversation_id, audited_at DESC);
@@ -176,6 +197,26 @@ CREATE TABLE IF NOT EXISTS session_catalog (
   indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_catalog_project ON session_catalog(project_id, last_modified_ms DESC);
+
+CREATE TABLE IF NOT EXISTS bridge_deliveries (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  direction TEXT NOT NULL,
+  target_conversation_id TEXT NOT NULL,
+  source_ticket_id TEXT,
+  source_conversation_id TEXT,
+  trigger_type TEXT NOT NULL,
+  payload_text TEXT NOT NULL,
+  payload_preview TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_status_created ON bridge_deliveries(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bridge_target ON bridge_deliveries(target_conversation_id, sent_at DESC);
 `;
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -215,6 +256,7 @@ function mapAssignmentRow(row: Record<string, unknown>): AssignmentRecord {
     conversationId: String(row.conversation_id),
     projectId: String(row.project_id),
     status: String(row.status) as AssignmentStatus,
+    startStepIndex: typeof row.start_step_index === 'number' ? row.start_step_index : null,
     startedAt: String(row.started_at),
     endedAt: row.ended_at ? String(row.ended_at) : null,
     lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
@@ -275,6 +317,37 @@ function mapAuditRow(row: Record<string, unknown>): AuditRecord {
     }),
     notes: String(row.notes),
     auditedAt: String(row.audited_at),
+    auditTier: (row.audit_tier ? String(row.audit_tier) : 'rule_auto') as AuditTier,
+    deepStatus: (row.deep_status ? String(row.deep_status) : 'none') as DeepAuditStatus,
+    recommendation: row.recommendation
+      ? (String(row.recommendation) as AuditRecommendation)
+      : null,
+    requirementSummary: row.requirement_summary ? String(row.requirement_summary) : null,
+    auditorConversationId: row.auditor_conversation_id ? String(row.auditor_conversation_id) : null,
+    riskLevel: (row.risk_level ? String(row.risk_level) : 'low') as AuditRiskLevel,
+    riskScore: typeof row.risk_score === 'number' ? row.risk_score : 0,
+    riskReasons: safeParseJson<string[]>(String(row.risk_reasons_json ?? '[]'), []),
+    findings: safeParseJson<AuditFinding[]>(String(row.findings_json ?? '[]'), []),
+  };
+}
+
+function mapBridgeDeliveryRow(row: Record<string, unknown>): BridgeDeliveryRecord {
+  return {
+    id: String(row.id),
+    dedupeKey: String(row.dedupe_key),
+    direction: String(row.direction) as BridgeDirection,
+    targetConversationId: String(row.target_conversation_id),
+    sourceTicketId: row.source_ticket_id ? String(row.source_ticket_id) : null,
+    sourceConversationId: row.source_conversation_id ? String(row.source_conversation_id) : null,
+    triggerType: String(row.trigger_type) as BridgeTriggerType,
+    payloadText: String(row.payload_text ?? ''),
+    payloadPreview: String(row.payload_preview ?? ''),
+    status: String(row.status) as BridgeDeliveryStatus,
+    attemptCount: Number(row.attempt_count ?? 0),
+    nextRetryAt: row.next_retry_at ? String(row.next_retry_at) : null,
+    lastError: row.last_error ? String(row.last_error) : null,
+    createdAt: String(row.created_at),
+    sentAt: row.sent_at ? String(row.sent_at) : null,
   };
 }
 
@@ -385,6 +458,7 @@ export interface CreateAssignmentInput {
   readonly conversationId: string;
   readonly projectId: string;
   readonly status?: AssignmentStatus;
+  readonly startStepIndex?: number | null;
 }
 
 export interface InsertReportInput {
@@ -416,6 +490,37 @@ export interface InsertAuditInput {
   readonly verdict: AuditVerdict;
   readonly evidence: AuditEvidence;
   readonly notes: string;
+  readonly auditTier?: AuditTier;
+  readonly deepStatus?: DeepAuditStatus;
+  readonly recommendation?: AuditRecommendation | null;
+  readonly requirementSummary?: string | null;
+  readonly auditorConversationId?: string | null;
+  readonly riskLevel?: AuditRiskLevel;
+  readonly riskScore?: number;
+  readonly riskReasons?: readonly string[];
+  readonly findings?: readonly AuditFinding[];
+}
+
+export interface EnqueueBridgeDeliveryInput {
+  readonly id?: string;
+  readonly dedupeKey: string;
+  readonly direction: BridgeDirection;
+  readonly targetConversationId: string;
+  readonly sourceTicketId?: string | null;
+  readonly sourceConversationId?: string | null;
+  readonly triggerType: BridgeTriggerType;
+  readonly payloadText: string;
+  readonly payloadPreview?: string;
+  readonly status?: BridgeDeliveryStatus;
+}
+
+export interface UpdateBridgeDeliveryPatch {
+  readonly status?: BridgeDeliveryStatus;
+  readonly attemptCount?: number;
+  readonly incrementAttempt?: boolean;
+  readonly nextRetryAt?: string | null;
+  readonly lastError?: string | null;
+  readonly sentAt?: string | null;
 }
 
 export interface SaveMemoryInput {
@@ -474,6 +579,24 @@ export interface LedgerStore {
     resolution: string,
   ): AttentionRecord | null;
   insertAudit(input: InsertAuditInput): AuditRecord;
+  getAudit(auditId: string): AuditRecord | null;
+  updateAuditDeepState(
+    auditId: string,
+    patch: {
+      readonly deepStatus?: DeepAuditStatus;
+      readonly auditTier?: AuditTier;
+      readonly auditorConversationId?: string | null;
+      readonly riskLevel?: AuditRiskLevel;
+      readonly riskScore?: number;
+      readonly riskReasons?: readonly string[];
+    },
+  ): AuditRecord | null;
+  completeRunningAuditsForConversation(
+    conversationId: string,
+    auditorConversationId?: string | null,
+  ): number;
+  listAuditsByDeepStatus(statuses: readonly DeepAuditStatus[], limit?: number): AuditRecord[];
+  countAutoDeepAuditDispatchesSince(sinceIso: string): number;
   listAuditsByTicket(ticketId: string, limit?: number): AuditRecord[];
   listAuditsByConversation(conversationId: string, limit?: number): AuditRecord[];
   insertActivityEvent(
@@ -508,6 +631,35 @@ export interface LedgerStore {
   getMemoryStats(): MemoryStats;
   setMetaValue(key: string, value: string): void;
   getMetaValue(key: string): string | null;
+  enqueueBridgeDelivery(input: EnqueueBridgeDeliveryInput): {
+    readonly record: BridgeDeliveryRecord;
+    readonly inserted: boolean;
+  };
+  getBridgeDelivery(id: string): BridgeDeliveryRecord | null;
+  getBridgeDeliveryByDedupeKey(dedupeKey: string): BridgeDeliveryRecord | null;
+  listBridgeDeliveries(filter?: {
+    status?: BridgeDeliveryStatus;
+    direction?: BridgeDirection;
+    targetConversationId?: string;
+    limit?: number;
+  }): BridgeDeliveryRecord[];
+  updateBridgeDeliveryStatus(id: string, patch: UpdateBridgeDeliveryPatch): BridgeDeliveryRecord | null;
+  countBridgeDeliveriesSince(opts: {
+    direction?: BridgeDirection;
+    status: BridgeDeliveryStatus;
+    sinceIso: string;
+  }): number;
+  getLatestSentBridgeDelivery(
+    targetConversationId: string,
+    direction?: BridgeDirection,
+  ): BridgeDeliveryRecord | null;
+  acquireOrRenewWatcherLease(
+    instanceId: string,
+    ownerPid: number,
+    nowMs?: number,
+    ttlMs?: number,
+  ): { readonly acquired: boolean; readonly lease: WatcherLease };
+  releaseWatcherLease(instanceId: string): boolean;
 }
 
 // 幂等补齐已有数据库缺失列，保障旧版 superagent.db 平滑升级
@@ -540,11 +692,21 @@ export function openLedgerDb(
   `);
   db.exec(SCHEMA_SQL);
   ensureColumn(db, 'tickets', 'heartbeat_interval_sec', 'INTEGER NOT NULL DEFAULT 300');
+  ensureColumn(db, 'assignments', 'start_step_index', 'INTEGER');
   ensureColumn(db, 'reports', 'progress_pct', 'INTEGER');
   ensureColumn(db, 'reports', 'next_step', 'TEXT');
+  ensureColumn(db, 'audits', 'audit_tier', "TEXT NOT NULL DEFAULT 'rule_auto'");
+  ensureColumn(db, 'audits', 'deep_status', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn(db, 'audits', 'recommendation', 'TEXT');
+  ensureColumn(db, 'audits', 'requirement_summary', 'TEXT');
+  ensureColumn(db, 'audits', 'auditor_conversation_id', 'TEXT');
+  ensureColumn(db, 'audits', 'risk_level', "TEXT NOT NULL DEFAULT 'low'");
+  ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
   db.prepare(
     'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-  ).run('schema_version', '3');
+  ).run('schema_version', '4');
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db
@@ -697,9 +859,18 @@ export function openLedgerDb(
       const status = input.status ?? 'running';
       db.prepare(
         `INSERT INTO assignments (
-          id, ticket_id, conversation_id, project_id, status, started_at, ended_at, last_heartbeat_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
-      ).run(id, input.ticketId, input.conversationId, input.projectId, status, now, now);
+          id, ticket_id, conversation_id, project_id, status, start_step_index, started_at, ended_at, last_heartbeat_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      ).run(
+        id,
+        input.ticketId,
+        input.conversationId,
+        input.projectId,
+        status,
+        input.startStepIndex ?? null,
+        now,
+        now,
+      );
 
       db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
         id,
@@ -718,11 +889,26 @@ export function openLedgerDb(
 
       const now = nowIso();
       const status = input.status ?? 'running';
-      db.prepare(
-        `UPDATE assignments
-         SET ticket_id = ?, project_id = ?, status = ?, ended_at = NULL, last_heartbeat_at = ?
-         WHERE conversation_id = ?`,
-      ).run(input.ticketId, input.projectId, status, now, input.conversationId);
+      if (input.startStepIndex !== undefined) {
+        db.prepare(
+          `UPDATE assignments
+           SET ticket_id = ?, project_id = ?, status = ?, start_step_index = ?, ended_at = NULL, last_heartbeat_at = ?
+           WHERE conversation_id = ?`,
+        ).run(
+          input.ticketId,
+          input.projectId,
+          status,
+          input.startStepIndex,
+          now,
+          input.conversationId,
+        );
+      } else {
+        db.prepare(
+          `UPDATE assignments
+           SET ticket_id = ?, project_id = ?, status = ?, ended_at = NULL, last_heartbeat_at = ?
+           WHERE conversation_id = ?`,
+        ).run(input.ticketId, input.projectId, status, now, input.conversationId);
+      }
 
       db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
         existing.id,
@@ -874,8 +1060,10 @@ export function openLedgerDb(
       const now = nowIso();
       db.prepare(
         `INSERT INTO audits (
-          id, ticket_id, conversation_id, verdict, evidence_json, notes, audited_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          id, ticket_id, conversation_id, verdict, evidence_json, notes, audited_at,
+          audit_tier, deep_status, recommendation, requirement_summary, auditor_conversation_id,
+          risk_level, risk_score, risk_reasons_json, findings_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         input.ticketId ?? null,
@@ -884,11 +1072,93 @@ export function openLedgerDb(
         JSON.stringify(input.evidence),
         input.notes,
         now,
+        input.auditTier ?? 'rule_auto',
+        input.deepStatus ?? 'none',
+        input.recommendation ?? null,
+        input.requirementSummary ?? null,
+        input.auditorConversationId ?? null,
+        input.riskLevel ?? 'low',
+        input.riskScore ?? 0,
+        JSON.stringify(input.riskReasons ?? []),
+        JSON.stringify(input.findings ?? []),
       );
       const row = db
         .prepare('SELECT * FROM audits WHERE id = ?')
         .get(id) as Record<string, unknown>;
       return mapAuditRow(row);
+    },
+
+    getAudit(auditId: string): AuditRecord | null {
+      const row = db
+        .prepare('SELECT * FROM audits WHERE id = ?')
+        .get(auditId) as Record<string, unknown> | undefined;
+      return row ? mapAuditRow(row) : null;
+    },
+
+    updateAuditDeepState(auditId: string, patch): AuditRecord | null {
+      const existing = this.getAudit(auditId);
+      if (!existing) return null;
+      db.prepare(
+        `UPDATE audits
+         SET deep_status = ?, audit_tier = ?, auditor_conversation_id = ?,
+             risk_level = ?, risk_score = ?, risk_reasons_json = ?
+         WHERE id = ?`,
+      ).run(
+        patch.deepStatus ?? existing.deepStatus ?? 'none',
+        patch.auditTier ?? existing.auditTier ?? 'rule_auto',
+        patch.auditorConversationId !== undefined
+          ? patch.auditorConversationId
+          : (existing.auditorConversationId ?? null),
+        patch.riskLevel ?? existing.riskLevel ?? 'low',
+        patch.riskScore ?? existing.riskScore ?? 0,
+        patch.riskReasons !== undefined
+          ? JSON.stringify(patch.riskReasons)
+          : JSON.stringify(existing.riskReasons ?? []),
+        auditId,
+      );
+      return this.getAudit(auditId);
+    },
+
+    completeRunningAuditsForConversation(
+      conversationId: string,
+      auditorConversationId?: string | null,
+    ): number {
+      const res = db
+        .prepare(
+          `UPDATE audits
+           SET deep_status = 'completed',
+               auditor_conversation_id = COALESCE(auditor_conversation_id, ?)
+           WHERE conversation_id = ?
+             AND deep_status IN ('queued', 'running')`,
+        )
+        .run(auditorConversationId ?? null, conversationId);
+      return Number(res.changes ?? 0);
+    },
+
+    listAuditsByDeepStatus(statuses: readonly DeepAuditStatus[], limit = 30): AuditRecord[] {
+      if (statuses.length === 0) return [];
+      const placeholders = statuses.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT * FROM audits WHERE deep_status IN (${placeholders}) ORDER BY audited_at DESC LIMIT ?`,
+        )
+        .all(...statuses, Math.max(1, Math.min(limit, 200))) as Record<string, unknown>[];
+      return rows.map(mapAuditRow);
+    },
+
+    countAutoDeepAuditDispatchesSince(sinceIso: string): number {
+      const rows = db
+        .prepare(
+          `SELECT payload_json FROM activity_events
+           WHERE event_type = 'audit' AND created_at >= ?`,
+        )
+        .all(sinceIso) as Array<{ payload_json?: string }>;
+      let count = 0;
+      for (const row of rows) {
+        const parsed = safeParseJson<Record<string, unknown>>(row.payload_json, {});
+        if (parsed.autoDeepDispatch === true) count += 1;
+      }
+      return count;
     },
 
     listAuditsByTicket(ticketId: string, limit = 20): AuditRecord[] {
@@ -1356,6 +1626,212 @@ export function openLedgerDb(
         .prepare('SELECT value FROM schema_meta WHERE key = ?')
         .get(key) as { value?: string } | undefined;
       return row?.value ?? null;
+    },
+
+    enqueueBridgeDelivery(input: EnqueueBridgeDeliveryInput): {
+      readonly record: BridgeDeliveryRecord;
+      readonly inserted: boolean;
+    } {
+      const id = input.id ?? createId('bdlv');
+      const now = nowIso();
+      const preview = (input.payloadPreview ?? input.payloadText).replace(/\s+/g, ' ').trim().slice(0, 140);
+      const res = db
+        .prepare(
+          `INSERT OR IGNORE INTO bridge_deliveries (
+            id, dedupe_key, direction, target_conversation_id, source_ticket_id,
+            source_conversation_id, trigger_type, payload_text, payload_preview,
+            status, attempt_count, next_retry_at, last_error, created_at, sent_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, NULL)`,
+        )
+        .run(
+          id,
+          input.dedupeKey,
+          input.direction,
+          input.targetConversationId,
+          input.sourceTicketId ?? null,
+          input.sourceConversationId ?? null,
+          input.triggerType,
+          input.payloadText,
+          preview,
+          input.status ?? 'pending',
+          now,
+        );
+      const row = db
+        .prepare('SELECT * FROM bridge_deliveries WHERE dedupe_key = ?')
+        .get(input.dedupeKey) as Record<string, unknown>;
+      return {
+        record: mapBridgeDeliveryRow(row),
+        inserted: Number(res.changes ?? 0) > 0,
+      };
+    },
+
+    getBridgeDelivery(id: string): BridgeDeliveryRecord | null {
+      const row = db
+        .prepare('SELECT * FROM bridge_deliveries WHERE id = ?')
+        .get(id) as Record<string, unknown> | undefined;
+      return row ? mapBridgeDeliveryRow(row) : null;
+    },
+
+    getBridgeDeliveryByDedupeKey(dedupeKey: string): BridgeDeliveryRecord | null {
+      const row = db
+        .prepare('SELECT * FROM bridge_deliveries WHERE dedupe_key = ?')
+        .get(dedupeKey) as Record<string, unknown> | undefined;
+      return row ? mapBridgeDeliveryRow(row) : null;
+    },
+
+    listBridgeDeliveries(filter = {}): BridgeDeliveryRecord[] {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.direction) {
+        clauses.push('direction = ?');
+        params.push(filter.direction);
+      }
+      if (filter.targetConversationId) {
+        clauses.push('target_conversation_id = ?');
+        params.push(filter.targetConversationId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const limit = Math.max(1, Math.min(filter.limit ?? 50, 200));
+      const rows = db
+        .prepare(`SELECT * FROM bridge_deliveries ${where} ORDER BY created_at DESC LIMIT ?`)
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map(mapBridgeDeliveryRow);
+    },
+
+    updateBridgeDeliveryStatus(
+      id: string,
+      patch: UpdateBridgeDeliveryPatch,
+    ): BridgeDeliveryRecord | null {
+      const existing = this.getBridgeDelivery(id);
+      if (!existing) return null;
+
+      const nextStatus = patch.status ?? existing.status;
+      const nextAttempts =
+        patch.attemptCount !== undefined
+          ? patch.attemptCount
+          : patch.incrementAttempt
+            ? existing.attemptCount + 1
+            : existing.attemptCount;
+      const nextRetryAt =
+        patch.nextRetryAt !== undefined ? patch.nextRetryAt : existing.nextRetryAt;
+      const nextLastError =
+        patch.lastError !== undefined ? patch.lastError : existing.lastError;
+      const nextSentAt =
+        patch.sentAt !== undefined
+          ? patch.sentAt
+          : nextStatus === 'sent' && !existing.sentAt
+            ? nowIso()
+            : existing.sentAt;
+
+      db.prepare(
+        `UPDATE bridge_deliveries
+         SET status = ?, attempt_count = ?, next_retry_at = ?, last_error = ?, sent_at = ?
+         WHERE id = ?`,
+      ).run(nextStatus, nextAttempts, nextRetryAt, nextLastError, nextSentAt, id);
+
+      return this.getBridgeDelivery(id);
+    },
+
+    countBridgeDeliveriesSince(opts: {
+      direction?: BridgeDirection;
+      status: BridgeDeliveryStatus;
+      sinceIso: string;
+    }): number {
+      const clauses = ['status = ?', 'COALESCE(sent_at, created_at) >= ?'];
+      const params: string[] = [opts.status, opts.sinceIso];
+      if (opts.direction) {
+        clauses.push('direction = ?');
+        params.push(opts.direction);
+      }
+      const row = db
+        .prepare(`SELECT COUNT(*) AS c FROM bridge_deliveries WHERE ${clauses.join(' AND ')}`)
+        .get(...params) as { c?: number } | undefined;
+      return Number(row?.c ?? 0);
+    },
+
+    getLatestSentBridgeDelivery(
+      targetConversationId: string,
+      direction?: BridgeDirection,
+    ): BridgeDeliveryRecord | null {
+      const clauses = ["status = 'sent'", 'target_conversation_id = ?'];
+      const params: string[] = [targetConversationId];
+      if (direction) {
+        clauses.push('direction = ?');
+        params.push(direction);
+      }
+      const row = db
+        .prepare(
+          `SELECT * FROM bridge_deliveries WHERE ${clauses.join(' AND ')} ORDER BY COALESCE(sent_at, created_at) DESC LIMIT 1`,
+        )
+        .get(...params) as Record<string, unknown> | undefined;
+      return row ? mapBridgeDeliveryRow(row) : null;
+    },
+
+    acquireOrRenewWatcherLease(
+      instanceId: string,
+      ownerPid: number,
+      nowMs = Date.now(),
+      ttlMs = 30_000,
+    ): { readonly acquired: boolean; readonly lease: WatcherLease } {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db
+          .prepare(`SELECT value FROM schema_meta WHERE key = 'watcher_lease_json'`)
+          .get() as { value?: string } | undefined;
+        const existing = row?.value ? safeParseJson<WatcherLease | null>(row.value, null) : null;
+
+        const canTake =
+          !existing ||
+          existing.instanceId === instanceId ||
+          existing.expiresAtMs <= nowMs ||
+          (existing.ownerPid !== ownerPid && !isPidAlive(existing.ownerPid));
+
+        if (!canTake && existing) {
+          db.exec('COMMIT');
+          return { acquired: false, lease: existing };
+        }
+
+        const nextLease: WatcherLease = {
+          ownerPid,
+          instanceId,
+          acquiredAtMs:
+            existing && existing.instanceId === instanceId ? existing.acquiredAtMs : nowMs,
+          expiresAtMs: nowMs + Math.max(5_000, ttlMs),
+        };
+        db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(
+          'watcher_lease_json',
+          JSON.stringify(nextLease),
+        );
+        db.exec('COMMIT');
+        return { acquired: true, lease: nextLease };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    releaseWatcherLease(instanceId: string): boolean {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db
+          .prepare(`SELECT value FROM schema_meta WHERE key = 'watcher_lease_json'`)
+          .get() as { value?: string } | undefined;
+        const existing = row?.value ? safeParseJson<WatcherLease | null>(row.value, null) : null;
+        if (!existing || existing.instanceId !== instanceId) {
+          db.exec('COMMIT');
+          return false;
+        }
+        db.prepare(`DELETE FROM schema_meta WHERE key = 'watcher_lease_json'`).run();
+        db.exec('COMMIT');
+        return true;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
   };
 }

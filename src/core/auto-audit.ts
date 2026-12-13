@@ -1,10 +1,13 @@
+import { classifyModifiedFile, evaluateAuditRisk } from './audit-risk.js';
 import type { LedgerStore } from './db.js';
 import { getTranscriptPath } from './paths.js';
 import { extractAuditEvidence, extractTurnDigestFromReply } from './transcript.js';
 import type {
   AuditEvidence,
   AuditRecord,
+  AuditRiskAssessment,
   AuditVerdict,
+  AutoAuditPolicy,
   ConversationSummary,
   MemoryConsentStatus,
   ReportRecord,
@@ -27,54 +30,32 @@ export interface AutoLlmAuditTriggerInput {
   readonly hasLsEndpoint: boolean;
   readonly memoryConsent: MemoryConsentStatus;
   readonly autoLlmAudit?: boolean;
+  readonly autoAuditPolicy?: AutoAuditPolicy;
+  readonly maxAutoAuditsPerHour?: number;
+  readonly autoAuditsLastHour?: number;
   readonly ticketId?: string | null;
   readonly nowMs: number;
   readonly recentWindowMs?: number;
 }
 
-const DOC_OR_ASSET_RE = /\.(md|mdx|txt|rst|adoc|png|jpe?g|webp|gif|svg|ico|log)$/i;
-const STYLE_ONLY_RE = /\.(css|scss|less)$/i;
+export interface AutoLlmAuditDecision {
+  readonly trigger: boolean;
+  readonly skipReason?:
+    | 'disabled'
+    | 'policy_off'
+    | 'not_ready'
+    | 'already_audited'
+    | 'low_risk'
+    | 'quota_exceeded';
+  readonly risk: AuditRiskAssessment | null;
+}
 
-// 复杂度与风险门禁：跳过纯文档、纯样式或已验证单文件微调，仅对复杂/易错/高风险任务放行独立 LLM 二审
+// 兼容既有复杂度判定导出，内部统一委托确定性风险评估器
 export function isComplexAuditCandidate(
   audit: AuditRecord,
   ticketId: string | null = null,
 ): boolean {
-  const ev = audit.evidence;
-  const modifiedFiles = ev?.modifiedFiles ?? [];
-  const commands = ev?.commands ?? [];
-  const lastCmd = commands.length > 0 ? commands[commands.length - 1] : undefined;
-  const lastCmdFailed = lastCmd !== undefined && lastCmd.exitCode !== null && lastCmd.exitCode !== 0;
-
-  const codeFiles = modifiedFiles.filter((f) => !DOC_OR_ASSET_RE.test(f.trim()));
-  const isDocOrAssetOnly = modifiedFiles.length > 0 && codeFiles.length === 0;
-  if (
-    isDocOrAssetOnly &&
-    !lastCmdFailed &&
-    audit.verdict !== 'contradiction' &&
-    audit.verdict !== 'failed'
-  ) {
-    return false;
-  }
-
-  const hasHardRisk =
-    audit.verdict === 'contradiction' ||
-    audit.verdict === 'failed' ||
-    audit.verdict === 'incomplete' ||
-    (ev?.claimRisks?.length ?? 0) > 0 ||
-    lastCmdFailed;
-  if (hasHardRisk) return true;
-
-  if (codeFiles.length === 0) return false;
-
-  const logicFiles = codeFiles.filter((f) => !STYLE_ONLY_RE.test(f.trim()));
-  if (codeFiles.length >= 3) return true;
-  if (logicFiles.length >= 2) return true;
-  if ((ev?.errors?.length ?? 0) >= 2) return true;
-  if (logicFiles.length >= 1 && commands.length === 0) return true;
-  if (logicFiles.length >= 1 && commands.length >= 6) return true;
-  if (Boolean(ticketId) && logicFiles.length >= 1) return true;
-  return false;
+  return evaluateAuditRisk(audit.evidence, { ticketId }).shouldAutoDeepAudit;
 }
 
 export interface RunAutoAuditInput {
@@ -116,39 +97,91 @@ export function shouldAutoAuditFinishedConversation(
   return auditedMs < conv.lastModifiedMs;
 }
 
-// 判定近期刚结束代码变更或命中硬风险的普通项目对话，是否应自动拉起独立 LLM 二审
-export function shouldTriggerAutoLlmAudit(input: AutoLlmAuditTriggerInput): boolean {
-  if (!input.hasLsEndpoint) return false;
-  if (input.memoryConsent !== 'granted') return false;
-  if (input.autoLlmAudit === false) return false;
+// 综合三档二审策略、风险分级、SQLite 持久化状态与小时配额，返回可解释调度决策
+export function evaluateAutoLlmAuditDecision(
+  input: AutoLlmAuditTriggerInput,
+): AutoLlmAuditDecision {
+  if (!input.hasLsEndpoint || input.memoryConsent !== 'granted') {
+    return { trigger: false, skipReason: 'disabled', risk: null };
+  }
+
+  const effectivePolicy: AutoAuditPolicy =
+    input.autoAuditPolicy ?? (input.autoLlmAudit === false ? 'off' : 'risk_based');
+  if (effectivePolicy === 'off' || input.autoLlmAudit === false) {
+    return { trigger: false, skipReason: 'policy_off', risk: null };
+  }
 
   const { conv } = input;
-  if (!conv || conv.notFullyIdle || conv.stepCount < 2) return false;
+  if (!conv || conv.notFullyIdle || conv.stepCount < 2) {
+    return { trigger: false, skipReason: 'not_ready', risk: null };
+  }
   if (
     input.projectIsSystem ||
     input.projectIsOutsideProject ||
     !conv.projectId ||
     conv.projectId === 'outside-of-project'
   ) {
-    return false;
+    return { trigger: false, skipReason: 'not_ready', risk: null };
   }
   if (input.masterConversationId && conv.conversationId === input.masterConversationId) {
-    return false;
+    return { trigger: false, skipReason: 'not_ready', risk: null };
   }
-  if (input.isAuditorConversation || input.isInFlight) return false;
+  if (input.isAuditorConversation || input.isInFlight) {
+    return { trigger: false, skipReason: 'already_audited', risk: null };
+  }
 
   const windowMs = input.recentWindowMs ?? DEFAULT_RECENT_WINDOW_MS;
-  if (input.nowMs - conv.lastModifiedMs > windowMs) return false;
-  if (conv.lastModifiedMs <= input.ackMs) return false;
-  if (input.lastDispatchedMs >= conv.lastModifiedMs) return false;
+  if (input.nowMs - conv.lastModifiedMs > windowMs) {
+    return { trigger: false, skipReason: 'not_ready', risk: null };
+  }
+  if (conv.lastModifiedMs <= input.ackMs || input.lastDispatchedMs >= conv.lastModifiedMs) {
+    return { trigger: false, skipReason: 'already_audited', risk: null };
+  }
 
   const audit = input.latestAudit;
-  if (!audit || audit.conversationId !== conv.conversationId) return false;
-  if (audit.notes.startsWith('[独立二审')) return false;
-  const auditedMs = Date.parse(audit.auditedAt) || 0;
-  if (auditedMs < conv.lastModifiedMs) return false;
+  if (!audit || audit.conversationId !== conv.conversationId) {
+    return { trigger: false, skipReason: 'not_ready', risk: null };
+  }
+  if (
+    audit.auditTier === 'deep_ai' ||
+    audit.deepStatus === 'running' ||
+    audit.deepStatus === 'queued' ||
+    audit.deepStatus === 'completed' ||
+    audit.notes.startsWith('[独立二审')
+  ) {
+    return { trigger: false, skipReason: 'already_audited', risk: null };
+  }
 
-  return isComplexAuditCandidate(audit, input.ticketId ?? null);
+  const auditedMs = Date.parse(audit.auditedAt) || 0;
+  if (auditedMs < conv.lastModifiedMs) {
+    return { trigger: false, skipReason: 'not_ready', risk: null };
+  }
+
+  const risk = evaluateAuditRisk(audit.evidence, { ticketId: input.ticketId ?? null });
+
+  if (effectivePolicy === 'all_code_changes') {
+    const hasAnyCodeChange = (audit.evidence.modifiedFiles ?? []).some((f) => {
+      const cat = classifyModifiedFile(f);
+      return cat !== 'doc_or_asset';
+    });
+    if (!hasAnyCodeChange && risk.riskLevel !== 'high') {
+      return { trigger: false, skipReason: 'low_risk', risk };
+    }
+  } else if (!risk.shouldAutoDeepAudit) {
+    return { trigger: false, skipReason: 'low_risk', risk };
+  }
+
+  const maxPerHour = Math.max(1, input.maxAutoAuditsPerHour ?? 8);
+  if (typeof input.autoAuditsLastHour === 'number' && input.autoAuditsLastHour >= maxPerHour) {
+    return { trigger: false, skipReason: 'quota_exceeded', risk };
+  }
+
+  return { trigger: true, risk };
+}
+
+// 判定近期刚结束或进入待审的任务是否应自动拉起独立 LLM 二审
+export function shouldTriggerAutoLlmAudit(input: AutoLlmAuditTriggerInput): boolean {
+  return evaluateAutoLlmAuditDecision(input).trigger;
 }
 
 function formatLastCommandHint(evidence: AuditEvidence): string {
@@ -161,22 +194,34 @@ function formatLastCommandHint(evidence: AuditEvidence): string {
   return `（末条: ${snippet} ${exitText}）`;
 }
 
-// 方案 A：零 Token 确定性自动对拍引擎，从 transcript.jsonl 抽取客观证据并落库 audits + activity_events
+// 方案 A：零 Token 确定性自动对拍引擎，按工单起始步号切片抽取客观证据、评估风险并落库
 export function runAutoEvidenceAudit(
   store: LedgerStore,
   paths: ResolvedPaths,
   input: RunAutoAuditInput,
 ): { readonly audit: AuditRecord; readonly evidence: AuditEvidence } {
+  const asg = input.ticketId ? store.getAssignmentByConversation(input.conversationId) : null;
+  const extractOpts =
+    asg && asg.ticketId === input.ticketId && typeof asg.startStepIndex === 'number'
+      ? { sinceStepIndex: asg.startStepIndex }
+      : input.trigger === 'conv_turn_finished'
+        ? { latestTurnOnly: true }
+        : {};
   const evidence = extractAuditEvidence(
     input.conversationId,
     getTranscriptPath(paths.brainDir, input.conversationId),
-    input.trigger === 'conv_turn_finished' ? { latestTurnOnly: true } : {},
+    extractOpts,
   );
 
   let verdict: AuditVerdict = evidence.suggestedVerdict;
   if (verdict === 'pass_offline' && (input.pendingExternal?.length ?? 0) > 0) {
     verdict = 'pass_with_pending';
   }
+
+  const risk = evaluateAuditRisk(
+    { ...evidence, suggestedVerdict: verdict },
+    { ticketId: input.ticketId, pendingExternal: input.pendingExternal },
+  );
 
   const digestFields = extractTurnDigestFromReply(evidence.lastAssistantReply, {
     modifiedFiles: evidence.modifiedFiles,
@@ -210,12 +255,20 @@ export function runAutoEvidenceAudit(
     verdict,
     evidence,
     notes,
+    auditTier: 'rule_auto',
+    deepStatus: 'none',
+    riskLevel: risk.riskLevel,
+    riskScore: risk.riskScore,
+    riskReasons: risk.riskReasons,
   });
 
   store.insertActivityEvent(input.conversationId, input.projectId, 'audit', {
     auditId: audit.id,
     verdict: audit.verdict,
     notes: audit.notes,
+    auditTier: 'rule_auto',
+    riskLevel: risk.riskLevel,
+    riskScore: risk.riskScore,
     auto: true,
     trigger: input.trigger,
   });
