@@ -11,6 +11,7 @@ import type {
   MemoryKind,
   MemoryStats,
   MemorySyncReport,
+  MessageAttachmentInput,
   ModelOption,
   ProjectInfo,
   ProjectMemoryRecord,
@@ -34,6 +35,7 @@ export interface UiDispatchTicketInput {
   readonly conversationId?: string;
   readonly targetConversationId?: string;
   readonly deliverPrompt?: boolean;
+  readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface UiDispatchTicketResult {
@@ -46,6 +48,8 @@ export interface UiDispatchTicketResult {
   readonly deliveredToConversation?: boolean;
   readonly deliveryError?: string;
   readonly lsSource?: 'env' | 'daemon_hub' | 'none';
+  readonly attachmentCount?: number;
+  readonly attachmentPaths?: readonly string[];
 }
 
 export interface UiSendChatInput {
@@ -54,6 +58,7 @@ export interface UiSendChatInput {
   readonly projectId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
+  readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface UiSendChatResult {
@@ -63,6 +68,8 @@ export interface UiSendChatResult {
   readonly title?: string;
   readonly error?: string;
   readonly lsSource: 'env' | 'daemon_hub' | 'none';
+  readonly attachmentCount?: number;
+  readonly attachmentPaths?: readonly string[];
 }
 
 export interface UiMemoryControlInput {

@@ -1,3 +1,7 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { getConversationSummary } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
 import {
@@ -8,11 +12,20 @@ import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import type {
   AssignmentRecord,
+  MessageAttachmentInput,
   ProjectInfo,
   ResolvedPaths,
   RoleModelSettings,
+  SavedAttachmentInfo,
   TicketRecord,
 } from '../core/types.js';
+
+export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+
+interface PersistedAttachment extends SavedAttachmentInfo {
+  readonly dataBase64: string;
+}
 
 export interface TicketDispatchInput {
   readonly projectId?: string;
@@ -29,6 +42,7 @@ export interface TicketDispatchInput {
   readonly conversationId?: string;
   readonly targetConversationId?: string;
   readonly deliverPrompt?: boolean;
+  readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface TicketDispatchResult {
@@ -45,6 +59,80 @@ export interface TicketDispatchResult {
   readonly deliveredToConversation?: boolean;
   readonly deliveryError?: string;
   readonly lsSource?: 'env' | 'daemon_hub' | 'none';
+  readonly attachmentCount?: number;
+  readonly attachmentPaths?: readonly string[];
+}
+
+export function localPathToFileUri(localPath: string): string {
+  return pathToFileURL(path.resolve(localPath)).href;
+}
+
+function sanitizeAttachmentFileName(rawName: string, index: number): string {
+  const base = path.basename(String(rawName || '').trim());
+  const cleaned = base.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').replace(/^\.+/, '');
+  if (!cleaned) return `attachment_${index + 1}.bin`;
+  if (cleaned.length <= 96) return cleaned;
+  const ext = path.extname(cleaned).slice(0, 16);
+  const stem = path.basename(cleaned, ext).slice(0, Math.max(1, 96 - ext.length));
+  return `${stem}${ext}`;
+}
+
+// 将前端传入的 base64 图片/附件安全落盘到插件附件目录（严禁在日志或工具响应中保留 base64）
+export function persistAttachments(
+  attachmentsDir: string,
+  attachments?: readonly MessageAttachmentInput[],
+): readonly PersistedAttachment[] {
+  if (!attachments || attachments.length === 0) return [];
+  if (attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    throw new Error(`单次最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个图片或附件`);
+  }
+
+  fs.mkdirSync(attachmentsDir, { recursive: true });
+  const batchPrefix = `${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const saved: PersistedAttachment[] = [];
+
+  for (let i = 0; i < attachments.length; i += 1) {
+    const att = attachments[i]!;
+    const rawB64 = String(att.dataBase64 || '').trim();
+    const cleanBase64 = rawB64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+    if (!cleanBase64) {
+      throw new Error(`附件 "${att.name || i + 1}" 内容为空`);
+    }
+    const buf = Buffer.from(cleanBase64, 'base64');
+    if (buf.length === 0) {
+      throw new Error(`附件 "${att.name || i + 1}" 解码为空文件`);
+    }
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(
+        `附件 "${att.name || i + 1}" 体积超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB 上限`,
+      );
+    }
+
+    const safeName = sanitizeAttachmentFileName(att.name, i);
+    const storedName = `${batchPrefix}_${i + 1}_${safeName}`;
+    const localPath = path.resolve(attachmentsDir, storedName);
+    fs.writeFileSync(localPath, buf);
+
+    const mimeType = String(att.mimeType || '').trim() || 'application/octet-stream';
+    const isImage = mimeType.toLowerCase().startsWith('image/');
+    saved.push({
+      name: safeName,
+      mimeType,
+      localPath,
+      fileUri: localPathToFileUri(localPath),
+      isImage,
+      sizeBytes: buf.length,
+      dataBase64: cleanBase64,
+    });
+  }
+
+  return saved;
+}
+
+function appendAttachmentRefs(text: string, savedAttachments: readonly PersistedAttachment[]): string {
+  if (savedAttachments.length === 0) return text;
+  const refs = savedAttachments.map((att) => `- ${att.name}: ${att.localPath}`);
+  return `${text}\n\n[附带图片/附件]\n${refs.join('\n')}`;
 }
 
 export function buildWorkerDispatchPrompt(
@@ -184,9 +272,26 @@ async function postSendUserCascadeMessage(
   conversationId: string,
   text: string,
   fetchFn: typeof fetch,
+  savedAttachments: readonly PersistedAttachment[] = [],
 ): Promise<HttpCallOutcome<true>> {
+  const finalText = appendAttachmentRefs(text, savedAttachments);
+  const items: Array<Record<string, unknown>> = [{ text: finalText }];
+  const media: Array<Record<string, unknown>> = [];
+
+  for (const att of savedAttachments) {
+    if (att.isImage) {
+      media.push({
+        mimeType: att.mimeType,
+        inlineData: att.dataBase64,
+        uri: att.fileUri,
+      });
+    } else {
+      items.push({ item: { file: { absoluteUri: att.fileUri } } });
+    }
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), 15_000);
   try {
     const res = await fetchFn(
       `http://${ls.address}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`,
@@ -199,7 +304,8 @@ async function postSendUserCascadeMessage(
         },
         body: JSON.stringify({
           cascadeId: conversationId,
-          items: [{ text }],
+          items,
+          ...(media.length > 0 ? { media } : {}),
           blocking: false,
         }),
         signal: controller.signal,
@@ -235,10 +341,12 @@ export async function dispatchTicket(
     readonly env?: NodeJS.ProcessEnv;
     readonly fetchImpl?: typeof fetch;
     readonly defaultModels?: RoleModelSettings;
+    readonly attachmentsDir?: string;
   } = {},
 ): Promise<TicketDispatchResult> {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchImpl ?? fetch;
+  const attachmentsDir = opts.attachmentsDir ?? path.join(paths.dataDir, 'attachments');
   const projects = loadProjects(paths.projectsDir);
 
   // 分支 A：绑定已有对话 ID（若 deliverPrompt=true 则同时通过 SendUserCascadeMessage 推送任务正文）
@@ -329,9 +437,13 @@ export async function dispatchTicket(
     };
   }
 
+  const persisted = persistAttachments(attachmentsDir, input.attachments);
+  const attachmentPaths = persisted.map((a) => a.localPath);
+
   const projectId = input.projectId?.trim();
-  const title = input.title?.trim();
-  const prompt = input.prompt?.trim();
+  const rawPrompt = input.prompt?.trim() ?? '';
+  const prompt = rawPrompt || (persisted.length > 0 ? '请查看附带的图片/附件' : '');
+  const title = input.title?.trim() || (persisted.length > 0 ? persisted[0]!.name.slice(0, 36) : '');
   if (!projectId || !title || !prompt) {
     throw new Error(
       '创建并派发工单必须提供 projectId、title 与 prompt（或使用 bindTicketId + conversationId 绑定已有对话）',
@@ -398,7 +510,7 @@ export async function dispatchTicket(
     )!;
 
     const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
-      postSendUserCascadeMessage(endpoint, targetConvId, fullPrompt, fetchFn),
+      postSendUserCascadeMessage(endpoint, targetConvId, fullPrompt, fetchFn, persisted),
     );
     const delivered = Boolean(outcome?.ok);
     const deliveryError = outcome?.ok
@@ -413,6 +525,7 @@ export async function dispatchTicket(
       deliveredToConversation: delivered,
       deliveryError,
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
     });
 
     return {
@@ -425,80 +538,104 @@ export async function dispatchTicket(
       deliveredToConversation: delivered,
       ...(deliveryError ? { deliveryError } : {}),
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
     };
   }
 
   // 分支 C：新建对话并发送初始任务（优先 env，缺失时自动探测 daemon/hub_*.json）
+  // 存在图片/附件时采用两步投递：先 CreateConversation（省略 prompt），再通过 SendUserCascadeMessage 携带 media/items
   const selectedModel =
     input.model?.trim() ||
     (isSuperAgentRole ? opts.defaultModels?.superagent : opts.defaultModels?.worker) ||
     (isSuperAgentRole ? 'pro' : 'flash');
-  const requestBody: Record<string, unknown> = {
+  const createBodyBase: Record<string, unknown> = {
     ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
     ...(input.environmentId ? { environmentId: input.environmentId } : {}),
     title,
     tags,
     model: selectedModel,
-    prompt: [{ text: fullPrompt }],
   };
+  const requestBody: Record<string, unknown> = {
+    ...createBodyBase,
+    prompt: [{ text: appendAttachmentRefs(fullPrompt, persisted) }],
+  };
+  const createPostBody = persisted.length > 0 ? createBodyBase : requestBody;
   const endpointPath = '/product.v1.ConversationService/CreateConversation';
 
-  const { ls, outcome } = await runWithLsEndpoint<{ readonly conversationId: string }>(
-    paths,
-    env,
-    fetchFn,
-    async (endpoint) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
-      try {
-        const response = await fetchFn(`http://${endpoint.address}${endpointPath}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Connect-Protocol-Version': '1',
-            'x-antigravity-csrf-token': endpoint.csrfToken,
-          },
-          body: JSON.stringify(requestBody),
-          signal: controller.signal,
-        });
-        if (response.ok) {
-          const json = (await response.json()) as { conversation?: { id?: string } };
-          const convId = json.conversation?.id?.trim();
-          if (convId) {
+  const { ls, outcome } = await runWithLsEndpoint<{
+    readonly conversationId: string;
+    readonly deliveredToConversation: boolean;
+    readonly deliveryError?: string;
+  }>(paths, env, fetchFn, async (endpoint) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetchFn(`http://${endpoint.address}${endpointPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': endpoint.csrfToken,
+        },
+        body: JSON.stringify(createPostBody),
+        signal: controller.signal,
+      });
+      if (response.ok) {
+        const json = (await response.json()) as { conversation?: { id?: string } };
+        const convId = json.conversation?.id?.trim();
+        if (convId) {
+          if (persisted.length > 0) {
+            const sendOutcome = await postSendUserCascadeMessage(
+              endpoint,
+              convId,
+              fullPrompt,
+              fetchFn,
+              persisted,
+            );
             return {
               ok: true,
               status: response.status,
               retryable: false,
-              value: { conversationId: convId },
+              value: {
+                conversationId: convId,
+                deliveredToConversation: sendOutcome.ok,
+                ...(sendOutcome.ok ? {} : { deliveryError: sendOutcome.error }),
+              },
             };
           }
           return {
-            ok: false,
+            ok: true,
             status: response.status,
             retryable: false,
-            error: 'CreateConversation 未返回有效的 conversation.id',
+            value: { conversationId: convId, deliveredToConversation: true },
           };
         }
         return {
           ok: false,
           status: response.status,
-          retryable: response.status === 401 || response.status === 403,
-          error: `ConversationService 返回 HTTP ${response.status}`,
+          retryable: false,
+          error: 'CreateConversation 未返回有效的 conversation.id',
         };
-      } catch (err) {
-        return {
-          ok: false,
-          retryable: true,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      } finally {
-        clearTimeout(timer);
       }
-    },
-  );
+      return {
+        ok: false,
+        status: response.status,
+        retryable: response.status === 401 || response.status === 403,
+        error: `ConversationService 返回 HTTP ${response.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        retryable: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 
   if (outcome?.ok && outcome.value) {
-    const conversationId = outcome.value.conversationId;
+    const { conversationId, deliveredToConversation, deliveryError } = outcome.value;
     const assignment = store.upsertAssignmentForConversation({
       ticketId: ticket.id,
       conversationId,
@@ -511,8 +648,9 @@ export async function dispatchTicket(
       mode: 'direct_rpc',
       ticketId: ticket.id,
       title,
-      deliveredToConversation: true,
+      deliveredToConversation,
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
     });
     return {
       mode: 'direct_rpc',
@@ -522,8 +660,10 @@ export async function dispatchTicket(
       project,
       endpointPath,
       requestBody,
-      deliveredToConversation: true,
+      deliveredToConversation,
+      ...(deliveryError ? { deliveryError } : {}),
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
     };
   }
 
@@ -537,6 +677,7 @@ export async function dispatchTicket(
     ticketId: ticket.id,
     reason,
     lsSource,
+    ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
   });
 
   return {
@@ -551,6 +692,7 @@ export async function dispatchTicket(
     bashSnippet,
     fallbackReason: reason,
     lsSource,
+    ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
   };
 }
 
@@ -560,6 +702,7 @@ export interface SendSuperAgentMessageInput {
   readonly projectId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
+  readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface SendSuperAgentMessageResult {
@@ -569,6 +712,8 @@ export interface SendSuperAgentMessageResult {
   readonly title?: string;
   readonly error?: string;
   readonly lsSource: 'env' | 'daemon_hub' | 'none';
+  readonly attachmentCount?: number;
+  readonly attachmentPaths?: readonly string[];
 }
 
 // 首轮对话采用克制的意图识别提示：先理解聊天、背景同步、进度查询还是明确派单，绝不强行建单
@@ -617,13 +762,18 @@ export async function sendSuperAgentMessage(
     readonly env?: NodeJS.ProcessEnv;
     readonly fetchImpl?: typeof fetch;
     readonly defaultModels?: RoleModelSettings;
+    readonly attachmentsDir?: string;
   } = {},
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchImpl ?? fetch;
-  const message = input.message.trim();
+  const attachmentsDir = opts.attachmentsDir ?? path.join(paths.dataDir, 'attachments');
+  const persisted = persistAttachments(attachmentsDir, input.attachments);
+  const attachmentPaths = persisted.map((a) => a.localPath);
+  const message =
+    input.message.trim() || (persisted.length > 0 ? '请查看附带的图片/附件' : '');
   if (!message) {
-    throw new Error('消息内容不能为空');
+    throw new Error('消息内容或附件不能为空');
   }
 
   const projects = loadProjects(paths.projectsDir);
@@ -639,7 +789,7 @@ export async function sendSuperAgentMessage(
       ? `[背景项目：${contextProject.name}]\n${message}`
       : message;
     const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
-      postSendUserCascadeMessage(endpoint, existingConvId, followUpText, fetchFn),
+      postSendUserCascadeMessage(endpoint, existingConvId, followUpText, fetchFn, persisted),
     );
     const delivered = Boolean(outcome?.ok);
     const error = outcome?.ok
@@ -652,6 +802,7 @@ export async function sendSuperAgentMessage(
       delivered,
       preview: message.slice(0, 80),
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
     });
 
     return {
@@ -660,6 +811,7 @@ export async function sendSuperAgentMessage(
       delivered,
       ...(error ? { error } : {}),
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
     };
   }
 
@@ -676,99 +828,124 @@ export async function sendSuperAgentMessage(
         budgetChars: 1600,
       });
   const title = deriveChatTitle(message);
-  const requestBody: Record<string, unknown> = {
+  const firstTurnPrompt = isAuditorRole
+    ? `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
+        contextProject ? `目标项目：${contextProject.name} (projectId=${contextProject.id})\n` : ''
+      }\n${message}`
+    : buildSuperAgentChatFirstTurnPrompt(
+        message,
+        contextProject,
+        memoryContextBlock,
+        opts.defaultModels,
+      );
+
+  const createBodyBase: Record<string, unknown> = {
     ...(contextProject ? { projectId: contextProject.id } : {}),
     title,
     tags: isAuditorRole ? ['superagent-deck', 'superagent-audit'] : ['superagent-deck', 'superagent-chat'],
     model: chosenModel,
-    prompt: [
-      {
-        text: isAuditorRole
-          ? `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
-              contextProject ? `目标项目：${contextProject.name} (projectId=${contextProject.id})\n` : ''
-            }\n${message}`
-          : buildSuperAgentChatFirstTurnPrompt(
-              message,
-              contextProject,
-              memoryContextBlock,
-              opts.defaultModels,
-            ),
-      },
-    ],
   };
+  const requestBody: Record<string, unknown> =
+    persisted.length > 0
+      ? createBodyBase
+      : {
+          ...createBodyBase,
+          prompt: [{ text: firstTurnPrompt }],
+        };
 
-  const { ls, outcome } = await runWithLsEndpoint<{ readonly conversationId: string }>(
-    paths,
-    env,
-    fetchFn,
-    async (endpoint) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
-      try {
-        const res = await fetchFn(
-          `http://${endpoint.address}/product.v1.ConversationService/CreateConversation`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Connect-Protocol-Version': '1',
-              'x-antigravity-csrf-token': endpoint.csrfToken,
-            },
-            body: JSON.stringify(requestBody),
-            signal: controller.signal,
+  const { ls, outcome } = await runWithLsEndpoint<{
+    readonly conversationId: string;
+    readonly delivered: boolean;
+    readonly deliveryError?: string;
+  }>(paths, env, fetchFn, async (endpoint) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetchFn(
+        `http://${endpoint.address}/product.v1.ConversationService/CreateConversation`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': endpoint.csrfToken,
           },
-        );
-        if (res.ok) {
-          const json = (await res.json()) as { conversation?: { id?: string } };
-          const convId = json.conversation?.id?.trim();
-          if (convId) {
+          body: JSON.stringify(requestBody),
+          signal: controller.signal,
+        },
+      );
+      if (res.ok) {
+        const json = (await res.json()) as { conversation?: { id?: string } };
+        const convId = json.conversation?.id?.trim();
+        if (convId) {
+          if (persisted.length > 0) {
+            const sendOutcome = await postSendUserCascadeMessage(
+              endpoint,
+              convId,
+              firstTurnPrompt,
+              fetchFn,
+              persisted,
+            );
             return {
               ok: true,
               status: res.status,
               retryable: false,
-              value: { conversationId: convId },
+              value: {
+                conversationId: convId,
+                delivered: sendOutcome.ok,
+                ...(sendOutcome.ok ? {} : { deliveryError: sendOutcome.error }),
+              },
             };
           }
           return {
-            ok: false,
+            ok: true,
             status: res.status,
             retryable: false,
-            error: 'CreateConversation 未返回有效的 conversation.id',
+            value: { conversationId: convId, delivered: true },
           };
         }
         return {
           ok: false,
           status: res.status,
-          retryable: res.status === 401 || res.status === 403,
-          error: `ConversationService 返回 HTTP ${res.status}`,
+          retryable: false,
+          error: 'CreateConversation 未返回有效的 conversation.id',
         };
-      } catch (err) {
-        return {
-          ok: false,
-          retryable: true,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      } finally {
-        clearTimeout(timer);
       }
-    },
-  );
+      return {
+        ok: false,
+        status: res.status,
+        retryable: res.status === 401 || res.status === 403,
+        error: `ConversationService 返回 HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        retryable: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 
   const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
   if (outcome?.ok && outcome.value) {
-    const convId = outcome.value.conversationId;
+    const { conversationId: convId, delivered, deliveryError } = outcome.value;
     store.insertActivityEvent(convId, contextProject?.id ?? null, 'chat', {
       mode: 'created_conversation',
       title,
-      delivered: true,
+      delivered,
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
     });
     return {
       mode: 'created_conversation',
       conversationId: convId,
-      delivered: true,
+      delivered,
       title,
+      ...(deliveryError ? { error: deliveryError } : {}),
       lsSource,
+      ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
     };
   }
 
@@ -778,5 +955,6 @@ export async function sendSuperAgentMessage(
     delivered: false,
     error: outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）',
     lsSource,
+    ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
   };
 }

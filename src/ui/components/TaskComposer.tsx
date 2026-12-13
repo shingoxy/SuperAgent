@@ -1,10 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DeckLiveState,
   ModelOption,
   ProjectDeckCard,
   RoleModelSettings,
 } from '../../core/types.js';
+import {
+  extractFilesFromClipboard,
+  formatAttachmentSize,
+  readFilesToAttachments,
+  toAttachmentPayloads,
+  type UiAttachmentItem,
+} from '../attachments';
 import type {
   HostCapabilitiesSummary,
   UiDispatchTicketInput,
@@ -92,6 +99,25 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const [bindConvId, setBindConvId] = useState('');
+  const [attachments, setAttachments] = useState<readonly UiAttachmentItem[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const addAttachmentFiles = async (files: FileList | readonly File[]) => {
+    setErrorMsg(null);
+    try {
+      const next = await readFilesToAttachments(files, attachments.length);
+      if (next.length > 0) {
+        setAttachments((prev) => [...prev, ...next]);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  };
 
   const { activeProjects, idleProjects, systemProjects } = useMemo(() => {
     const active: ProjectDeckCard[] = [];
@@ -207,11 +233,13 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const handleChatSubmit = async () => {
     const goal = promptText.trim();
-    if (!goal || submitting) return;
+    if ((!goal && attachments.length === 0) || submitting) return;
 
     const target = resolveSelectedConversationId();
     if (!target.ok) return;
 
+    const payloadAttachments =
+      attachments.length > 0 ? toAttachmentPayloads(attachments) : undefined;
     setSubmitting(true);
     setErrorMsg(null);
     setChatSent(false);
@@ -223,6 +251,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
         ...(target.id ? { conversationId: target.id } : {}),
         ...(selectedProjectId !== SUPERAGENT_TARGET_ID ? { projectId: selectedProjectId } : {}),
         model,
+        ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
       });
       setLastChatResult(res);
       if (res.mode === 'created_conversation' && res.conversationId) {
@@ -233,6 +262,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
         setPromptText('');
         setTitleText('');
         setCustomConvId('');
+        setAttachments([]);
       }
       onDispatched?.();
     } catch (err) {
@@ -244,13 +274,16 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const handleDispatchSubmit = async () => {
     const goal = promptText.trim();
-    if (!goal || submitting) return;
+    if ((!goal && attachments.length === 0) || submitting) return;
 
     const target = resolveSelectedConversationId();
     if (!target.ok) return;
 
-    const title = deriveTitle(titleText, goal);
+    const effectiveGoal = goal || '请查看附带的图片/附件';
+    const title = deriveTitle(titleText, goal || attachments[0]?.name || effectiveGoal);
     const isSuperAgent = selectedProjectId === SUPERAGENT_TARGET_ID;
+    const payloadAttachments =
+      attachments.length > 0 ? toAttachmentPayloads(attachments) : undefined;
     setSubmitting(true);
     setErrorMsg(null);
     setChatSent(false);
@@ -260,12 +293,13 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       const result = await onDispatch({
         projectId: isSuperAgent ? 'outside-of-project' : selectedProjectId,
         title,
-        prompt: goal,
+        prompt: effectiveGoal,
         role: isSuperAgent ? 'superagent' : 'worker',
         heartbeatIntervalMin,
         model,
         pinned,
         ...(target.id ? { targetConversationId: target.id } : {}),
+        ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
       });
       setLastTargetedExisting(Boolean(target.id));
       setLastDispatchResult(result);
@@ -273,6 +307,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       setTitleText('');
       setCustomConvId('');
       setBindConvId('');
+      setAttachments([]);
       onDispatched?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -291,7 +326,11 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const handleSendToChatClick = async () => {
     const goal = promptText.trim();
-    if (!goal || submitting) return;
+    if ((!goal && attachments.length === 0) || submitting) return;
+    if (attachments.length > 0) {
+      setErrorMsg('当前对话通道不支持附带图片/文件，请点击「发送给 SuperAgent ↑」或「建单并下达 ↓」直连发送');
+      return;
+    }
 
     let msg: string;
     if (mode === 'chat') {
@@ -392,7 +431,21 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       </div>
 
       {open && (
-        <div className="composer-body">
+        <div
+          className={`composer-body${dragActive ? ' composer-drop-active' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragActive(false);
+            if (e.dataTransfer?.files?.length) {
+              void addAttachmentFiles(e.dataTransfer.files);
+            }
+          }}
+        >
           <div className="composer-modes" role="tablist" aria-label="交互模式">
             <button
               type="button"
@@ -580,11 +633,18 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             rows={2}
             placeholder={
               mode === 'chat'
-                ? '跟 SuperAgent 聊聊、同步项目近况或交代想法（由它自行判断是否需要拆单）... Ctrl+Enter 发送'
-                : '写下要立即执行的工单目标与验收要求（如：排查某项目失败用例并整理汇总送审）... Ctrl+Enter 建单下达'
+                ? '跟 SuperAgent 聊聊、同步项目近况或交代想法（支持 Ctrl+V 粘贴截图 / 拖拽图片或附件）... Ctrl+Enter 发送'
+                : '写下要立即执行的工单目标与验收要求（支持 Ctrl+V 粘贴截图 / 拖拽图片或附件）... Ctrl+Enter 建单下达'
             }
             value={promptText}
             onChange={(e) => setPromptText(e.target.value)}
+            onPaste={(e) => {
+              const files = extractFilesFromClipboard(e.clipboardData);
+              if (files.length > 0) {
+                e.preventDefault();
+                void addAttachmentFiles(files);
+              }
+            }}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault();
@@ -593,12 +653,64 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             }}
           />
 
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="sr-only-input"
+            data-testid="composer-file-input"
+            aria-label="选择图片或附件"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void addAttachmentFiles(e.target.files);
+              }
+              e.target.value = '';
+            }}
+          />
+
+          {attachments.length > 0 && (
+            <div className="attachment-strip" data-testid="composer-attachments">
+              {attachments.map((att) => (
+                <div key={att.id} className="attachment-chip">
+                  {att.isImage && att.previewUrl ? (
+                    <img src={att.previewUrl} alt={att.name} className="attachment-thumb" />
+                  ) : (
+                    <span aria-hidden="true">📄</span>
+                  )}
+                  <span className="attachment-name" title={att.name}>
+                    {att.name}
+                  </span>
+                  {typeof att.sizeBytes === 'number' && (
+                    <small className="card-meta">{formatAttachmentSize(att.sizeBytes)}</small>
+                  )}
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => removeAttachment(att.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="card-actions">
+            <button
+              type="button"
+              className="btn"
+              data-testid="composer-attach-btn"
+              disabled={submitting || attachments.length >= 5}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              📎 图片/附件{attachments.length > 0 ? ` (${attachments.length}/5)` : ''}
+            </button>
             <button
               type="button"
               className="btn btn-accent"
               data-testid="composer-submit-btn"
-              disabled={submitting || !promptText.trim()}
+              disabled={submitting || (!promptText.trim() && attachments.length === 0)}
               onClick={() => void handlePrimarySubmit()}
             >
               {submitting
@@ -615,7 +727,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 type="button"
                 className="btn btn-primary"
                 data-testid="composer-send-chat-btn"
-                disabled={submitting || !promptText.trim()}
+                disabled={submitting || (!promptText.trim() && attachments.length === 0)}
                 onClick={() => void handleSendToChatClick()}
               >
                 发到当前对话
@@ -639,13 +751,21 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               {lastChatResult?.mode === 'created_conversation' && (
                 <div>
                   ✓ 已新建 SuperAgent 对话 ({lastChatResult.conversationId})
-                  并发送消息（未强行建单，由它自行判断后续动作）
+                  并发送消息
+                  {lastChatResult.attachmentCount
+                    ? `（附带 ${lastChatResult.attachmentCount} 个图片/附件）`
+                    : ''}
+                  （未强行建单，由它自行判断后续动作）
                 </div>
               )}
 
               {lastChatResult?.mode === 'sent_existing' && (
                 <div>
-                  ✓ 已发送至会话 ({lastChatResult.conversationId})，等待 SuperAgent 回复
+                  ✓ 已发送至会话 ({lastChatResult.conversationId})
+                  {lastChatResult.attachmentCount
+                    ? `（附带 ${lastChatResult.attachmentCount} 个图片/附件）`
+                    : ''}
+                  ，等待 SuperAgent 回复
                 </div>
               )}
 
@@ -658,8 +778,11 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
               {lastDispatchResult?.mode === 'direct_rpc' && !lastTargetedExisting && (
                 <div>
-                  ✓ 已自动创建会话 ({lastDispatchResult.conversationId}) 并下发任务 · 工单{' '}
-                  {lastDispatchResult.ticket.id}
+                  ✓ 已自动创建会话 ({lastDispatchResult.conversationId}) 并下发任务
+                  {lastDispatchResult.attachmentCount
+                    ? `（附带 ${lastDispatchResult.attachmentCount} 个图片/附件）`
+                    : ''}{' '}
+                  · 工单 {lastDispatchResult.ticket.id}
                 </div>
               )}
 
@@ -667,8 +790,11 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 (lastDispatchResult?.mode === 'bound' &&
                   lastDispatchResult.deliveredToConversation === true)) && (
                 <div>
-                  ✓ 已将任务下发至会话 ({lastDispatchResult.conversationId}) · 工单{' '}
-                  {lastDispatchResult.ticket.id}
+                  ✓ 已将任务下发至会话 ({lastDispatchResult.conversationId})
+                  {lastDispatchResult.attachmentCount
+                    ? `（附带 ${lastDispatchResult.attachmentCount} 个图片/附件）`
+                    : ''}{' '}
+                  · 工单 {lastDispatchResult.ticket.id}
                 </div>
               )}
 

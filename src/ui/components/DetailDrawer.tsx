@@ -1,5 +1,10 @@
 import React, { useState } from 'react';
-import type { MemoryKind, TicketControlAction, TicketDetailPayload } from '../../core/types.js';
+import type {
+  MemoryKind,
+  MessageAttachmentInput,
+  TicketControlAction,
+  TicketDetailPayload,
+} from '../../core/types.js';
 import type { UiMemoryControlInput } from '../bridge.js';
 import { formatLocalClockTime } from '../time';
 
@@ -13,6 +18,7 @@ export interface DetailDrawerProps {
     conversationId: string,
     text: string,
     projectId: string,
+    attachments?: readonly MessageAttachmentInput[],
   ) => Promise<void>;
 }
 

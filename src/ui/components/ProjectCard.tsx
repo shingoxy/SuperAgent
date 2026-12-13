@@ -1,12 +1,19 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   AuditVerdict,
+  MessageAttachmentInput,
   PipelineStepState,
   ProjectDeckCard,
   ProjectStatus,
   TicketControlAction,
   TicketStage,
 } from '../../core/types.js';
+import {
+  extractFilesFromClipboard,
+  readFilesToAttachments,
+  toAttachmentPayloads,
+  type UiAttachmentItem,
+} from '../attachments';
 import type { DeckSurface, HostCapabilitiesSummary } from '../bridge.js';
 
 export interface ProjectCardProps {
@@ -21,8 +28,9 @@ export interface ProjectCardProps {
     conversationId: string,
     text: string,
     projectId: string,
+    attachments?: readonly MessageAttachmentInput[],
   ) => Promise<void>;
-  readonly onSelect: (card: ProjectDeckCard) => void;
+  readonly onSelect: (card: ProjectDeckCard, conversationId?: string) => void;
   readonly onControl: (
     action: TicketControlAction,
     card: ProjectDeckCard,
@@ -43,6 +51,8 @@ interface WorkerNodeItem {
   readonly stateTone: '' | 'warn' | 'crit' | 'done';
   readonly toolName: string | null;
   readonly lastActivityMs: number;
+  readonly conversationId?: string;
+  readonly isFinished?: boolean;
 }
 
 const STATUS_LABELS: Readonly<Record<ProjectStatus, string>> = {
@@ -115,14 +125,27 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
 
   const workers: WorkerNodeItem[] = [];
   const usedConvIds = new Set<string>();
-  const { heartbeatOverdue, summaryPacket, latestReport, liveSnapshots, activeConversations } = card;
+  const {
+    heartbeatOverdue,
+    summaryPacket,
+    latestReport,
+    liveSnapshots,
+    activeConversations,
+    recentConversations,
+    turnDigest,
+  } = card;
 
   for (let i = 0; i < primaryTickets.length && workers.length < 4; i += 1) {
     const ticket = primaryTickets[i]!;
     const snap = liveSnapshots[i] ?? (i === 0 ? liveSnapshots[0] : undefined);
     const conv = activeConversations[i] ?? (i === 0 ? activeConversations[0] : undefined);
+    const convId =
+      conv?.conversationId ??
+      snap?.conversationId ??
+      (i === 0 ? latestReport?.conversationId ?? recentConversations[0]?.conversationId : undefined);
     if (conv) usedConvIds.add(conv.conversationId);
     if (snap) usedConvIds.add(snap.conversationId);
+    if (convId) usedConvIds.add(convId);
 
     const st: ProjectStatus = snap?.isStalled
       ? 'stalled'
@@ -133,6 +156,8 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
           : ticket.stage === 'person/review'
             ? 'review'
             : 'working';
+    const isTicketFinished =
+      !conv && (ticket.stage === 'person/review' || !OPEN_TICKET_STAGES.has(ticket.stage));
     const meta = workerStateForStatus(st, i === 0 && heartbeatOverdue);
 
     const summary = snap?.isStalled
@@ -151,6 +176,8 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       stateTone: meta.tone,
       toolName: snap?.toolName ?? null,
       lastActivityMs: snap?.lastStepMs ?? card.lastActivityMs,
+      conversationId: convId,
+      isFinished: isTicketFinished,
     });
   }
 
@@ -175,6 +202,8 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       stateTone: meta.tone,
       toolName: snap?.toolName ?? null,
       lastActivityMs: snap?.lastStepMs ?? conv.lastModifiedMs,
+      conversationId: conv.conversationId,
+      isFinished: false,
     });
   }
 
@@ -183,12 +212,52 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
     if (usedConvIds.has(snap.conversationId)) continue;
     usedConvIds.add(snap.conversationId);
 
+    // 区分仍在执行的快照与近期刚结束的对话快照，避免已结束子会话被误判为「执行中」
+    const recentConv = recentConversations.find((c) => c.conversationId === snap.conversationId) ?? null;
+    const isActiveConv = activeConversations.some((c) => c.conversationId === snap.conversationId);
+    const isFinished =
+      !isActiveConv &&
+      (recentConv
+        ? !recentConv.notFullyIdle && recentConv.status !== 'CASCADE_RUN_STATUS_RUNNING'
+        : snap.status === 'DONE');
+    const isUnackedDigest = Boolean(
+      turnDigest && turnDigest.conversationId === snap.conversationId && !turnDigest.acknowledged,
+    );
+
+    if (isFinished && !isUnackedDigest && workers.length > 0) {
+      continue;
+    }
+
+    if (isFinished) {
+      const st: ProjectStatus = isUnackedDigest ? 'review' : 'idle';
+      workers.push({
+        key: `snap_${snap.conversationId}`,
+        badge: `AG / 0${workers.length + 1}`,
+        title:
+          recentConv?.title ||
+          (isUnackedDigest ? turnDigest?.title : undefined) ||
+          `会话 ${snap.conversationId.slice(0, 8)}`,
+        summary:
+          isUnackedDigest && turnDigest?.whatGenerated
+            ? turnDigest.whatGenerated
+            : snap.summary || recentConv?.preview || '本轮已结束',
+        workerStatus: st,
+        stateLabel: isUnackedDigest ? '已完成 · 待确认' : '已结束',
+        stateTone: 'done',
+        toolName: snap.toolName,
+        lastActivityMs: recentConv?.lastModifiedMs ?? snap.lastStepMs,
+        conversationId: snap.conversationId,
+        isFinished: true,
+      });
+      continue;
+    }
+
     const st: ProjectStatus = snap.isStalled ? 'stalled' : 'working';
     const meta = workerStateForStatus(st, false);
     workers.push({
       key: `snap_${snap.conversationId}`,
       badge: `AG / 0${workers.length + 1}`,
-      title: `会话 ${snap.conversationId.slice(0, 8)}`,
+      title: recentConv?.title || `会话 ${snap.conversationId.slice(0, 8)}`,
       summary: snap.isStalled
         ? `静默超时 — 疑似等待人工工具审批或卡死 (${snap.silentSeconds}s)`
         : snap.summary,
@@ -197,6 +266,30 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       stateTone: meta.tone,
       toolName: snap.toolName,
       lastActivityMs: snap.lastStepMs,
+      conversationId: snap.conversationId,
+      isFinished: false,
+    });
+  }
+
+  if (
+    turnDigest &&
+    !turnDigest.acknowledged &&
+    !usedConvIds.has(turnDigest.conversationId) &&
+    workers.length < 4
+  ) {
+    usedConvIds.add(turnDigest.conversationId);
+    workers.push({
+      key: `digest_${turnDigest.conversationId}`,
+      badge: `AG / 0${workers.length + 1}`,
+      title: turnDigest.title || `会话 ${turnDigest.conversationId.slice(0, 8)}`,
+      summary: turnDigest.whatGenerated,
+      workerStatus: 'review',
+      stateLabel: '已完成 · 待确认',
+      stateTone: 'done',
+      toolName: null,
+      lastActivityMs: Date.parse(turnDigest.finishedAt) || card.lastActivityMs,
+      conversationId: turnDigest.conversationId,
+      isFinished: true,
     });
   }
 
@@ -208,7 +301,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       Boolean(card.latestAudit))
   ) {
     const meta = workerStateForStatus(card.status, heartbeatOverdue);
-    const recent = card.recentConversations[0];
+    const recent = recentConversations[0];
     workers.push({
       key: `sum_${card.project.id}`,
       badge: 'AG / 01',
@@ -219,6 +312,8 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       stateTone: meta.tone,
       toolName: null,
       lastActivityMs: card.lastActivityMs,
+      conversationId: recent?.conversationId ?? turnDigest?.conversationId,
+      isFinished: card.status === 'idle' || card.status === 'review',
     });
   }
 
@@ -246,7 +341,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   onOpenWorkspace,
 }) => {
   const [replyText, setReplyText] = useState('');
+  const [replyAttachments, setReplyAttachments] = useState<readonly UiAttachmentItem[]>([]);
+  const [replyError, setReplyError] = useState<string | null>(null);
   const [replyBusy, setReplyBusy] = useState(false);
+  const replyFileRef = useRef<HTMLInputElement>(null);
 
   const {
     project,
@@ -263,13 +361,33 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
     progressPct,
   } = card;
 
+  const addReplyFiles = async (files: FileList | readonly File[]) => {
+    setReplyError(null);
+    try {
+      const next = await readFilesToAttachments(files, replyAttachments.length);
+      if (next.length > 0) {
+        setReplyAttachments((prev) => [...prev, ...next]);
+      }
+    } catch (err) {
+      setReplyError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const submitQuickReply = async () => {
     const trimmed = replyText.trim();
-    if (!trimmed || !turnDigest || !onQuickReply || replyBusy) return;
+    if ((!trimmed && replyAttachments.length === 0) || !turnDigest || !onQuickReply || replyBusy) {
+      return;
+    }
     setReplyBusy(true);
+    setReplyError(null);
     try {
-      await onQuickReply(turnDigest.conversationId, trimmed, project.id);
+      const payloads =
+        replyAttachments.length > 0 ? toAttachmentPayloads(replyAttachments) : undefined;
+      await onQuickReply(turnDigest.conversationId, trimmed, project.id, payloads);
       setReplyText('');
+      setReplyAttachments([]);
+    } catch (err) {
+      setReplyError(err instanceof Error ? err.message : String(err));
     } finally {
       setReplyBusy(false);
     }
@@ -279,6 +397,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   const fxClass = `fx-${status}`;
   const doneSteps = countDoneSteps(card);
   const workers = compact ? [] : extractProjectWorkers(card);
+  const digestWorkerIdx = turnDigest
+    ? (() => {
+        const hit = workers.findIndex((w) => w.conversationId === turnDigest.conversationId);
+        return hit >= 0 ? hit : 0;
+      })()
+    : -1;
 
   const issueCls = status === 'blocked' || status === 'stalled' ? ' is-issue' : '';
   const decisionCls = status === 'attention' ? ' is-decision' : '';
@@ -385,89 +509,152 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
       {/* 第 4 层：项目下辖 Child Worker 卡片 */}
       {workers.length > 0 && (
         <div className={`branch-workers${workers.length > 1 ? ' is-multi' : ''}`}>
-          {workers.map((worker, idx) => (
-            <article
-              key={worker.key}
-              className={`worker-node${idx === 0 ? ` ${fxClass}` : ''}${
-                worker.workerStatus === 'attention' ? ' is-decision' : ''
-              }${
-                worker.workerStatus === 'blocked' || worker.workerStatus === 'stalled'
-                  ? ' is-issue'
-                  : ''
-              }`}
-              data-node-id={`worker-${project.id}-${idx}`}
-            >
-              <div className="worker-row">
-                <small className="worker-id">{worker.badge}</small>
-                <span className={`worker-state ${worker.stateTone}`}>● {worker.stateLabel}</span>
-              </div>
+          {workers.map((worker, idx) => {
+            const hasMatchingAudit = Boolean(
+              latestAudit &&
+                (!worker.conversationId || latestAudit.conversationId === worker.conversationId),
+            );
+            const workerSteps = worker.isFinished
+              ? {
+                  execute: 'done' as const,
+                  summarize: 'done' as const,
+                  auditSubmit: hasMatchingAudit ? ('done' as const) : ('active' as const),
+                  verified: hasMatchingAudit ? ('done' as const) : ('pending' as const),
+                }
+              : pipelineSteps;
+            const workerDoneSteps = worker.isFinished ? (hasMatchingAudit ? 4 : 2) : doneSteps;
+            const workerFx = worker.isFinished
+              ? ''
+              : idx === 0
+                ? fxClass
+                : `fx-${worker.workerStatus}`;
 
-              <div className="worker-title">{worker.title}</div>
-              <p className="worker-summary">{worker.summary}</p>
+            return (
+              <article
+                key={worker.key}
+                className={`worker-node${workerFx ? ` ${workerFx}` : ''}${
+                  worker.workerStatus === 'attention' ? ' is-decision' : ''
+                }${
+                  worker.workerStatus === 'blocked' || worker.workerStatus === 'stalled'
+                    ? ' is-issue'
+                    : ''
+                }`}
+                data-node-id={`worker-${project.id}-${idx}`}
+                data-worker-conv-id={worker.conversationId ?? ''}
+                data-worker-status={worker.workerStatus}
+              >
+                <div className="worker-row">
+                  <small className="worker-id">{worker.badge}</small>
+                  <span className={`worker-state ${worker.stateTone}`}>● {worker.stateLabel}</span>
+                </div>
 
-              <div className="step-track" aria-label="阶段进度轨道">
-                <i className={stepSegClass(pipelineSteps.execute)} title="① 执行" />
-                <i className={stepSegClass(pipelineSteps.summarize)} title="② 汇总" />
-                <i className={stepSegClass(pipelineSteps.auditSubmit)} title="③ 送审" />
-                <i className={stepSegClass(pipelineSteps.verified)} title="④ 核验" />
-              </div>
+                <div className="worker-title">{worker.title}</div>
+                <p className="worker-summary">{worker.summary}</p>
 
-              <div className="worker-base">
-                <span>
-                  {doneSteps} / 4 步{worker.toolName ? ` · ${worker.toolName}` : ''}
-                </span>
-                {idx === 0 && secondsSinceWorkerReport !== null && (
-                  <span
-                    data-testid="heartbeat-indicator"
-                    style={{ color: heartbeatOverdue ? 'var(--c-red)' : undefined }}
-                  >
-                    {heartbeatOverdue
-                      ? `汇报已逾期 (${Math.floor(secondsSinceWorkerReport / 60)}m)`
-                      : `上次汇报 ${Math.floor(secondsSinceWorkerReport / 60)}m 前`}
+                <div className="step-track" aria-label="阶段进度轨道">
+                  <i className={stepSegClass(workerSteps.execute)} title="① 执行" />
+                  <i className={stepSegClass(workerSteps.summarize)} title="② 汇总" />
+                  <i className={stepSegClass(workerSteps.auditSubmit)} title="③ 送审" />
+                  <i className={stepSegClass(workerSteps.verified)} title="④ 核验" />
+                </div>
+
+                <div className="worker-base">
+                  <span>
+                    {workerDoneSteps} / 4 步{worker.toolName ? ` · ${worker.toolName}` : ''}
                   </span>
-                )}
-                <span>{formatRelativeTime(worker.lastActivityMs)}</span>
-              </div>
-
-              {idx === 0 && (
-                <>
-                  {pendingAttention && pendingAttention.options.length > 0 && (
-                    <div className="card-actions">
-                      {pendingAttention.options.map((opt) => (
-                        <button
-                          key={opt}
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => onControl('resume', card, opt)}
-                        >
-                          拍板：{opt}
-                        </button>
-                      ))}
-                    </div>
+                  {idx === 0 && secondsSinceWorkerReport !== null && (
+                    <span
+                      data-testid="heartbeat-indicator"
+                      style={{ color: heartbeatOverdue ? 'var(--c-red)' : undefined }}
+                    >
+                      {heartbeatOverdue
+                        ? `汇报已逾期 (${Math.floor(secondsSinceWorkerReport / 60)}m)`
+                        : `上次汇报 ${Math.floor(secondsSinceWorkerReport / 60)}m 前`}
+                    </span>
                   )}
+                  <span>{formatRelativeTime(worker.lastActivityMs)}</span>
+                </div>
 
-                  {turnDigest && !turnDigest.acknowledged && (
-                    <div className="digest-box" data-testid="turn-digest-box">
-                      <div>
-                        <strong>生成了什么：</strong>
-                        <span>{turnDigest.whatGenerated}</span>
+                {idx === 0 && pendingAttention && pendingAttention.options.length > 0 && (
+                  <div className="card-actions">
+                    {pendingAttention.options.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => onControl('resume', card, opt)}
+                      >
+                        拍板：{opt}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {turnDigest && !turnDigest.acknowledged && idx === digestWorkerIdx && (
+                  <div className="digest-box" data-testid="turn-digest-box">
+                    <div>
+                      <strong>生成了什么：</strong>
+                      <span>{turnDigest.whatGenerated}</span>
+                    </div>
+                    {turnDigest.actionNeeded && (
+                      <div className="digest-action">
+                        <strong>需你确认：</strong>
+                        <span>{turnDigest.actionNeeded}</span>
                       </div>
-                      {turnDigest.actionNeeded && (
-                        <div className="digest-action">
-                          <strong>需你确认：</strong>
-                          <span>{turnDigest.actionNeeded}</span>
-                        </div>
-                      )}
-                      {onQuickReply && (
+                    )}
+                    {onQuickReply && (
+                      <>
+                        {replyAttachments.length > 0 && (
+                          <div className="attachment-strip" data-testid="quick-reply-attachments">
+                            {replyAttachments.map((att) => (
+                              <div key={att.id} className="attachment-chip">
+                                {att.isImage && att.previewUrl ? (
+                                  <img
+                                    src={att.previewUrl}
+                                    alt={att.name}
+                                    className="attachment-thumb"
+                                  />
+                                ) : (
+                                  <span aria-hidden="true">📄</span>
+                                )}
+                                <span className="attachment-name">{att.name}</span>
+                                <button
+                                  type="button"
+                                  className="attachment-remove"
+                                  aria-label={`移除 ${att.name}`}
+                                  onClick={() =>
+                                    setReplyAttachments((prev) =>
+                                      prev.filter((item) => item.id !== att.id),
+                                    )
+                                  }
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {replyError && (
+                          <div className="risk-box" role="alert">
+                            {replyError}
+                          </div>
+                        )}
                         <div className="digest-reply-row">
                           <input
                             type="text"
                             className="composer-input"
                             data-testid="quick-reply-input"
-                            placeholder="直接在此回复该会话（免切原窗口）..."
+                            placeholder="直接回复（支持 Ctrl+V 粘贴截图）..."
                             value={replyText}
                             disabled={replyBusy}
                             onChange={(e) => setReplyText(e.target.value)}
+                            onPaste={(e) => {
+                              const files = extractFilesFromClipboard(e.clipboardData);
+                              if (files.length > 0) {
+                                e.preventDefault();
+                                void addReplyFiles(files);
+                              }
+                            }}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
                                 e.preventDefault();
@@ -475,11 +662,35 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                               }
                             }}
                           />
+                          <input
+                            ref={replyFileRef}
+                            type="file"
+                            multiple
+                            className="sr-only-input"
+                            data-testid="quick-reply-file-input"
+                            aria-label="附加图片或文件"
+                            onChange={(e) => {
+                              if (e.target.files?.length) {
+                                void addReplyFiles(e.target.files);
+                              }
+                              e.target.value = '';
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            data-testid="quick-reply-attach-btn"
+                            title="附加图片或文件"
+                            disabled={replyBusy || replyAttachments.length >= 5}
+                            onClick={() => replyFileRef.current?.click()}
+                          >
+                            📎
+                          </button>
                           <button
                             type="button"
                             className="btn btn-primary btn-compact"
                             data-testid="quick-reply-send-btn"
-                            disabled={replyBusy || !replyText.trim()}
+                            disabled={replyBusy || (!replyText.trim() && replyAttachments.length === 0)}
                             onClick={() => void submitQuickReply()}
                           >
                             回复原会话
@@ -494,12 +705,18 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                             已阅确认
                           </button>
                         </div>
-                      )}
-                    </div>
-                  )}
+                      </>
+                    )}
+                  </div>
+                )}
 
+                {idx === 0 ? (
                   <div className="card-actions">
-                    <button type="button" className="btn btn-primary" onClick={() => onSelect(card)}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onSelect(card, worker.conversationId)}
+                    >
                       查看对照
                     </button>
 
@@ -565,10 +782,23 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       </button>
                     )}
                   </div>
-                </>
-              )}
-            </article>
-          ))}
+                ) : (
+                  worker.conversationId && (
+                    <div className="card-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid={`worker-inspect-btn-${idx}`}
+                        onClick={() => onSelect(card, worker.conversationId)}
+                      >
+                        查看对照
+                      </button>
+                    </div>
+                  )
+                )}
+              </article>
+            );
+          })}
         </div>
       )}
     </div>

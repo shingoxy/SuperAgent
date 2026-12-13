@@ -52,6 +52,13 @@ import { buildLiveState, buildTicketDetail } from './live-state.js';
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
 const MAX_MODEL_TEXT_CHARS = 180_000;
 
+const AttachmentInputSchema = z.object({
+  name: z.string().describe('附件文件名'),
+  mimeType: z.string().describe('MIME 类型，例如 image/png 或 text/plain'),
+  dataBase64: z.string().describe('Base64 编码内容（不含前缀或含 data URL 前缀）'),
+  sizeBytes: z.number().int().nonnegative().optional().describe('可选原始字节数'),
+});
+
 export interface SuperAgentServerOptions extends PathOverrides {
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
@@ -437,6 +444,11 @@ export function createSuperAgentServer(
           .boolean()
           .optional()
           .describe('回填绑定模式（bindTicketId+conversationId）下是否立即将工单正文推送至该对话'),
+        attachments: z
+          .array(AttachmentInputSchema)
+          .max(5)
+          .optional()
+          .describe('可选图片/文件附件（最多 5 个，单个不超过 8 MB）'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
@@ -444,10 +456,12 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
+        const currentSettings = loadDeckSettings(paths);
         const result = await dispatchTicket(store, paths, args, {
           env,
           fetchImpl: options.fetchImpl,
-          defaultModels: loadDeckSettings(paths).models,
+          defaultModels: currentSettings.models,
+          attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
         });
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(result, null, 2)) }],
@@ -944,6 +958,11 @@ export function createSuperAgentServer(
           .enum(['superagent', 'auditor'])
           .optional()
           .describe('对话角色：superagent（默认总控）或 auditor（独立深度审核）'),
+        attachments: z
+          .array(AttachmentInputSchema)
+          .max(5)
+          .optional()
+          .describe('可选图片/文件附件（最多 5 个，单个不超过 8 MB）'),
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -956,6 +975,7 @@ export function createSuperAgentServer(
           env,
           fetchImpl: options.fetchImpl,
           defaultModels: currentSettings.models,
+          attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
         });
         const targetConvId = args.conversationId?.trim();
         if (targetConvId && result.delivered) {

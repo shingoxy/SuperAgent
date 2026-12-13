@@ -1426,4 +1426,277 @@ describe('SuperAgent Deck UI', () => {
       }),
     );
   });
+
+  it('distinguishes finished child conversations from working siblings and anchors turnDigest accurately', async () => {
+    const nowMs = Date.now();
+    const base = makeCard('p_multi', 'MultiConvProj', 'working', { withAudit: false });
+    const multiCard: ProjectDeckCard = {
+      ...base,
+      activeTicket: null,
+      latestReport: null,
+      latestAudit: {
+        id: 'aud_49177c9c',
+        ticketId: null,
+        conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+        verdict: 'pass_with_pending',
+        evidence: {
+          conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+          fileExists: true,
+          totalSteps: 10,
+          lastStepIndex: 9,
+          commands: [],
+          modifiedFiles: ['README.md'],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '总结决策',
+          lastAssistantReply: '已写入 README.md',
+          claimRisks: [],
+          suggestedVerdict: 'pass_with_pending',
+        },
+        notes: '[自动对拍·普通会话] 完成',
+        auditedAt: new Date(nowMs - 300_000).toISOString(),
+      },
+      activeConversations: [
+        {
+          conversationId: '765b3d03-4942-4ecd-8500-d6008588ccb7',
+          title: 'AI女友视频形象替换',
+          preview: 'AI女友视频形象替换',
+          stepCount: 20,
+          lastModifiedTime: new Date(nowMs - 20_000).toISOString(),
+          lastModifiedMs: nowMs - 20_000,
+          workspaceUris: [],
+          workspacePaths: [],
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          source: 'desktop',
+          projectId: 'p_multi',
+          agentName: '',
+          parentConversationId: '',
+          nestingDepth: 0,
+          notFullyIdle: true,
+          killed: false,
+          lastUserInputTime: new Date(nowMs - 30_000).toISOString(),
+          lastUserInputMs: nowMs - 30_000,
+          lastUserInputStepIndex: 18,
+          groupId: '',
+        },
+      ],
+      recentConversations: [
+        {
+          conversationId: '765b3d03-4942-4ecd-8500-d6008588ccb7',
+          title: 'AI女友视频形象替换',
+          preview: 'AI女友视频形象替换',
+          stepCount: 20,
+          lastModifiedTime: new Date(nowMs - 20_000).toISOString(),
+          lastModifiedMs: nowMs - 20_000,
+          workspaceUris: [],
+          workspacePaths: [],
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          source: 'desktop',
+          projectId: 'p_multi',
+          agentName: '',
+          parentConversationId: '',
+          nestingDepth: 0,
+          notFullyIdle: true,
+          killed: false,
+          lastUserInputTime: new Date(nowMs - 30_000).toISOString(),
+          lastUserInputMs: nowMs - 30_000,
+          lastUserInputStepIndex: 18,
+          groupId: '',
+        },
+        {
+          conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+          title: 'TELA H3视频生成尝试',
+          preview: 'TELA H3视频生成尝试',
+          stepCount: 30,
+          lastModifiedTime: new Date(nowMs - 300_000).toISOString(),
+          lastModifiedMs: nowMs - 300_000,
+          workspaceUris: [],
+          workspacePaths: [],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          source: 'desktop',
+          projectId: 'p_multi',
+          agentName: '',
+          parentConversationId: '',
+          nestingDepth: 0,
+          notFullyIdle: false,
+          killed: false,
+          lastUserInputTime: new Date(nowMs - 360_000).toISOString(),
+          lastUserInputMs: nowMs - 360_000,
+          lastUserInputStepIndex: 25,
+          groupId: '',
+        },
+      ],
+      liveSnapshots: [
+        {
+          conversationId: '765b3d03-4942-4ecd-8500-d6008588ccb7',
+          stepIndex: 19,
+          stepType: 'PLANNER_RESPONSE',
+          toolName: 'enter_plan_mode',
+          summary: '调用 enter_plan_mode',
+          status: 'RUNNING',
+          lastStepAt: new Date(nowMs - 20_000).toISOString(),
+          lastStepMs: nowMs - 20_000,
+          inputTokens: 100,
+          cacheReadTokens: 0,
+          outputTokens: 50,
+          model: 'gemini-4-neon',
+          isStalled: false,
+          silentSeconds: 20,
+        },
+        {
+          conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+          stepIndex: 29,
+          stepType: 'PLANNER_RESPONSE',
+          toolName: null,
+          summary: '生成阶段结论',
+          status: 'DONE',
+          lastStepAt: new Date(nowMs - 300_000).toISOString(),
+          lastStepMs: nowMs - 300_000,
+          inputTokens: 100,
+          cacheReadTokens: 0,
+          outputTokens: 50,
+          model: 'gemini-4-hydrogen-xhigh',
+          isStalled: false,
+          silentSeconds: 300,
+        },
+      ],
+      turnDigest: {
+        conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+        title: 'TELA H3视频生成尝试',
+        whatGenerated: '已写入 README.md 与 TELA_VALIDATION.md',
+        actionNeeded: '请确认后续验证方案',
+        needsUserAction: true,
+        modifiedFilesCount: 2,
+        commandsCount: 1,
+        finishedAt: new Date(nowMs - 300_000).toISOString(),
+        acknowledged: false,
+      },
+    };
+
+    const state = makeMockState([multiCard], 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const w0 = container.querySelector('[data-node-id="worker-p_multi-0"]');
+    const w1 = container.querySelector('[data-node-id="worker-p_multi-1"]');
+    expect(w0).not.toBeNull();
+    expect(w1).not.toBeNull();
+
+    // AG/01 运行中且不应错挂 AG/02 的 turnDigest
+    expect(w0?.getAttribute('data-worker-conv-id')).toBe('765b3d03-4942-4ecd-8500-d6008588ccb7');
+    expect(w0?.getAttribute('data-worker-status')).toBe('working');
+    expect(w0?.querySelector('[data-testid="turn-digest-box"]')).toBeNull();
+
+    // AG/02 显示真实标题与「已完成 · 待确认」（不是「执行中」），且不带蓝色工作流光
+    expect(w1?.getAttribute('data-worker-conv-id')).toBe('49177c9c-cb73-43c1-aa6f-00a33dd2abdb');
+    expect(w1?.getAttribute('data-worker-status')).toBe('review');
+    expect(w1?.classList.contains('fx-working')).toBe(false);
+    expect(w1?.textContent).toContain('TELA H3视频生成尝试');
+    expect(w1?.textContent).toContain('已完成 · 待确认');
+    expect(w1?.querySelector('[data-testid="turn-digest-box"]')?.textContent).toContain(
+      '已写入 README.md 与 TELA_VALIDATION.md',
+    );
+
+    const inspectSecond = container.querySelector(
+      '[data-testid="worker-inspect-btn-1"]',
+    ) as HTMLButtonElement;
+    expect(inspectSecond).not.toBeNull();
+    await act(async () => {
+      inspectSecond.click();
+    });
+    expect(mock.getTicketDetail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: '49177c9c-cb73-43c1-aa6f-00a33dd2abdb',
+      }),
+    );
+
+    // 当 49177c9c 已被已阅确认后，不再展示已完成历史快照假卡片
+    const ackedCard: ProjectDeckCard = {
+      ...multiCard,
+      turnDigest: {
+        ...multiCard.turnDigest!,
+        acknowledged: true,
+      },
+    };
+    const ackedState = makeMockState([ackedCard], 'global');
+    await act(async () => {
+      root!.unmount();
+      root = createRoot(container!);
+      root.render(
+        <App bridgeFactory={() => mock.bridge} initialState={ackedState} pollIntervalMs={0} />,
+      );
+    });
+    expect(container.querySelector('[data-node-id="worker-p_multi-0"]')).not.toBeNull();
+    expect(container.querySelector('[data-node-id="worker-p_multi-1"]')).toBeNull();
+  });
+
+  it('supports uploading image and file attachments in TaskComposer and forwards payloads', async () => {
+    const cards = [makeCard('p_att', 'ProjAttach', 'working')];
+    const state = makeMockState(cards, 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const fileInput = container.querySelector('[data-testid="composer-file-input"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+
+    const imgBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const imgFile = new File([imgBytes], 'screenshot.png', { type: 'image/png' });
+    const txtFile = new File(['hello attachment'], 'notes.txt', { type: 'text/plain' });
+
+    await act(async () => {
+      Object.defineProperty(fileInput, 'files', {
+        value: [imgFile, txtFile],
+        configurable: true,
+      });
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const previewStrip = container.querySelector('[data-testid="composer-attachments"]');
+    expect(previewStrip).not.toBeNull();
+    expect(previewStrip?.textContent).toContain('screenshot.png');
+    expect(previewStrip?.textContent).toContain('notes.txt');
+    expect(previewStrip?.querySelector('img.attachment-thumb')).not.toBeNull();
+
+    const submitBtn = container.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(false);
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: [
+          expect.objectContaining({ name: 'screenshot.png', mimeType: 'image/png' }),
+          expect.objectContaining({ name: 'notes.txt', mimeType: 'text/plain' }),
+        ],
+      }),
+    );
+  });
 });

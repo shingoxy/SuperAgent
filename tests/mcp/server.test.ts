@@ -1245,4 +1245,150 @@ describe('SuperAgent MCP Server', () => {
       await srv.close();
     }
   });
+
+  it('persists image & file attachments and delivers media/items natively on existing and new conversations', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(path.join(fx.daemonDir, 'hub_att.json'), '{}');
+
+    const rpcCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      rpcCalls.push({ url, body });
+      if (url.includes('GetCascadeModelConfigData')) {
+        return new Response(JSON.stringify({ clientModelConfigs: [] }), { status: 200 });
+      }
+      if (url.includes('CreateConversation')) {
+        return new Response(
+          JSON.stringify({ conversation: { id: `conv-att-${rpcCalls.length}` } }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:43210',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-att',
+      },
+      fetchImpl: fetchMock,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    const pngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+    const txtB64 = Buffer.from('attachment sample text').toString('base64');
+
+    try {
+      // 1) 发往已有会话：通过 SendUserCascadeMessage 原生投递图片 media 与文件 item
+      const sendExisting = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: 'conv-rpc-1',
+          projectId: 'proj-1',
+          message: '请看这张截图与日志附件',
+          attachments: [
+            { name: 'bug.png', mimeType: 'image/png', dataBase64: pngB64 },
+            { name: 'log.txt', mimeType: 'text/plain', dataBase64: txtB64 },
+          ],
+        },
+      });
+      const existingSc = sendExisting.structuredContent as {
+        mode: string;
+        delivered: boolean;
+        attachmentCount?: number;
+        attachmentPaths?: string[];
+      };
+      expect(existingSc.mode).toBe('sent_existing');
+      expect(existingSc.delivered).toBe(true);
+      expect(existingSc.attachmentCount).toBe(2);
+      expect(existingSc.attachmentPaths).toHaveLength(2);
+      for (const p of existingSc.attachmentPaths ?? []) {
+        expect(fs.existsSync(p)).toBe(true);
+        expect(p).toContain(`${path.sep}attachments${path.sep}`);
+      }
+      expect(JSON.stringify(sendExisting)).not.toContain(pngB64);
+
+      const sendCall1 = rpcCalls.find((c) => c.url.includes('SendUserCascadeMessage'))!;
+      expect(sendCall1.body.cascadeId).toBe('conv-rpc-1');
+      const items1 = sendCall1.body.items as Array<Record<string, unknown>>;
+      expect(String(items1[0]?.text)).toContain('[附带图片/附件]');
+      expect(items1[1]).toEqual({
+        item: { file: { absoluteUri: expect.stringMatching(/^file:\/\/\/.*log\.txt$/) } },
+      });
+      const media1 = sendCall1.body.media as Array<Record<string, unknown>>;
+      expect(media1).toEqual([
+        expect.objectContaining({
+          mimeType: 'image/png',
+          inlineData: pngB64,
+          uri: expect.stringMatching(/^file:\/\/\/.*bug\.png$/),
+        }),
+      ]);
+
+      // 2) 新建对话 + 附件：先 CreateConversation（省略 prompt）再 SendUserCascadeMessage 携带 media
+      rpcCalls.length = 0;
+      const sendNew = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          projectId: 'proj-1',
+          message: '分析附件图片',
+          attachments: [{ name: 'shot.png', mimeType: 'image/png', dataBase64: pngB64 }],
+        },
+      });
+      const newSc = sendNew.structuredContent as {
+        mode: string;
+        conversationId: string;
+        delivered: boolean;
+        attachmentCount?: number;
+      };
+      expect(newSc.mode).toBe('created_conversation');
+      expect(newSc.delivered).toBe(true);
+      expect(newSc.attachmentCount).toBe(1);
+      const createChatCall = rpcCalls.find((c) => c.url.includes('CreateConversation'))!;
+      expect(createChatCall.body.prompt).toBeUndefined();
+      const followSendChat = rpcCalls.find((c) => c.url.includes('SendUserCascadeMessage'))!;
+      expect(followSendChat.body.cascadeId).toBe(newSc.conversationId);
+      expect((followSendChat.body.media as Array<{ inlineData: string }>)[0]?.inlineData).toBe(pngB64);
+
+      // 3) 建工单派活 + 附件：同样走 CreateConversation（无 prompt）+ SendUserCascadeMessage
+      rpcCalls.length = 0;
+      const dispatched = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '带截图派单测试',
+          prompt: '请排查截图异常',
+          attachments: [{ name: 'panel.png', mimeType: 'image/png', dataBase64: pngB64 }],
+        },
+      });
+      const dispatchSc = dispatched.structuredContent as {
+        mode: string;
+        conversationId: string;
+        deliveredToConversation: boolean;
+        attachmentCount?: number;
+      };
+      expect(dispatchSc.mode).toBe('direct_rpc');
+      expect(dispatchSc.deliveredToConversation).toBe(true);
+      expect(dispatchSc.attachmentCount).toBe(1);
+      const createTicketCall = rpcCalls.find((c) => c.url.includes('CreateConversation'))!;
+      expect(createTicketCall.body.prompt).toBeUndefined();
+      const followSendTicket = rpcCalls.find((c) => c.url.includes('SendUserCascadeMessage'))!;
+      expect(followSendTicket.body.cascadeId).toBe(dispatchSc.conversationId);
+      expect((followSendTicket.body.media as Array<{ inlineData: string }>)[0]?.inlineData).toBe(
+        pngB64,
+      );
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
 });

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AuditVerdict,
   DeckLiveState,
+  MessageAttachmentInput,
   ProjectDeckCard,
   TicketControlAction,
   TicketDetailPayload,
@@ -23,7 +24,7 @@ import {
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
-import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
+import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { TaskComposer, type ComposerMode } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
@@ -218,10 +219,12 @@ export const App: React.FC<AppProps> = ({
     return () => window.clearInterval(timer);
   }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, refreshSec, refreshLiveState]);
 
-  const handleSelectCard = useCallback(async (card: ProjectDeckCard) => {
+  const handleSelectCard = useCallback(async (card: ProjectDeckCard, overrideConvId?: string) => {
     const bridge = bridgeRef.current;
     const convId =
-      card.activeConversations[0]?.conversationId ?? card.recentConversations[0]?.conversationId;
+      overrideConvId?.trim() ||
+      card.activeConversations[0]?.conversationId ||
+      card.recentConversations[0]?.conversationId;
     setSelectedCardKey(card.project.id);
     if (!bridge) return;
     setDetailLoading(true);
@@ -409,13 +412,19 @@ export const App: React.FC<AppProps> = ({
   );
 
   const handleQuickReply = useCallback(
-    async (conversationId: string, text: string, projectId: string): Promise<void> => {
+    async (
+      conversationId: string,
+      text: string,
+      projectId: string,
+      attachments?: readonly MessageAttachmentInput[],
+    ): Promise<void> => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const res = await bridge.sendSuperAgentMessage({
         conversationId,
         projectId,
         message: text,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
       if (!res.delivered) {
         throw new Error(res.error || '发送回复失败，请检查 Antigravity LS 连接');
@@ -429,7 +438,8 @@ export const App: React.FC<AppProps> = ({
         setDetail(refreshedDetail);
       }
       await refreshLiveState();
-      setNoticeMsg(`已直接回复会话 (${conversationId.slice(0, 8)})`);
+      const attText = res.attachmentCount ? `（附带 ${res.attachmentCount} 个图片/附件）` : '';
+      setNoticeMsg(`✓ 已直接回复会话 (${conversationId.slice(0, 8)})${attText}`);
     },
     [detail, refreshLiveState],
   );
@@ -594,16 +604,26 @@ export const App: React.FC<AppProps> = ({
         alert: isAlert,
       });
 
-      const workerKeys = getProjectWorkerKeys(card);
-      for (const wk of workerKeys) {
+      const workers = extractProjectWorkers(card);
+      workers.forEach((worker, idx) => {
+        const wk = `worker-${card.project.id}-${idx}`;
+        const workerAlert =
+          worker.workerStatus === 'attention' ||
+          worker.workerStatus === 'blocked' ||
+          worker.workerStatus === 'stalled' ||
+          (idx === 0 && card.heartbeatOverdue);
         edges.push({
           fromId: wk,
           toId: projId,
-          color: isAlert ? (card.status === 'attention' ? 'var(--c-amber)' : 'var(--c-red)') : color,
-          active: card.status === 'working',
-          alert: isAlert,
+          color: workerAlert
+            ? worker.workerStatus === 'attention'
+              ? 'var(--c-amber)'
+              : 'var(--c-red)'
+            : color,
+          active: worker.workerStatus === 'working',
+          alert: workerAlert,
         });
-      }
+      });
     });
 
     return edges;
@@ -1011,7 +1031,7 @@ export const App: React.FC<AppProps> = ({
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
                 onQuickAssign={handleQuickAssign}
                 onQuickReply={handleQuickReply}
-                onSelect={(c) => void handleSelectCard(c)}
+                onSelect={(c, convId) => void handleSelectCard(c, convId)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
                 onAttachContext={(l, t) => void handleAttachContext(l, t)}
@@ -1063,7 +1083,7 @@ export const App: React.FC<AppProps> = ({
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
             onQuickAssign={handleQuickAssign}
             onQuickReply={handleQuickReply}
-            onSelect={(c) => void handleSelectCard(c)}
+            onSelect={(c, convId) => void handleSelectCard(c, convId)}
             onControl={(action, c, note) => void handleControl(action, c, note)}
             onSendMessage={(t) => void handleSendMessage(t)}
             onAttachContext={(l, t) => void handleAttachContext(l, t)}
@@ -1104,7 +1124,7 @@ export const App: React.FC<AppProps> = ({
                 selected={false}
                 compact
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
-                onSelect={(c) => void handleSelectCard(c)}
+                onSelect={(c, convId) => void handleSelectCard(c, convId)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
                 onAttachContext={(l, t) => void handleAttachContext(l, t)}

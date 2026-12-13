@@ -119,6 +119,22 @@ export interface TurnDigest {
   readonly acknowledged: boolean;
 }
 
+export interface MessageAttachmentInput {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly sizeBytes?: number;
+}
+
+export interface SavedAttachmentInfo {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly localPath: string;
+  readonly fileUri: string;
+  readonly isImage: boolean;
+  readonly sizeBytes: number;
+}
+
 export interface ResolvedPaths {
   readonly dataDir: string;
   readonly superagentDbPath: string;
