@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
+  AuditorCleanupPolicy,
   DeckUserSettings,
   MemoryConsentStatus,
   MemoryStats,
@@ -137,6 +138,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
   const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
   const [autoLlmAudit, setAutoLlmAudit] = useState(settings.autoLlmAudit !== false);
+  const [auditorCleanupPolicy, setAuditorCleanupPolicy] = useState<AuditorCleanupPolicy>(
+    settings.auditorCleanupPolicy ?? 'archive_then_delete',
+  );
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
   const wasOpenRef = useRef(false);
 
@@ -146,6 +150,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setStorageDir(settings.memoryStorageDir ?? '');
       setMasterConvId(settings.masterConversationId ?? '');
       setAutoLlmAudit(settings.autoLlmAudit !== false);
+      setAuditorCleanupPolicy(settings.auditorCleanupPolicy ?? 'archive_then_delete');
       setModels(settings.models);
     }
     wasOpenRef.current = open;
@@ -257,8 +262,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 disabled={busy}
                 onChange={(e) => setAutoLlmAudit(e.target.checked)}
               />
-              改代码或命中硬风险任务完工后自动触发独立 LLM 二审并回传主控
+              复杂/易错任务（多文件代码改动、硬风险或报错）完工后自动触发独立 LLM 二审（改文档/小改动自动跳过）
             </label>
+          </div>
+          <div className="settings-field">
+            <label htmlFor="settings-auditor-cleanup">独立二审孤立会话自动清理策略</label>
+            <select
+              id="settings-auditor-cleanup"
+              className="tree-select"
+              data-testid="settings-auditor-cleanup-select"
+              value={auditorCleanupPolicy}
+              disabled={busy}
+              onChange={(e) => setAuditorCleanupPolicy(e.target.value as AuditorCleanupPolicy)}
+            >
+              <option value="archive_then_delete">自动归档，超出 10 条或 24 小时后删除（推荐）</option>
+              <option value="archive_only">仅自动归档隐藏（长期保留轨迹）</option>
+              <option value="off">关闭自动清理</option>
+            </select>
           </div>
         </section>
 
@@ -305,6 +325,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   memoryStorageDir: storageDir.trim(),
                   masterConversationId: masterConvId.trim() || null,
                   autoLlmAudit,
+                  auditorCleanupPolicy,
                   models,
                 })
               }
@@ -322,6 +343,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     action: 'grant_memory_consent',
                     memoryStorageDir: storageDir.trim(),
                     autoLlmAudit,
+                    auditorCleanupPolicy,
                     models,
                     includeCodex: true,
                   })

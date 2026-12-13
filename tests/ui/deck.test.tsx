@@ -22,6 +22,7 @@ import type {
   TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
+import { applyThemeContext } from '../../src/ui/bridge';
 import { formatLocalClockTime } from '../../src/ui/time';
 import type {
   DeckBridge,
@@ -2440,5 +2441,72 @@ describe('SuperAgent Deck UI', () => {
     );
     const auditorCol = container.querySelector('[data-testid="auditor-column"]')!;
     expect(auditorCol.textContent).toContain('AUDITOR · Gemini 4 Neon (High)');
+
+    // 验证清理策略选择器也可设置并传给 controlSettings
+    await act(async () => {
+      openSettingsBtn.click();
+    });
+    const cleanupSelect = container.querySelector(
+      '[data-testid="settings-auditor-cleanup-select"]',
+    ) as HTMLSelectElement;
+    expect(cleanupSelect.value).toBe('archive_then_delete');
+    await act(async () => {
+      setNativeValue(cleanupSelect, 'archive_only');
+    });
+    const saveBtn2 = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn2.click();
+    });
+    expect(mock.controlSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'update',
+        auditorCleanupPolicy: 'archive_only',
+      }),
+    );
+  });
+
+  it('syncs Light/Dark theme via applyThemeContext, evicts stale host light vars, and ships dark media fallback', () => {
+    try {
+      applyThemeContext({
+        theme: 'light',
+        styles: {
+          variables: {
+            '--color-background-primary': '#ffffff',
+            '--color-text-primary': '#111827',
+          },
+        },
+      });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      expect(document.documentElement.style.getPropertyValue('--color-background-primary')).toBe(
+        '#ffffff',
+      );
+
+      // 切到夜间模式且宿主未附带新 variables 时，应清除遗留浅色背景变量并切换 data-theme="dark"
+      applyThemeContext({ theme: 'dark' });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      expect(document.documentElement.style.getPropertyValue('--color-background-primary')).toBe('');
+
+      // 即使宿主只改 styles.variables 而省略 theme 字段，也应依据背景亮度自动切暗色
+      applyThemeContext({ theme: 'light' });
+      applyThemeContext({
+        styles: {
+          variables: {
+            '--color-background-primary': '#121820',
+          },
+        },
+      });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+
+      const rawCss = fs.readFileSync(path.resolve(__dirname, '../../src/ui/styles.css'), 'utf8');
+      expect(rawCss).toContain('@media (prefers-color-scheme: dark)');
+      expect(rawCss).toContain(":root:not([data-theme='light'])");
+    } finally {
+      document.documentElement.removeAttribute('data-theme');
+      document.documentElement.classList.remove('dark');
+      document.documentElement.style.removeProperty('color-scheme');
+      document.documentElement.style.removeProperty('--color-background-primary');
+      document.documentElement.style.removeProperty('--color-text-primary');
+    }
   });
 });

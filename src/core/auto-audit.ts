@@ -27,8 +27,54 @@ export interface AutoLlmAuditTriggerInput {
   readonly hasLsEndpoint: boolean;
   readonly memoryConsent: MemoryConsentStatus;
   readonly autoLlmAudit?: boolean;
+  readonly ticketId?: string | null;
   readonly nowMs: number;
   readonly recentWindowMs?: number;
+}
+
+const DOC_OR_ASSET_RE = /\.(md|mdx|txt|rst|adoc|png|jpe?g|webp|gif|svg|ico|log)$/i;
+const STYLE_ONLY_RE = /\.(css|scss|less)$/i;
+
+// 复杂度与风险门禁：跳过纯文档、纯样式或已验证单文件微调，仅对复杂/易错/高风险任务放行独立 LLM 二审
+export function isComplexAuditCandidate(
+  audit: AuditRecord,
+  ticketId: string | null = null,
+): boolean {
+  const ev = audit.evidence;
+  const modifiedFiles = ev?.modifiedFiles ?? [];
+  const commands = ev?.commands ?? [];
+  const lastCmd = commands.length > 0 ? commands[commands.length - 1] : undefined;
+  const lastCmdFailed = lastCmd !== undefined && lastCmd.exitCode !== null && lastCmd.exitCode !== 0;
+
+  const codeFiles = modifiedFiles.filter((f) => !DOC_OR_ASSET_RE.test(f.trim()));
+  const isDocOrAssetOnly = modifiedFiles.length > 0 && codeFiles.length === 0;
+  if (
+    isDocOrAssetOnly &&
+    !lastCmdFailed &&
+    audit.verdict !== 'contradiction' &&
+    audit.verdict !== 'failed'
+  ) {
+    return false;
+  }
+
+  const hasHardRisk =
+    audit.verdict === 'contradiction' ||
+    audit.verdict === 'failed' ||
+    audit.verdict === 'incomplete' ||
+    (ev?.claimRisks?.length ?? 0) > 0 ||
+    lastCmdFailed;
+  if (hasHardRisk) return true;
+
+  if (codeFiles.length === 0) return false;
+
+  const logicFiles = codeFiles.filter((f) => !STYLE_ONLY_RE.test(f.trim()));
+  if (codeFiles.length >= 3) return true;
+  if (logicFiles.length >= 2) return true;
+  if ((ev?.errors?.length ?? 0) >= 2) return true;
+  if (logicFiles.length >= 1 && commands.length === 0) return true;
+  if (logicFiles.length >= 1 && commands.length >= 6) return true;
+  if (Boolean(ticketId) && logicFiles.length >= 1) return true;
+  return false;
 }
 
 export interface RunAutoAuditInput {
@@ -102,13 +148,7 @@ export function shouldTriggerAutoLlmAudit(input: AutoLlmAuditTriggerInput): bool
   const auditedMs = Date.parse(audit.auditedAt) || 0;
   if (auditedMs < conv.lastModifiedMs) return false;
 
-  const hasModifiedFiles = (audit.evidence?.modifiedFiles?.length ?? 0) > 0;
-  const hasHardRisk =
-    audit.verdict === 'contradiction' ||
-    audit.verdict === 'failed' ||
-    audit.verdict === 'incomplete' ||
-    (audit.evidence?.claimRisks?.length ?? 0) > 0;
-  return hasModifiedFiles || hasHardRisk;
+  return isComplexAuditCandidate(audit, input.ticketId ?? null);
 }
 
 function formatLastCommandHint(evidence: AuditEvidence): string {

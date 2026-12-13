@@ -98,6 +98,8 @@ export interface RoleModelSettings {
   readonly auditor: string;
 }
 
+export type AuditorCleanupPolicy = 'archive_then_delete' | 'archive_only' | 'off';
+
 export interface DeckUserSettings {
   readonly memoryConsent: MemoryConsentStatus;
   readonly memoryConsentAt: string | null;
@@ -106,6 +108,7 @@ export interface DeckUserSettings {
   readonly defaultDbPath: string;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models: RoleModelSettings;
 }
 

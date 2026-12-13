@@ -31,5 +31,5 @@ description: >-
 
 ## 4. 先汇总、后独立二审与拍板收口
 - **一审（确定性初筛）**：受管工单进入 `ready`（`person/review`）或普通业务对话结束一轮时，控制面先执行零 Token 客观轨迹对拍（`[自动对拍]`），展示实际变更文件数、命令数与末条退出码，仅在检出「改后未重测 / 失败仍宣称完成」等硬风险时标红（不再因 `truncated_fields` 噪音误报）。
-- **二审（真·独立 LLM 核查并直报主控）**：开启 `autoLlmAudit` 且已授权记忆建库后，凡改动了代码文件或命中硬风险的已完成业务对话（纯只读问答跳过，0 额外 Token），控制面会自动在 `outside-of-project` 隔离拉起独立 `auditor` 会话核对需求对齐与测试真实性；审核员通过 `ticket_audit_evidence(..., verdict, recommendation, requirementSummary, notifyMaster: true)` 落盘 `[独立二审]` 结论并把 `[独立审核 Agent 二审回传]` 推回主控会话（遵守防打断门禁）。
+- **二审（真·独立 LLM 核查并直报主控）**：开启 `autoLlmAudit` 且已授权记忆建库后，仅对**复杂或易错任务**（多文件代码改动、命中硬风险、报错或未验证改逻辑）在 `outside-of-project` 隔离拉起独立 `auditor` 会话核对需求对齐与测试真实性；纯问答、纯 `.md` 文档、纯样式或已验证单文件微调直接跳过（0 额外 Token）。审核员通过 `ticket_audit_evidence(..., verdict, recommendation, requirementSummary, notifyMaster: true)` 落盘 `[独立二审]` 结论并回传主控（遵守防打断门禁）。已完结的 `superagent-audit` 对话按默认清理策略先归档隐藏、超出最近 10 条或 24 小时后自动清理。
 - **主控裁决与收口**：主控收到独立二审回传后先自行研判（打回整改 / 提炼要点请用户拍板）；严禁把“离线构建/单测通过”表述为“真机/实机验收完成”；用户确认“OK/视为完成/已阅”后调用 `attention_resolve` 闭环清零。

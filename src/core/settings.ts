@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  AuditorCleanupPolicy,
   DeckUserSettings,
   MemoryConsentStatus,
   ResolvedPaths,
@@ -19,6 +20,7 @@ interface PersistedSettingsFile {
   memoryStorageDir?: string | null;
   masterConversationId?: string | null;
   autoLlmAudit?: boolean;
+  auditorCleanupPolicy?: AuditorCleanupPolicy;
   models?: Partial<RoleModelSettings>;
 }
 
@@ -28,6 +30,7 @@ export interface SaveDeckSettingsPatch {
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models?: Partial<RoleModelSettings>;
 }
 
@@ -37,6 +40,10 @@ export function getSettingsFilePath(dataDir: string): string {
 
 function normalizeModelId(raw: unknown, fallback: string): string {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : fallback;
+}
+
+function normalizeCleanupPolicy(raw: unknown): AuditorCleanupPolicy {
+  return raw === 'archive_only' || raw === 'off' ? raw : 'archive_then_delete';
 }
 
 function computeActiveDbPath(defaultDbPath: string, storageDir: string | null): string {
@@ -76,6 +83,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
       ? raw.masterConversationId.trim()
       : null;
   const autoLlmAudit = raw.autoLlmAudit === false ? false : true;
+  const auditorCleanupPolicy = normalizeCleanupPolicy(raw.auditorCleanupPolicy);
   const models: RoleModelSettings = {
     superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
     worker: normalizeModelId(raw.models?.worker, DEFAULT_ROLE_MODELS.worker),
@@ -90,6 +98,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     defaultDbPath: paths.superagentDbPath,
     masterConversationId,
     autoLlmAudit,
+    auditorCleanupPolicy,
     models,
   };
 }
@@ -140,6 +149,10 @@ export function saveDeckSettings(
     typeof patch.autoLlmAudit === 'boolean'
       ? patch.autoLlmAudit
       : current.autoLlmAudit !== false;
+  const nextCleanupPolicy =
+    patch.auditorCleanupPolicy !== undefined
+      ? normalizeCleanupPolicy(patch.auditorCleanupPolicy)
+      : normalizeCleanupPolicy(current.auditorCleanupPolicy);
 
   const toPersist: PersistedSettingsFile = {
     memoryConsent: nextConsent,
@@ -147,6 +160,7 @@ export function saveDeckSettings(
     memoryStorageDir: nextStorageDir,
     masterConversationId: nextMasterConvId,
     autoLlmAudit: nextAutoLlmAudit,
+    auditorCleanupPolicy: nextCleanupPolicy,
     models: nextModels,
   };
 
@@ -161,6 +175,7 @@ export function saveDeckSettings(
     defaultDbPath: paths.superagentDbPath,
     masterConversationId: nextMasterConvId,
     autoLlmAudit: nextAutoLlmAudit,
+    auditorCleanupPolicy: nextCleanupPolicy,
     models: nextModels,
   };
 }

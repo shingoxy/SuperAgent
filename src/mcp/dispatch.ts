@@ -16,6 +16,7 @@ import { extractChapterHandoffSummary } from '../core/transcript.js';
 import type {
   AssignmentRecord,
   AuditEvidence,
+  AuditorCleanupPolicy,
   ConversationSummary,
   MessageAttachmentInput,
   ProjectInfo,
@@ -1386,4 +1387,191 @@ export async function sendSuperAgentMessage(
     lsSource,
     ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
   };
+}
+
+export interface CleanupAuditorOptions {
+  readonly policy: AuditorCleanupPolicy;
+  readonly lsEndpoint: ResolvedLsEndpoint | null;
+  readonly fetchImpl?: typeof fetch;
+  readonly masterConversationId?: string | null;
+  readonly nowMs?: number;
+  readonly maxKeepArchived?: number;
+  readonly maxAgeMs?: number;
+  readonly archiveGraceMs?: number;
+  readonly maxActionsPerSweep?: number;
+}
+
+export interface CleanupAuditorResult {
+  readonly archivedIds: readonly string[];
+  readonly deletedIds: readonly string[];
+}
+
+// 默认两级清理已完结的独立二审孤立对话：完结后自动归档隐藏，超过保留上限（默认保留最近 10 条且 <=24h）后永久删除
+export async function cleanupAuditorConversations(
+  store: LedgerStore,
+  _paths: ResolvedPaths,
+  opts: CleanupAuditorOptions,
+): Promise<CleanupAuditorResult> {
+  if (!opts.lsEndpoint || opts.policy === 'off') {
+    return { archivedIds: [], deletedIds: [] };
+  }
+
+  const nowMs = opts.nowMs ?? Date.now();
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const maxKeepArchived = opts.maxKeepArchived ?? 10;
+  const maxAgeMs = opts.maxAgeMs ?? 24 * 60 * 60 * 1000;
+  const archiveGraceMs = opts.archiveGraceMs ?? 90_000;
+  const maxActions = opts.maxActionsPerSweep ?? 5;
+  const masterId = opts.masterConversationId?.trim() || '';
+  const ls = opts.lsEndpoint;
+
+  const archivedIds: string[] = [];
+  const deletedIds: string[] = [];
+
+  try {
+    const listCtrl = new AbortController();
+    const listTimer = setTimeout(() => listCtrl.abort(), 5_000);
+    let conversations: Array<{
+      id?: string;
+      metadata?: { createTime?: string; tags?: unknown[] };
+      annotations?: { archived?: boolean; tags?: unknown[] };
+      state?: { runState?: string; updateTime?: string };
+    }> = [];
+    try {
+      const listRes = await fetchFn(
+        `http://${ls.address}/product.v1.ConversationService/ListConversations`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': ls.csrfToken,
+          },
+          body: JSON.stringify({ pageSize: 50, tags: ['superagent-audit'], includeArchived: true }),
+          signal: listCtrl.signal,
+        },
+      );
+      if (!listRes.ok) return { archivedIds, deletedIds };
+      const raw = (await listRes.json()) as { conversations?: typeof conversations };
+      conversations = Array.isArray(raw.conversations) ? raw.conversations : [];
+    } finally {
+      clearTimeout(listTimer);
+    }
+
+    const events = store.listActivityEvents({ limit: 80 });
+    const llmAuditMaxByProj = new Map<string, number>();
+    const auditorChatInfo = new Map<string, { projectId: string | null; chatMs: number }>();
+    for (const ev of events) {
+      if (ev.eventType === 'audit' && ev.projectId) {
+        const notes = typeof ev.payload.notes === 'string' ? ev.payload.notes : '';
+        if (notes.startsWith('[独立二审')) {
+          const ms = Date.parse(ev.createdAt) || 0;
+          if (ms > (llmAuditMaxByProj.get(ev.projectId) ?? 0)) {
+            llmAuditMaxByProj.set(ev.projectId, ms);
+          }
+        }
+      } else if (ev.eventType === 'chat' && ev.payload.role === 'auditor' && ev.conversationId) {
+        if (!auditorChatInfo.has(ev.conversationId)) {
+          auditorChatInfo.set(ev.conversationId, {
+            projectId: ev.projectId ?? null,
+            chatMs: Date.parse(ev.createdAt) || 0,
+          });
+        }
+      }
+    }
+
+    const candidates: Array<{ id: string; tsMs: number; archived: boolean }> = [];
+    for (const c of conversations) {
+      const id = typeof c.id === 'string' ? c.id.trim() : '';
+      if (!id || id === masterId) continue;
+      const tags = [
+        ...(Array.isArray(c.metadata?.tags) ? c.metadata.tags : []),
+        ...(Array.isArray(c.annotations?.tags) ? c.annotations.tags : []),
+      ];
+      if (!tags.includes('superagent-audit')) continue;
+      // 严禁归档或删除任何仍在运行中或状态未明为 IDLE 的会话
+      if (c.state?.runState !== 'RUN_STATE_IDLE') continue;
+      const tsMs = Date.parse(String(c.state?.updateTime || c.metadata?.createTime || '')) || 0;
+      candidates.push({ id, tsMs, archived: Boolean(c.annotations?.archived) });
+    }
+
+    candidates.sort((a, b) => b.tsMs - a.tsMs);
+
+    let actionsUsed = 0;
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      if (actionsUsed >= maxActions) break;
+      const item = candidates[idx]!;
+      const ageMs = item.tsMs > 0 ? Math.max(0, nowMs - item.tsMs) : 0;
+      const overCountCap = idx >= maxKeepArchived;
+      const overAgeCap = item.tsMs > 0 && ageMs >= maxAgeMs;
+
+      if (opts.policy === 'archive_then_delete' && (overCountCap || overAgeCap)) {
+        if (store.getMetaValue(`auditor_deleted:${item.id}`)) continue;
+        const delCtrl = new AbortController();
+        const delTimer = setTimeout(() => delCtrl.abort(), 5_000);
+        try {
+          const delRes = await fetchFn(
+            `http://${ls.address}/product.v1.ConversationService/DeleteConversation`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': ls.csrfToken,
+              },
+              body: JSON.stringify({ conversationId: item.id }),
+              signal: delCtrl.signal,
+            },
+          );
+          actionsUsed += 1;
+          if (delRes.ok) {
+            store.setMetaValue(`auditor_deleted:${item.id}`, String(nowMs));
+            deletedIds.push(item.id);
+          }
+        } finally {
+          clearTimeout(delTimer);
+        }
+        continue;
+      }
+
+      if (!item.archived && !store.getMetaValue(`auditor_archived:${item.id}`)) {
+        const chatMeta = auditorChatInfo.get(item.id);
+        const hasFinishedAudit = Boolean(
+          chatMeta?.projectId &&
+            chatMeta.chatMs > 0 &&
+            (llmAuditMaxByProj.get(chatMeta.projectId) ?? 0) >= chatMeta.chatMs,
+        );
+        if (!(hasFinishedAudit || (item.tsMs > 0 && ageMs >= archiveGraceMs))) continue;
+
+        const arcCtrl = new AbortController();
+        const arcTimer = setTimeout(() => arcCtrl.abort(), 5_000);
+        try {
+          const arcRes = await fetchFn(
+            `http://${ls.address}/product.v1.ConversationService/UpdateConversation`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': ls.csrfToken,
+              },
+              body: JSON.stringify({ conversationId: item.id, annotations: { archived: true } }),
+              signal: arcCtrl.signal,
+            },
+          );
+          actionsUsed += 1;
+          if (arcRes.ok) {
+            store.setMetaValue(`auditor_archived:${item.id}`, String(nowMs));
+            archivedIds.push(item.id);
+          }
+        } finally {
+          clearTimeout(arcTimer);
+        }
+      }
+    }
+  } catch {
+    // 清理任务失败静默降级，不阻塞实时看板
+  }
+
+  return { archivedIds, deletedIds };
 }

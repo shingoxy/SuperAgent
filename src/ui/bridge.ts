@@ -6,6 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
 import type {
+  AuditorCleanupPolicy,
   ConversationThreadPayload,
   DeckLiveState,
   DeckUserSettings,
@@ -103,6 +104,7 @@ export interface UiSettingsControlInput {
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly models?: Partial<RoleModelSettings>;
   readonly includeCodex?: boolean;
 }
@@ -170,20 +172,127 @@ function localPathToFileUri(localPath: string): string {
   return `file://${encodeURI(unified.startsWith('/') ? unified : `/${unified}`)}`;
 }
 
-function applyThemeContext(ctx: Partial<McpUiHostContext> | undefined): void {
-  if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
+const appliedHostVarKeys = new Set<string>();
+let currentAppliedTheme: 'light' | 'dark' | null = null;
+
+// 解析宿主 CSS 颜色（#hex / rgb / rgba）的相对亮度 [0, 1]，用于自动识别暗/亮色主题
+export function parseCssColorLuminance(value: string): number | null {
+  const raw = value.trim();
+  if (!raw) return null;
+  let r: number;
+  let g: number;
+  let b: number;
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(raw);
+  if (hex) {
+    const h = hex[1]!;
+    if (h.length === 3 || h.length === 4) {
+      r = parseInt(h[0]! + h[0]!, 16);
+      g = parseInt(h[1]! + h[1]!, 16);
+      b = parseInt(h[2]! + h[2]!, 16);
+    } else if (h.length === 6 || h.length === 8) {
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    } else {
+      return null;
+    }
+  } else {
+    const rgb = /^rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})/i.exec(raw);
+    if (!rgb) return null;
+    r = Math.min(255, Number(rgb[1]));
+    g = Math.min(255, Number(rgb[2]));
+    b = Math.min(255, Number(rgb[3]));
   }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function clearAppliedHostVars(docEl: HTMLElement): void {
+  for (const key of appliedHostVarKeys) {
+    docEl.style.removeProperty(key);
   }
+  appliedHostVarKeys.clear();
+  for (let i = docEl.style.length - 1; i >= 0; i -= 1) {
+    const prop = docEl.style.item(i);
+    if (prop && prop.startsWith('--color-')) {
+      docEl.style.removeProperty(prop);
+    }
+  }
+}
+
+export interface HostThemeContextInput {
+  readonly theme?: McpUiHostContext['theme'];
+  readonly styles?: {
+    readonly variables?: Readonly<Record<string, string | undefined>>;
+  };
+}
+
+// 同步宿主明/暗主题并剔除跨主题切换后残留的过时内联 CSS 变量，防止主界面切夜间模式后看板不变色
+export function applyThemeContext(
+  ctx: HostThemeContextInput | undefined,
+): 'light' | 'dark' | null {
+  if (typeof document === 'undefined') return null;
+  const docEl = document.documentElement;
+  const vars = ctx?.styles?.variables;
+
+  let resolvedTheme: 'light' | 'dark' | null = null;
+  if (ctx?.theme === 'dark' || ctx?.theme === 'light') {
+    resolvedTheme = ctx.theme;
+  } else if (vars) {
+    const bgSample = vars['--color-background-primary'] ?? vars['--color-background-secondary'];
+    const lum = typeof bgSample === 'string' ? parseCssColorLuminance(bgSample) : null;
+    if (lum !== null) {
+      resolvedTheme = lum < 0.4 ? 'dark' : 'light';
+    }
+  }
+
+  const prevAttr = docEl.getAttribute('data-theme');
+  const prevTheme: 'light' | 'dark' | null =
+    currentAppliedTheme ?? (prevAttr === 'dark' || prevAttr === 'light' ? prevAttr : null);
+
+  if (resolvedTheme) {
+    applyDocumentTheme(resolvedTheme);
+    docEl.classList.toggle('dark', resolvedTheme === 'dark');
+    if (prevTheme && resolvedTheme !== prevTheme && !vars) {
+      clearAppliedHostVars(docEl);
+    }
+    currentAppliedTheme = resolvedTheme;
+  }
+
+  if (vars) {
+    const targetTheme = resolvedTheme ?? currentAppliedTheme;
+    const filtered: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(vars)) {
+      if (typeof v !== 'string') continue;
+      if (targetTheme && k.startsWith('--color-background-')) {
+        const lum = parseCssColorLuminance(v);
+        if (lum !== null) {
+          const contradicts =
+            (targetTheme === 'dark' && lum >= 0.45) || (targetTheme === 'light' && lum < 0.45);
+          if (contradicts) {
+            docEl.style.removeProperty(k);
+            appliedHostVarKeys.delete(k);
+            continue;
+          }
+        }
+      }
+      filtered[k] = v;
+      appliedHostVarKeys.add(k);
+    }
+    applyHostStyleVariables(filtered as Parameters<typeof applyHostStyleVariables>[0]);
+  }
+
+  return resolvedTheme ?? currentAppliedTheme;
 }
 
 export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge {
   const app = new App({ name: 'SuperAgent Deck', version: '0.1.0' }, {});
   let connected = false;
   let inFlightLiveState: Promise<DeckLiveState> | null = null;
+  let removeSystemThemeListener: (() => void) | null = null;
 
   // 在 connect() 之前注册全部通知监听，避免丢失首帧 toolinput / toolresult
   app.ontoolinput = (params) => {
@@ -209,7 +318,21 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
       await app.connect();
       connected = true;
       const hostCtx = app.getHostContext();
-      applyThemeContext(hostCtx);
+      const applied = applyThemeContext(hostCtx);
+      const mql =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-color-scheme: dark)')
+          : null;
+      if (!applied && mql) {
+        applyThemeContext({ theme: mql.matches ? 'dark' : 'light' });
+      }
+      if (mql && !removeSystemThemeListener) {
+        const onSystemThemeChange = (e: MediaQueryListEvent) => {
+          applyThemeContext({ theme: e.matches ? 'dark' : 'light' });
+        };
+        mql.addEventListener?.('change', onSystemThemeChange);
+        removeSystemThemeListener = () => mql.removeEventListener?.('change', onSystemThemeChange);
+      }
 
       const caps = app.getHostCapabilities();
       const capabilities: HostCapabilitiesSummary = {
@@ -233,6 +356,8 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
     },
 
     disconnect() {
+      removeSystemThemeListener?.();
+      removeSystemThemeListener = null;
       if (connected) {
         connected = false;
         void app.close();

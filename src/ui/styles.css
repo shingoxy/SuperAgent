@@ -125,6 +125,75 @@
   --question-ink: #ffd397;
 }
 
+/* 宿主未显式写入 data-theme 时自动跟随系统/Chromium 夜间模式，消除白底闪屏 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --canvas: var(--color-background-primary, #101419);
+    --dot-color: rgba(148, 170, 200, 0.14);
+    --bar-bg: var(--color-background-secondary, #161b22);
+    --node-bg: var(--color-background-secondary, #232d3d);
+    --node-well: var(--color-background-tertiary, #293548);
+    --hub-bg: linear-gradient(115deg, #1d3432, #19282c);
+    --hub-border: #528b79;
+    --hub-title: #b4f3d7;
+    --ink: var(--color-text-primary, #ebeff5);
+    --ink-muted: var(--color-text-secondary, #99a7b8);
+    --ink-faint: var(--color-text-tertiary, #7c8b9c);
+    --line: var(--color-border-primary, #303946);
+    --line-strong: #435061;
+    --mesh-bg:
+      radial-gradient(260px 260px at 8% 14%, rgba(59, 130, 246, 0.34), transparent 70%),
+      radial-gradient(280px 260px at 24% 54%, rgba(124, 58, 237, 0.26), transparent 68%),
+      radial-gradient(260px 260px at 12% 88%, rgba(20, 184, 166, 0.28), transparent 70%),
+      #080d16;
+    --gl-bar: rgba(15, 21, 32, 0.66);
+    --gl-bar-solid: #131a25;
+    --gl-side: linear-gradient(155deg, rgba(16, 23, 38, 0.68), rgba(9, 14, 24, 0.62));
+    --gl-side-solid: #0d1320;
+    --gl-dock: rgba(11, 17, 29, 0.68);
+    --gl-dock-foot: rgba(12, 18, 30, 0.72);
+    --gl-side-head: transparent;
+    --gl-side-well: rgba(6, 10, 17, 0.34);
+    --gl-side-border: rgba(148, 176, 218, 0.24);
+    --gl-spec: rgba(255, 255, 255, 0.1);
+    --gl-drawer: rgba(20, 27, 39, 0.88);
+    --stage-bg: rgba(29, 38, 52, 0.95);
+    --stage-border: rgba(255, 255, 255, 0.09);
+    --bubble-asst: rgba(28, 37, 52, 0.88);
+    --bubble-user: rgba(59, 130, 246, 0.24);
+    --card-sh: 0 4px 14px rgba(0, 0, 0, 0.24);
+    --side-sh: inset 0 1px 0 var(--gl-spec), 0 14px 34px rgba(0, 0, 0, 0.44);
+    --c-blue: #91baff;
+    --c-blue-bg: rgba(145, 186, 255, 0.13);
+    --c-purple: #bca5ff;
+    --c-purple-bg: rgba(188, 165, 255, 0.13);
+    --c-teal: #59d6ca;
+    --c-teal-bg: rgba(89, 214, 202, 0.13);
+    --c-audit: #efacf8;
+    --c-audit-bg: rgba(239, 172, 248, 0.1);
+    --c-audit-well: #211d2a;
+    --c-audit-border: #594363;
+    --c-red: #ff8989;
+    --c-red-bg: #362329;
+    --c-amber: #ffbf63;
+    --c-amber-bg: #352c20;
+    --c-green: #9de6bd;
+    --c-green-bg: rgba(157, 230, 189, 0.14);
+    --accent-bg: #caebd8;
+    --accent-ink: #102a21;
+    --question-bg: #352c20;
+    --question-border: #a67b3e;
+    --question-ink: #ffd397;
+  }
+  :root:not([data-theme='light']) .btn-yes {
+    background: #ffcb79;
+    color: #332109;
+  }
+  :root:not([data-theme='light']) .drawer-backdrop {
+    background: rgba(4, 8, 15, 0.58);
+  }
+}
+
 * {
   box-sizing: border-box;
 }
@@ -1115,6 +1184,10 @@ select {
   display: flex;
   justify-content: flex-end;
   z-index: 60;
+}
+
+[data-theme='dark'] .drawer-backdrop {
+  background: rgba(4, 8, 15, 0.58);
 }
 
 .detail-drawer {

@@ -7,6 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { handleHookEvent } from '../../src/hooks/lifecycle.js';
+import { cleanupAuditorConversations } from '../../src/mcp/dispatch.js';
 import { APP_RESOURCE_URI, createSuperAgentServer } from '../../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -2379,7 +2380,11 @@ describe('SuperAgent MCP Server', () => {
     );
 
     const qaConvId = 'conv-qa-only-1';
-    const qaIso = new Date(Date.now() - 12_000).toISOString();
+    const qaIso = new Date(Date.now() - 25_000).toISOString();
+    const docConvId = 'conv-doc-md-1';
+    const docIso = new Date(Date.now() - 18_000).toISOString();
+    const simpleConvId = 'conv-simple-one-1';
+    const simpleIso = new Date(Date.now() - 12_000).toISOString();
     const codeConvId = 'conv-code-edit-1';
     const codeIso = new Date(Date.now() - 5_000).toISOString();
     const sumDb = new DatabaseSync(fx.summariesDbPath);
@@ -2490,7 +2495,86 @@ describe('SuperAgent MCP Server', () => {
       expect(qaCard?.latestAudit?.verdict).toBe('info_only');
       expect(qaCard?.deepAuditRunning).toBeUndefined();
 
-      // 2) 写入真正改代码 + 跑命令 + 带 truncated_fields 的新会话，验证无噪音风险且幂等只拉起 1 次隔离二审
+      // 1b) 仅改 .md 文档：不视为复杂代码任务，跳过自动二审
+      const sumDbDoc = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDbDoc
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run(
+            docConvId,
+            '更新 README 文档',
+            '补充使用说明',
+            4,
+            docIso,
+            '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+            'CASCADE_RUN_STATUS_IDLE',
+            'antigravity',
+            'proj-1',
+            'Worker',
+            docIso,
+          );
+      } finally {
+        sumDbDoc.close();
+      }
+      const docTxDir = path.join(fx.brainDir, docConvId, '.system_generated', 'logs');
+      fs.mkdirSync(docTxDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(docTxDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: docIso, content: '帮我更新一下 README.md' }),
+          JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: docIso, tool_calls: [{ name: 'edit_file', args: { Path: '"README.md"' } }] }),
+          JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: docIso, content: '已更新 README.md。' }),
+        ].join('\n') + '\n',
+      );
+      await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createBodies).toHaveLength(0);
+
+      // 1c) 单文件小改且单测通过无报错：属于简单低风险任务，跳过自动二审
+      const sumDbSimple = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDbSimple
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run(
+            simpleConvId,
+            '微调单个常量并验证',
+            '修改 src/minor.ts 并通过测试',
+            4,
+            simpleIso,
+            '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+            'CASCADE_RUN_STATUS_IDLE',
+            'antigravity',
+            'proj-1',
+            'Worker',
+            simpleIso,
+          );
+      } finally {
+        sumDbSimple.close();
+      }
+      const simpleTxDir = path.join(fx.brainDir, simpleConvId, '.system_generated', 'logs');
+      fs.mkdirSync(simpleTxDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(simpleTxDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: simpleIso, content: '调整 src/minor.ts 文案' }),
+          JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: simpleIso, tool_calls: [{ name: 'edit_file', args: { Path: '"src/minor.ts"' } }, { name: 'run_command', args: { CommandLine: '"pnpm test"' } }] }),
+          JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'GENERIC', status: 'DONE', created_at: simpleIso, content: 'Command exited with code 0.\nAll passed.' }),
+          JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: simpleIso, content: '已微调 src/minor.ts 并通过 pnpm test。' }),
+        ].join('\n') + '\n',
+      );
+      await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createBodies).toHaveLength(0);
+
+      // 2) 写入复杂多文件逻辑改代码 + 跑命令 + 带 truncated_fields 的新会话，验证无噪音风险且幂等只拉起 1 次隔离二审
       const sumDb2 = new DatabaseSync(fx.summariesDbPath);
       try {
         sumDb2
@@ -2537,6 +2621,7 @@ describe('SuperAgent MCP Server', () => {
             created_at: codeIso,
             tool_calls: [
               { name: 'edit_file', args: { Path: '"src/app.ts"' } },
+              { name: 'edit_file', args: { Path: '"src/service.ts"' } },
               {
                 name: 'run_command',
                 args: { CommandLine: '"pnpm test"', toolSummary: '"Run unit tests"' },
@@ -2585,7 +2670,7 @@ describe('SuperAgent MCP Server', () => {
       ).projects.find((p) => p.project.id === 'proj-1');
       expect(codeCard1?.deepAuditRunning).toBe(true);
       expect(codeCard1?.latestAudit?.evidence.claimRisks).toEqual([]);
-      expect(codeCard1?.latestAudit?.notes).toContain('改 1 文件');
+      expect(codeCard1?.latestAudit?.notes).toContain('改 2 文件');
 
       // 把生成的 conv-aud-iso-1 写入 summaries，验证再次轮询不会重复派发，且不会回流到 proj-1
       const sumDb3 = new DatabaseSync(fx.summariesDbPath);
@@ -2709,12 +2794,113 @@ describe('SuperAgent MCP Server', () => {
     try {
       const updateRes = await client.callTool({
         name: 'ui_settings_control',
-        arguments: { action: 'update', autoLlmAudit: false },
+        arguments: { action: 'update', autoLlmAudit: false, auditorCleanupPolicy: 'archive_only' },
       });
-      const sc = updateRes.structuredContent as { settings: { autoLlmAudit?: boolean } };
+      const sc = updateRes.structuredContent as {
+        settings: { autoLlmAudit?: boolean; auditorCleanupPolicy?: string };
+      };
       expect(sc.settings.autoLlmAudit).toBe(false);
+      expect(sc.settings.auditorCleanupPolicy).toBe('archive_only');
     } finally {
       await client.close();
+      await srv.close();
+    }
+  });
+
+  it('auto-archives finished superagent-audit chats, deletes aged/overflow ones safely, and skips running or master chats', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+
+    const nowMs = Date.now();
+    const recentIdle = new Date(nowMs - 120_000).toISOString();
+    const freshIdle = new Date(nowMs - 10_000).toISOString();
+    const expiredIdle = new Date(nowMs - 26 * 60 * 60 * 1000).toISOString();
+    const updatedCalls: Array<{ conversationId: string; archived: boolean }> = [];
+    const deletedIds: string[] = [];
+
+    try {
+      const result = await cleanupAuditorConversations(srv.store, srv.paths, {
+        policy: 'archive_then_delete',
+        lsEndpoint: { address: '127.0.0.1:49992', csrfToken: 'c-csrf', source: 'env' },
+        masterConversationId: 'conv-master-keep',
+        nowMs,
+        maxKeepArchived: 2,
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+            return new Response(
+              JSON.stringify({
+                conversations: [
+                  {
+                    id: 'conv-master-keep',
+                    metadata: { tags: ['superagent-audit'], createTime: expiredIdle },
+                    annotations: { archived: false },
+                    state: { runState: 'RUN_STATE_IDLE', updateTime: expiredIdle },
+                  },
+                  {
+                    id: 'conv-aud-running',
+                    metadata: { tags: ['superagent-audit'], createTime: expiredIdle },
+                    annotations: { archived: false },
+                    state: { runState: 'RUN_STATE_RUNNING', updateTime: expiredIdle },
+                  },
+                  {
+                    id: 'conv-aud-fresh',
+                    metadata: { tags: ['superagent-audit'], createTime: freshIdle },
+                    annotations: { archived: false },
+                    state: { runState: 'RUN_STATE_IDLE', updateTime: freshIdle },
+                  },
+                  {
+                    id: 'conv-aud-archive-me',
+                    metadata: { tags: ['superagent-audit'], createTime: recentIdle },
+                    annotations: { archived: false },
+                    state: { runState: 'RUN_STATE_IDLE', updateTime: recentIdle },
+                  },
+                  {
+                    id: 'conv-aud-old-overflow',
+                    metadata: { tags: ['superagent-audit'], createTime: expiredIdle },
+                    annotations: { archived: true },
+                    state: { runState: 'RUN_STATE_IDLE', updateTime: expiredIdle },
+                  },
+                  {
+                    id: 'conv-normal-untagged',
+                    metadata: { tags: ['superagent-chat'], createTime: expiredIdle },
+                    annotations: { archived: false },
+                    state: { runState: 'RUN_STATE_IDLE', updateTime: expiredIdle },
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          if (u.endsWith('/product.v1.ConversationService/UpdateConversation')) {
+            updatedCalls.push({
+              conversationId: String(body.conversationId),
+              archived: Boolean((body.annotations as { archived?: boolean } | undefined)?.archived),
+            });
+            return new Response('{}', { status: 200 });
+          }
+          if (u.endsWith('/product.v1.ConversationService/DeleteConversation')) {
+            deletedIds.push(String(body.conversationId));
+            return new Response('{}', { status: 200 });
+          }
+          return new Response('not found', { status: 404 });
+        },
+      });
+
+      expect(updatedCalls).toEqual([{ conversationId: 'conv-aud-archive-me', archived: true }]);
+      expect(deletedIds).toEqual(['conv-aud-old-overflow']);
+      expect(result.archivedIds).toEqual(['conv-aud-archive-me']);
+      expect(result.deletedIds).toEqual(['conv-aud-old-overflow']);
+    } finally {
       await srv.close();
     }
   });

@@ -42,6 +42,7 @@ import {
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
+  AuditorCleanupPolicy,
   AuditVerdict,
   DeckUserSettings,
   MemoryConsentStatus,
@@ -54,7 +55,12 @@ import type {
   TicketRecord,
   TicketStage,
 } from '../core/types.js';
-import { buildAuditorReviewPrompt, dispatchTicket, sendSuperAgentMessage } from './dispatch.js';
+import {
+  buildAuditorReviewPrompt,
+  cleanupAuditorConversations,
+  dispatchTicket,
+  sendSuperAgentMessage,
+} from './dispatch.js';
 import { buildConversationThread, buildLiveState, buildTicketDetail } from './live-state.js';
 
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
@@ -183,6 +189,7 @@ export function createSuperAgentServer(
     options.bundledHtmlPath ?? path.resolve(currentDir, 'deck.html');
 
   let isClosed = false;
+  let lastAuditorCleanupMs = 0;
   const inFlightLlmAudits = new Map<string, string>(); // convId -> projectId
   const pendingBgTasks = new Set<Promise<void>>();
 
@@ -191,6 +198,38 @@ export function createSuperAgentServer(
     void task.finally(() => {
       pendingBgTasks.delete(task);
     });
+  };
+
+  // 每 60s 最多巡检一次已结束的独立二审孤立对话，按策略自动归档并在超出上限/24h 后删除
+  const maybeCleanupAuditorConversations = (
+    currentSettings: DeckUserSettings,
+    lsEndpoint: ResolvedLsEndpoint | null,
+    nowMs = Date.now(),
+  ): void => {
+    const policy = currentSettings.auditorCleanupPolicy ?? 'archive_then_delete';
+    if (isClosed || !lsEndpoint || policy === 'off') return;
+    if (nowMs - lastAuditorCleanupMs < 60_000) return;
+    lastAuditorCleanupMs = nowMs;
+
+    const task = (async () => {
+      try {
+        if (isClosed) return;
+        await cleanupAuditorConversations(store, paths, {
+          policy,
+          lsEndpoint,
+          fetchImpl: options.fetchImpl,
+          masterConversationId: currentSettings.masterConversationId,
+          nowMs,
+        });
+      } catch (err) {
+        if (!isClosed) {
+          process.stderr.write(
+            `[superagent-deck] auditor cleanup failed: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      }
+    })();
+    trackBgTask(task);
   };
 
   // 从实时状态卡片中筛选最多 1 个满足条件且改动了代码的刚结束对话，幂等拉起独立 LLM 二审
@@ -239,6 +278,7 @@ export function createSuperAgentServer(
             hasLsEndpoint: Boolean(lsEndpoint),
             memoryConsent: currentSettings.memoryConsent,
             autoLlmAudit: currentSettings.autoLlmAudit,
+            ticketId: card.activeTicket?.id ?? null,
             nowMs,
           })
         ) {
@@ -1117,6 +1157,7 @@ export function createSuperAgentServer(
         activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
       });
       const triggeredProjId = maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint);
+      maybeCleanupAuditorConversations(currentSettings, lsEndpoint);
       const liveOut = triggeredProjId
         ? {
             ...live,
@@ -1684,7 +1725,11 @@ export function createSuperAgentServer(
         autoLlmAudit: z
           .boolean()
           .optional()
-          .describe('是否对改动代码/命中硬风险的已完成任务自动触发独立 LLM 二审（默认 true）'),
+          .describe('是否对复杂/易错/高风险已完成任务自动触发独立 LLM 二审（默认 true）'),
+        auditorCleanupPolicy: z
+          .enum(['archive_then_delete', 'archive_only', 'off'])
+          .optional()
+          .describe('独立 LLM 二审孤立对话的默认清理策略：先归档超限/24h删除、仅归档、关闭'),
         models: z
           .object({
             superagent: z.string().optional(),
@@ -1725,6 +1770,7 @@ export function createSuperAgentServer(
           memoryStorageDir?: string | null;
           masterConversationId?: string | null;
           autoLlmAudit?: boolean;
+          auditorCleanupPolicy?: AuditorCleanupPolicy;
           models?: { superagent?: string; worker?: string; auditor?: string };
         } = {};
         if (args.action === 'grant_memory_consent') {
@@ -1740,6 +1786,9 @@ export function createSuperAgentServer(
         }
         if (typeof args.autoLlmAudit === 'boolean') {
           consentPatch.autoLlmAudit = args.autoLlmAudit;
+        }
+        if (args.auditorCleanupPolicy !== undefined) {
+          consentPatch.auditorCleanupPolicy = args.auditorCleanupPolicy;
         }
         if (args.models) {
           consentPatch.models = args.models;
