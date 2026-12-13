@@ -35,27 +35,29 @@
 1. [AGENTS.md](./AGENTS.md) — 本仓库的工程规范、已锁定技术栈、平台边界与红线（Antigravity 会自动加载）。
 2. [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 完整架构设计、本机实测环境数据格式、SQLite Schema、MCP 工具契约、UI 流光视觉与性能规范。
 3. [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) — 第一期可执行里程碑拆解（M0–M5）、验证方法与风险降级路径。
+4. [docs/PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) — 第一阶段完成总结、实装模块清单与第二阶段（Phase 2）交接指南。
 
 ---
 
 ## 分期边界
 
-### 第一期（当前目标：可运行、可验收、零黑盒风险）
-- **M0**：工程脚手架初始化 + 验证 MCP 子进程环境与 `ConversationService` 派单通路。
-- **M1**：只读适配本机 22+ Projects、`conversation_summaries.db`（含 FTS5）与 `transcript.jsonl` 增量读取，建立 SQLite WAL 工单账本。
-- **M2**：本地 stdio MCP Server（提供主控工具、Worker 上报工具与 `visibility: ["app"]` 前端轮询工具）。
+### 第一阶段（✅ M0–M5 与核心增强已完成离线验证与本机部署，详见 [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md)）
+- **M0**：工程脚手架初始化 + 验证 MCP 子进程环境与 `ConversationService` / `daemon/hub_*.json` 派单通路。
+- **M1**：只读适配本机 Projects、`conversation_summaries.db`（含 FTS5）与 `transcript.jsonl` 增量读取，建立 SQLite WAL 工单账本（Schema `v3`）与长期记忆/会话索引同步。
+- **M2**：本地 stdio MCP Server（16 个工具：主控工具、Worker 协同、记忆召回/沉淀、以及 `visibility: ["app"]` 前端接口）。
 - **M3**：极轻量的 `SessionStart` / `Stop` 全局 Hook（仅记录状态与兜底摘要，严格 fail-open 与低延迟）。
-- **M4**：单文件自包含流光指挥台（`dist/deck.html`，同时支持 `global` 全屏、`aux_pane` 侧边栏与 `inline` 卡片）。
-- **M5**：打包 `superagent-deck` 插件（`agents/superagent.md`、`agents/auditor.md`、`skills/superagent/SKILL.md` 等），通过 `agy plugin validate --strict` 并部署到本机联调。
+- **M4**：单文件自包含流光指挥台（`dist/deck.html`，`global` / `aux_pane` / `inline` 三态、4 层组织汇报树、本机时区、双模式沟通与抽屉记忆管理）。
+- **M5**：打包 `superagent-deck` 插件（`agents/superagent.md`、`agents/auditor.md`、`skills/superagent/SKILL.md` 等），通过 `agy plugin validate --strict` 并部署到本机联调；同时落地「方案 A」零 Token 自动对拍审核。
 
-### 第二期（后续演进，不在第一期范围内）
-- **无头 Sidecar 事件桥（`sidecars/watcher/`）**：基于 PoC 验证后的 `agentapi send-message --as-user` 实现 Worker 完工自动唤醒 SuperAgent、用户批复自动回传 Worker、长时间无新步骤（疑似卡权限弹窗）自动预警。
-- **外部数据源与跨引擎扩展（按需）**：只读接入 Codex 记忆索引（`codex-memory`）、Orca、或 `On-Going Projects` 看板同步。
+### 第二阶段（后续演进方向，另开会话推进）
+- **无头事件桥（`sidecars/watcher/`）与自动唤醒**：基于 PoC 验证后的会话唤醒通路实现 Worker 完工自动唤醒 SuperAgent、用户批复自动回传 Worker、长时间无新步骤与审核矛盾自动推送告警。
+- **方案 B 触发式深度二审**：在方案 A 规则对拍检出矛盾或高风险时，自动或一键拉起独立 `auditor` 子 Agent 深度交叉复核。
+- **外部数据源与路由增强（按需）**：可选只读联邦外部记忆/看板数据源，以及提升全局自由对话下的项目与历史会话自动路由精确度。
 
 ---
 
 ## 新会话推荐开场提示词
 
-在 Antigravity 中将本仓库设为当前工作区新建会话后，可直接发送：
+在 Antigravity 中将本仓库设为当前工作区另开 **第二阶段** 会话后，可直接发送：
 
-> 请先阅读 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md` 和 `docs/PHASE1_PLAN.md`，确认各里程碑与验证方式后，从 **M0** 开始推进第一期实现。
+> 请先阅读 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md` 和 `docs/PHASE1_SUMMARY.md`，确认第一阶段已完成模块与第二阶段规划方向后，我们先探讨并制定 Phase 2 的详细实施计划。
