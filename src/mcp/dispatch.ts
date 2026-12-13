@@ -871,6 +871,7 @@ export function buildSuperAgentChatFirstTurnPrompt(
     '- 若为聊天、讨论思路、进度询问或情况说明：直接面向管理者先给结论与要点（少倒底层工具碎日志），必要时调 `memory_save` 沉淀；绝不强行建单；',
     '- 若需要修改代码、排查故障或执行明确任务：优先根据用户描述、下方项目目录与 `memory_recall` 自动识别目标项目 `projectId` 并调用 `ticket_dispatch` 派给右侧项目执行；',
     '- 【防打断铁律】严禁向正在运行中（`RUNNING` / `notFullyIdle`）的会话传 `targetConversationId`（否则会强行终止对方正在执行的任务）；若需追加非冲突任务，请省略 `targetConversationId` 新开独立 Worker 会话；若强依赖当前任务结果，请告知用户等该会话结束再派发；',
+    '- 用户确认/验收某项目或对话完成（如“OK/视为完成/已阅”）时，务必调用 `attention_resolve(decision="approve", conversationId=..., projectId=...)` 同步清除右侧看板「待验收/待确认」状态；',
     '- 仅在多项目存在明显歧义，或不确定该复用哪个空闲历史会话时，用一句简短明确的问句向用户确认，其余情况直接自主分项目推进。',
   ];
   if (defaultModels) {
@@ -1006,7 +1007,7 @@ export function buildSuperAgentFollowUpContext(
   if (sections.length === 0) return '';
 
   const header =
-    '[SuperAgent 实时态势与记忆快照 · 以下供意图判断与路由参考，切勿向 RUNNING 会话传 targetConversationId]';
+    '[SuperAgent 实时态势与记忆快照 · 以下供意图判断与路由参考，切勿向 RUNNING 会话传 targetConversationId；用户确认/视为完成时调 attention_resolve(decision="approve", conversationId/projectId) 清除右侧待验收状态]';
   const lines = [header];
   let used = header.length;
   for (const line of sections) {

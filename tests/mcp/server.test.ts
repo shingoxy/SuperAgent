@@ -2124,4 +2124,176 @@ describe('SuperAgent MCP Server', () => {
       await srv.close();
     }
   });
+
+  it('acknowledges unmanaged finished conversations via attention_resolve(conversationId / projectId) and clears review status', async () => {
+    const fx = createTestFixtureEnv();
+    const unmgConv1 = 'conv-unmg-done-1';
+    const unmgConv2 = 'conv-unmg-done-2';
+    const nowIso = new Date(Date.now() - 10_000).toISOString();
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb.prepare('DELETE FROM conversation_summaries').run();
+    const insertConv = sumDb.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+    );
+    insertConv.run(
+      unmgConv1,
+      '无工单收口对话 1',
+      '已完成修复并推至 main',
+      6,
+      nowIso,
+      '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+      'CASCADE_RUN_STATUS_IDLE',
+      'antigravity',
+      'proj-1',
+      'Worker',
+      nowIso,
+    );
+    sumDb.close();
+
+    const writeTx = (convId: string, replyText: string) => {
+      const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+      fs.mkdirSync(txDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(txDir, 'transcript.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: nowIso,
+            content: '请收口当前改动',
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: nowIso,
+            content: replyText,
+          },
+        ]
+          .map((s) => JSON.stringify(s))
+          .join('\n') + '\n',
+        'utf8',
+      );
+    };
+    writeTx(unmgConv1, '已完成修改并推至远端，请确认。');
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const beforeRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const beforeProj = (
+        beforeRes.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            turnDigest?: { conversationId: string; acknowledged: boolean } | null;
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(beforeProj?.status).toBe('review');
+      expect(beforeProj?.turnDigest?.conversationId).toBe(unmgConv1);
+      expect(beforeProj?.turnDigest?.acknowledged).toBe(false);
+
+      const resolveRes = await client.callTool({
+        name: 'attention_resolve',
+        arguments: {
+          conversationId: unmgConv1,
+          decision: 'approve',
+          note: '用户确认 OK 视为完成',
+        },
+      });
+      expect(
+        (
+          resolveRes.structuredContent as {
+            acknowledgedConversations: Array<{ conversationId: string }>;
+          }
+        ).acknowledgedConversations.map((x) => x.conversationId),
+      ).toEqual([unmgConv1]);
+
+      const afterRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const afterProj = (
+        afterRes.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            turnDigest?: { acknowledged: boolean } | null;
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(afterProj?.status).toBe('idle');
+      expect(afterProj?.turnDigest?.acknowledged).toBe(true);
+
+      // 新增第二条无工单已完成对话后，仅传 projectId + decision="ack" 也能清除待确认状态
+      const laterIso = new Date(Date.now() - 2_000).toISOString();
+      const sumDb2 = new DatabaseSync(fx.summariesDbPath);
+      sumDb2
+        .prepare(
+          `INSERT INTO conversation_summaries
+           (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+        )
+        .run(
+          unmgConv2,
+          '无工单收口对话 2',
+          '已完成第二批验证',
+          4,
+          laterIso,
+          '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+          'CASCADE_RUN_STATUS_IDLE',
+          'antigravity',
+          'proj-1',
+          'Worker',
+          laterIso,
+        );
+      sumDb2.close();
+      writeTx(unmgConv2, '已完成第二批验证。');
+
+      const midRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const midProj = (
+        midRes.structuredContent as { projects: Array<{ project: { id: string }; status: string }> }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(midProj?.status).toBe('review');
+
+      await client.callTool({
+        name: 'attention_resolve',
+        arguments: {
+          projectId: 'proj-1',
+          decision: 'ack',
+        },
+      });
+
+      const finalRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const finalProj = (
+        finalRes.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            turnDigest?: { acknowledged: boolean } | null;
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(finalProj?.status).toBe('idle');
+      expect(finalProj?.turnDigest?.acknowledged).toBe(true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
 });

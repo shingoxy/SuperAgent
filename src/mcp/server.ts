@@ -34,6 +34,7 @@ import {
 import {
   deriveStageFromControlAction,
   deriveStageFromReportKind,
+  isOpenStage,
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
@@ -546,18 +547,27 @@ export function createSuperAgentServer(
     },
   );
 
-  // 7. attention_resolve — 记录用户拍板或验收决定
+  // 7. attention_resolve — 记录用户拍板或验收决定（支持受管工单与无工单普通已完成对话）
   mcpServer.registerTool(
     'attention_resolve',
     {
       title: '拍板与验收决策',
-      description: '记录用户对某待拍板问题或工单的决定，并推进工单状态',
+      description:
+        '记录用户对某待拍板问题、受管工单或无工单已完成对话的验收/确认决定：推进工单状态，并在 approve/resolve/dismiss/ack 时同步清除看板对应对话的「待验收/已完成·待确认」状态',
       inputSchema: {
         attentionId: z.string().optional().describe('待拍板事项 ID'),
         ticketId: z.string().optional().describe('工单 ID'),
+        conversationId: z
+          .string()
+          .optional()
+          .describe('目标对话 ID（支持直接确认/完结无工单的普通已完成对话，清除看板待验收/待确认状态）'),
+        projectId: z
+          .string()
+          .optional()
+          .describe('可选项目 ID；未指定 ticketId/conversationId 时自动定位该项目下的打开工单或近期已完成对话'),
         decision: z
-          .enum(['approve', 'reject', 'resolve', 'dismiss', 'requeue'])
-          .describe('决策动作'),
+          .enum(['approve', 'reject', 'resolve', 'dismiss', 'requeue', 'ack'])
+          .describe('决策动作（approve/ack/resolve/dismiss 均会清除已完成对话的待确认高亮）'),
         note: z.string().optional().describe('决策说明或指令备注'),
       },
       _meta: {
@@ -566,11 +576,21 @@ export function createSuperAgentServer(
     },
     async (args) => {
       const note = args.note?.trim() || args.decision;
+      const inputConvId = args.conversationId?.trim();
+      const inputProjectId = args.projectId?.trim();
+
       let attention = args.attentionId ? store.getAttention(args.attentionId) : null;
       if (!attention && args.ticketId) {
         attention =
           store.listAttentions({ ticketId: args.ticketId, status: 'pending' })[0] ?? null;
       }
+
+      const convAsg = inputConvId ? store.getAssignmentByConversation(inputConvId) : null;
+      const openProjTicket =
+        !args.ticketId && !attention?.ticketId && !convAsg && inputProjectId
+          ? (store.listTickets({ projectId: inputProjectId }).find((t) => isOpenStage(t.stage)) ??
+            null)
+          : null;
 
       const resolvedAttention = attention
         ? store.resolveAttention(
@@ -580,25 +600,81 @@ export function createSuperAgentServer(
           )
         : null;
 
-      const targetTicketId = args.ticketId ?? attention?.ticketId ?? null;
+      const targetTicketId =
+        args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id ?? null;
       let updatedTicket: TicketRecord | null = null;
       if (targetTicketId) {
-        const nextStage: TicketStage =
-          args.decision === 'approve'
-            ? 'completed'
-            : args.decision === 'reject'
-              ? 'person/blocked'
-              : args.decision === 'requeue'
-                ? 'working/queued'
-                : args.decision === 'dismiss'
-                  ? 'idle'
-                  : 'working/active';
-        updatedTicket = store.updateTicketStage(targetTicketId, nextStage);
+        if (args.decision === 'ack') {
+          const existingTicket = store.getTicket(targetTicketId);
+          updatedTicket =
+            existingTicket?.stage === 'person/review'
+              ? store.updateTicketStage(targetTicketId, 'completed')
+              : existingTicket;
+        } else {
+          const nextStage: TicketStage =
+            args.decision === 'approve'
+              ? 'completed'
+              : args.decision === 'reject'
+                ? 'person/blocked'
+                : args.decision === 'requeue'
+                  ? 'working/queued'
+                  : args.decision === 'dismiss'
+                    ? 'idle'
+                    : 'working/active';
+          updatedTicket = store.updateTicketStage(targetTicketId, nextStage);
+        }
       }
 
+      const acknowledgedConversations: Array<{
+        readonly conversationId: string;
+        readonly ackTs: number;
+      }> = [];
+      let firstAckProjectId: string | null = null;
+
+      if (
+        args.decision === 'approve' ||
+        args.decision === 'resolve' ||
+        args.decision === 'dismiss' ||
+        args.decision === 'ack'
+      ) {
+        const ackConvIds = new Set<string>();
+        if (inputConvId) ackConvIds.add(inputConvId);
+        if (attention?.conversationId) ackConvIds.add(attention.conversationId);
+        if (targetTicketId) {
+          for (const asg of store.listAssignmentsByTicket(targetTicketId)) {
+            if (asg.conversationId) ackConvIds.add(asg.conversationId);
+          }
+        }
+        if (ackConvIds.size === 0 && inputProjectId) {
+          const projConvs = listConversationSummaries(paths.summariesDbPath, {
+            projectId: inputProjectId,
+            includeSubagents: false,
+            limit: 10,
+          });
+          for (const c of projConvs) {
+            if (!c.notFullyIdle && c.status !== 'CASCADE_RUN_STATUS_RUNNING') {
+              ackConvIds.add(c.conversationId);
+            }
+          }
+        }
+
+        for (const convId of ackConvIds) {
+          const conv = getConversationSummary(paths.summariesDbPath, convId);
+          if (!firstAckProjectId && conv?.projectId && conv.projectId !== 'outside-of-project') {
+            firstAckProjectId = conv.projectId;
+          }
+          const ackTs = Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
+          store.setMetaValue(`ack_conv:${convId}`, String(ackTs));
+          acknowledgedConversations.push({ conversationId: convId, ackTs });
+        }
+      }
+
+      const eventProjectId =
+        updatedTicket?.projectId ?? inputProjectId ?? firstAckProjectId ?? null;
+
       store.insertActivityEvent(
-        attention?.conversationId ?? targetTicketId ?? 'superagent',
-        updatedTicket?.projectId ?? null,
+        inputConvId ?? attention?.conversationId ?? targetTicketId ?? 'superagent',
+        eventProjectId,
         'attention',
         {
           action: 'resolved',
@@ -606,10 +682,15 @@ export function createSuperAgentServer(
           note,
           attentionId: resolvedAttention?.id ?? null,
           ticketId: targetTicketId,
+          conversationIds: acknowledgedConversations.map((x) => x.conversationId),
         },
       );
 
-      const payload = { attention: resolvedAttention, ticket: updatedTicket };
+      const payload = {
+        attention: resolvedAttention,
+        ticket: updatedTicket,
+        acknowledgedConversations,
+      };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
         structuredContent: payload as unknown as Record<string, unknown>,

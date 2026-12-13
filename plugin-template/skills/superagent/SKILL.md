@@ -32,4 +32,4 @@ description: >-
 ## 4. 先汇总、后独立二审与拍板收口
 - 受管工单进入 `ready`（`person/review`）时，控制面会自动触发**零 Token 确定性证据对拍**（`[自动对拍]`）并上报结论与风险；需要重跑或深度交叉复核（尤其是检出 `contradiction` / 风险告警）时，可再调用 `ticket_audit_evidence` 或委托 `auditor` 子 Agent 核查 `claimRisks`。
 - 严禁把“离线构建/单测通过”表述为“真机/实机验收完成”。
-- 用户拍板或验收后，调用 `attention_resolve` 闭环更新工单状态。
+- 用户拍板、验收或确认某个无工单已完成对话“OK/视为完成/已阅”后，调用 `attention_resolve`（支持传 `ticketId`、`conversationId` 或 `projectId`）闭环更新工单并清除看板对应对话的「待验收/待确认」状态。
