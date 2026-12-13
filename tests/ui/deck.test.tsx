@@ -431,6 +431,33 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('.fx-working')).not.toBeNull();
     expect(container.textContent).toContain('静默超时 — 疑似等待人工工具审批或卡死');
 
+    // 4层汇报树骨架（Owner / Hub / SVG 连线 / Worker 子卡与 4 段进度条 / 底部最新上报）
+    expect(container.querySelector('[data-testid="owner-node"]')?.textContent).toContain('负责人');
+    expect(container.querySelector('[data-testid="superagent-hub"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="org-tree-links"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="report-feed"]')?.textContent).toContain('最新上报');
+    expect(container.querySelectorAll('.worker-node').length).toBeGreaterThanOrEqual(5);
+    expect(container.querySelector('.step-track')?.querySelectorAll('.seg')).toHaveLength(4);
+
+    // Hub 内联待拍板卡片（.hub-question）直接拍板恢复
+    const hubDecisionBox = container.querySelector('[data-testid="hub-decision-box"]');
+    expect(hubDecisionBox?.textContent).toContain('是否合并 PR？');
+    const hubApproveBtn = [...(hubDecisionBox?.querySelectorAll('button') ?? [])].find((b) =>
+      b.textContent?.includes('立即合并'),
+    )!;
+    expect(hubApproveBtn).toBeDefined();
+    await act(async () => {
+      hubApproveBtn.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'resume',
+        ticketId: 'tkt_p_att',
+        attentionId: 'att_p_att',
+        note: '立即合并',
+      }),
+    );
+
     // 顶层 SuperAgent 高亮待办条 + 心跳逾期指示 + 右翼审核门禁与收件箱
     expect(container.querySelector('[data-testid="superagent-highlight-strip"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="heartbeat-indicator"]')?.textContent).toContain(
@@ -449,6 +476,38 @@ describe('SuperAgent Deck UI', () => {
     expect(mock.controlTicket).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'reaudit', ticketId: 'tkt_p_inbox' }),
     );
+
+    // 「执行中」筛选胶囊与顶部「暂停/继续」按钮交互
+    const workingFilterBtn = [...container.querySelectorAll('.filter-pill')].find((b) =>
+      b.textContent?.includes('执行中'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      workingFilterBtn.click();
+    });
+    const gridNodesAfterFilter =
+      container.querySelector('[data-testid="parallel-dept-grid"]')?.querySelectorAll('.branch-project') ??
+      [];
+    expect(gridNodesAfterFilter).toHaveLength(1);
+    expect(gridNodesAfterFilter[0]?.getAttribute('data-project-id')).toBe('p_wrk');
+    const allFilterBtn = [...container.querySelectorAll('.filter-pill')].find((b) =>
+      b.textContent?.includes('全部项目'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allFilterBtn.click();
+    });
+
+    const pauseBtn = [...container.querySelectorAll('.tree-controls button')].find((b) =>
+      b.textContent?.includes('暂停'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.textContent).toBe('继续');
+    expect(container.querySelector('.deck-root')?.classList.contains('deck-paused')).toBe(true);
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.textContent).toBe('暂停');
 
     // 默认折叠 20 个空闲项目为芯片
     expect(container.querySelector('[data-testid="idle-chips-list"]')).not.toBeNull();

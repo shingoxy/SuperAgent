@@ -27,6 +27,7 @@ const VERDICT_META: Readonly<Record<AuditVerdict, { readonly label: string; read
   failed: { label: '验证失败 ✕', cls: 'st-red' },
 };
 
+// 右侧平行独立审核分支（与左侧各项目部门平级，严格执行先汇总、后审核门禁）
 export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   cards,
   blockedProjectNames,
@@ -35,46 +36,51 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   onControl,
   onSendMessage,
 }) => {
+  const trackedCards = cards.filter((c) => c.status !== 'idle' || Boolean(c.latestAudit));
   const inboxCards = cards.filter(
     (c) => c.summaryPacket.ready && !c.latestAudit && c.status !== 'idle',
   );
   const auditedCards = cards.filter((c) => Boolean(c.latestAudit));
+  const trackingCards = cards.filter(
+    (c) => !c.summaryPacket.ready && !c.latestAudit && c.status !== 'idle',
+  );
+  const topTarget = inboxCards[0] ?? auditedCards[0] ?? trackedCards[0] ?? null;
 
   return (
-    <aside className="col-panel" aria-label="独立质检审核部" data-testid="auditor-column">
-      <div className="col-title-row">
-        <div>
-          <strong style={{ fontSize: 13.5 }}>右翼 · 独立质检审核部（Auditor）</strong>
-          <div className="card-meta">与各项目部门平行，仅接收已产出「汇总包」的项目</div>
+    <aside className="branch-col audit-branch" aria-label="独立审核 Agent" data-testid="auditor-column">
+      <div
+        className="branch-project audit-head"
+        data-node-id="audit-head"
+        onClick={() => topTarget && onSelect(topTarget)}
+        title={topTarget ? `查看 ${topTarget.project.name} 证据对照` : undefined}
+      >
+        <div className="branch-title-row">
+          <strong className="branch-name">◇ 独立审核 Agent</strong>
+          <small className="card-meta">AUDITOR</small>
         </div>
-        <span className="stamp st-green">
-          待审 {inboxCards.length} · 已核 {auditedCards.length}
-        </span>
-      </div>
-
-      <div className="hold-box" data-testid="audit-gate-notice">
-        {blockedProjectNames.length > 0 ? (
-          <>
-            <strong>门禁拦截中：</strong>
-            {blockedProjectNames.map((n) => `「${n}」`).join('、')} 尚未产出阶段汇总包，暂不进入审稿队列。
-          </>
-        ) : (
-          <>
-            <strong>准入门禁：</strong>所有已产出汇总包的活跃项目均可在此触发交叉对拍，裁决将自动同步回顶层 SuperAgent。
-          </>
-        )}
-      </div>
-
-      <div className="card-meta" style={{ fontWeight: 700, marginBottom: 6 }}>
-        待审核收件箱 ({inboxCards.length})
-      </div>
-
-      {inboxCards.length === 0 ? (
-        <div className="review-card">
-          <div className="card-meta">当前暂无待审汇总包，等待左侧执行部门完成阶段汇出。</div>
+        <div className="branch-meta">跨项目核验证据 · 先汇总后审核 · 直报主控</div>
+        <div className="branch-verdict">
+          {auditedCards.length} / {Math.max(1, trackedCards.length)} 已出结论 · 待审 {inboxCards.length} ↗
         </div>
-      ) : (
-        inboxCards.map((card) => {
+      </div>
+
+      <div className="audit-queue" data-node-id="audit-queue">
+        <div className="hold-box" data-testid="audit-gate-notice">
+          {blockedProjectNames.length > 0 ? (
+            <>
+              <strong>门禁拦截中：</strong>
+              {blockedProjectNames.map((n) => `「${n}」`).join('、')} 尚未产出阶段汇总包，暂不进入审稿队列。
+            </>
+          ) : (
+            <>
+              <strong>准入门禁：</strong>
+              仅已产出阶段汇总包的项目可在此触发交叉对拍，裁决直接上报顶层 SuperAgent。
+            </>
+          )}
+        </div>
+
+        {/* 1. 已具备汇总包的待审核项目 */}
+        {inboxCards.map((card) => {
           const { project, summaryPacket, liveSnapshots, activeTicket } = card;
           const convId =
             card.activeConversations[0]?.conversationId ??
@@ -82,7 +88,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
           const sourceLabel =
             summaryPacket.source === 'worker_report' ? 'Worker 主动汇总' : '自动汇聚汇总';
           return (
-            <div key={project.id} className="review-card is-ready">
+            <div key={project.id} className="audit-item">
               <div className="card-head">
                 <div>
                   <strong>{project.name}</strong>
@@ -90,6 +96,17 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     ({sourceLabel})
                   </span>
                 </div>
+                <span className="stamp st-audit">待审核</span>
+              </div>
+              <div className="card-meta" style={{ marginTop: 4 }}>
+                {summaryPacket.summary}
+              </div>
+              {liveSnapshots[0]?.summary && (
+                <div className="card-meta" style={{ marginTop: 2 }}>
+                  轨迹初检：{liveSnapshots[0].summary}
+                </div>
+              )}
+              <div className="card-actions" style={{ marginTop: 6 }}>
                 <button
                   type="button"
                   className="btn btn-emerald"
@@ -97,22 +114,6 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                 >
                   执行对拍审核
                 </button>
-              </div>
-
-              <div className="split-preview">
-                <div>
-                  <div style={{ fontWeight: 700 }}>执行汇总声明</div>
-                  <div className="card-meta">{summaryPacket.summary}</div>
-                </div>
-                <div>
-                  <div style={{ fontWeight: 700 }}>轨迹初检</div>
-                  <div className="card-meta">
-                    {liveSnapshots[0]?.summary || '点击下方核验抽查命令与退出码'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="card-actions" style={{ marginTop: 7 }}>
                 <button type="button" className="btn" onClick={() => onSelect(card)}>
                   打开双栏对照
                 </button>
@@ -134,37 +135,48 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
               </div>
             </div>
           );
-        })
-      )}
+        })}
 
-      <div className="card-meta" style={{ fontWeight: 700, margin: '10px 0 6px' }}>
-        已出具裁决 ({auditedCards.length})
-      </div>
-
-      {auditedCards.length === 0 ? (
-        <div className="card-meta">尚无已核验裁决记录。</div>
-      ) : (
-        auditedCards.map((card) => {
+        {/* 2. 已出具裁决记录 */}
+        {auditedCards.map((card) => {
           const audit = card.latestAudit!;
           const meta = VERDICT_META[audit.verdict];
           return (
-            <div
-              key={audit.id}
-              className="review-card"
-              style={{ cursor: 'pointer' }}
-              onClick={() => onSelect(card)}
-            >
-              <div className="card-head">
-                <strong>{card.project.name}</strong>
-                <span className={`stamp ${meta.cls}`}>{meta.label}</span>
-              </div>
-              <div className="card-meta" style={{ marginTop: 4 }}>
-                {audit.notes}
-              </div>
+            <div key={audit.id} className="audit-item">
+              <button
+                type="button"
+                className="audit-item-btn"
+                onClick={() => onSelect(card)}
+              >
+                <div className="card-head">
+                  <strong>{card.project.name}</strong>
+                  <span className={`stamp ${meta.cls}`}>{meta.label}</span>
+                </div>
+                <div className="card-meta" style={{ marginTop: 3 }}>
+                  {audit.notes}
+                </div>
+              </button>
             </div>
           );
-        })
-      )}
+        })}
+
+        {/* 3. 仍在执行/阻塞中、尚未产生汇总的项目（只读跟踪） */}
+        {trackingCards.map((card) => (
+          <div key={card.project.id} className="audit-item">
+            <div className="card-head">
+              <strong>{card.project.name}</strong>
+              <span className="stamp st-muted">跟踪中</span>
+            </div>
+            <div className="card-meta" style={{ marginTop: 3 }}>
+              {card.summaryPacket.blockedReason || '等待汇报与阶段汇总包'}
+            </div>
+          </div>
+        ))}
+
+        {inboxCards.length === 0 && auditedCards.length === 0 && trackingCards.length === 0 && (
+          <div className="card-meta">当前暂无待审或跟踪中的项目汇总。</div>
+        )}
+      </div>
     </aside>
   );
 };

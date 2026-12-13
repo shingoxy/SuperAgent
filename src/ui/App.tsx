@@ -14,9 +14,10 @@ import {
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
-import { ProjectCard } from './components/ProjectCard';
+import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
+import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 
-export type FilterKey = 'all' | 'needs_action' | 'attention' | 'blocked' | 'audit';
+export type FilterKey = 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
 
 export interface AppProps {
   readonly bridgeFactory?: (callbacks: BridgeCallbacks) => DeckBridge;
@@ -32,10 +33,27 @@ const DEFAULT_CAPABILITIES: HostCapabilitiesSummary = {
   canUpdateContext: false,
 };
 
+const BRANCH_COLORS = ['var(--c-blue)', 'var(--c-purple)', 'var(--c-teal)'] as const;
+
 function isDeckLiveState(
   raw: Record<string, unknown> | undefined,
 ): raw is Record<string, unknown> & DeckLiveState {
   return Boolean(raw && Array.isArray(raw.projects) && raw.kpis && typeof raw.kpis === 'object');
+}
+
+function formatClockTime(isoOrMs: string | number | undefined): string {
+  if (!isoOrMs) return '--:--:--';
+  const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return '--:--:--';
+  return d.toISOString().slice(11, 19);
+}
+
+interface FeedItem {
+  readonly id: string;
+  readonly time: string;
+  readonly projectName: string;
+  readonly color: string;
+  readonly text: string;
 }
 
 export const App: React.FC<AppProps> = ({
@@ -52,6 +70,11 @@ export const App: React.FC<AppProps> = ({
   const [auxTab, setAuxTab] = useState<'workers' | 'auditor'>('workers');
   const [showIdle, setShowIdle] = useState(false);
   const [idleSearch, setIdleSearch] = useState('');
+  const [refreshSec, setRefreshSec] = useState<number>(() =>
+    pollIntervalMs > 0 ? Math.max(2, Math.round(pollIntervalMs / 1000)) : 5,
+  );
+  const [isPaused, setIsPaused] = useState(false);
+  const [pulseNonce, setPulseNonce] = useState(0);
   const [isHidden, setIsHidden] = useState(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -64,6 +87,7 @@ export const App: React.FC<AppProps> = ({
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
   surfaceRef.current = surface;
+  const treeRef = useRef<HTMLDivElement | null>(null);
 
   const refreshLiveState = useCallback(async (hint?: DeckSurface) => {
     const bridge = bridgeRef.current;
@@ -71,6 +95,7 @@ export const App: React.FC<AppProps> = ({
     try {
       const next = await bridge.getLiveState(hint ?? surfaceRef.current);
       setLiveState(next);
+      setPulseNonce((n) => n + 1);
       setErrorMsg(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -85,9 +110,10 @@ export const App: React.FC<AppProps> = ({
         if (
           args.filter === 'all' ||
           args.filter === 'attention' ||
-          args.filter === 'blocked'
+          args.filter === 'blocked' ||
+          args.filter === 'working'
         ) {
-          setFilter(args.filter);
+          setFilter(args.filter === 'attention' ? 'needs_action' : args.filter);
         }
         if (args.viewHint === 'global' || args.viewHint === 'aux_pane') {
           setSurface(args.viewHint);
@@ -97,13 +123,19 @@ export const App: React.FC<AppProps> = ({
         if (!active || !sc) return;
         if (isDeckLiveState(sc)) {
           setLiveState(sc);
+          setPulseNonce((n) => n + 1);
           const nextSurface =
             sc.viewHint ?? (toolName === 'deck_overview' ? 'inline' : surfaceRef.current);
           setSurface(nextSurface);
         }
         const initFilter = sc.initialFilter;
-        if (initFilter === 'all' || initFilter === 'attention' || initFilter === 'blocked') {
-          setFilter(initFilter);
+        if (
+          initFilter === 'all' ||
+          initFilter === 'attention' ||
+          initFilter === 'blocked' ||
+          initFilter === 'working'
+        ) {
+          setFilter(initFilter === 'attention' ? 'needs_action' : initFilter);
         }
       },
       onToolCancelled: (reason) => {
@@ -141,23 +173,29 @@ export const App: React.FC<AppProps> = ({
     const onVisibilityChange = () => {
       const hiddenNow = Boolean(document.hidden);
       setIsHidden(hiddenNow);
-      if (!hiddenNow && surfaceRef.current !== 'inline' && capabilities.canCallTools) {
+      if (!hiddenNow && !isPaused && surfaceRef.current !== 'inline' && capabilities.canCallTools) {
         void refreshLiveState();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [capabilities.canCallTools, refreshLiveState]);
+  }, [capabilities.canCallTools, isPaused, refreshLiveState]);
 
   useEffect(() => {
-    if (isHidden || surface === 'inline' || !capabilities.canCallTools || pollIntervalMs <= 0) {
+    if (
+      isHidden ||
+      isPaused ||
+      surface === 'inline' ||
+      !capabilities.canCallTools ||
+      pollIntervalMs <= 0
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
       void refreshLiveState();
-    }, pollIntervalMs);
+    }, refreshSec * 1000);
     return () => window.clearInterval(timer);
-  }, [isHidden, surface, capabilities.canCallTools, pollIntervalMs, refreshLiveState]);
+  }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, refreshSec, refreshLiveState]);
 
   const handleSelectCard = useCallback(async (card: ProjectDeckCard) => {
     const bridge = bridgeRef.current;
@@ -181,15 +219,21 @@ export const App: React.FC<AppProps> = ({
   }, []);
 
   const handleControl = useCallback(
-    async (action: TicketControlAction, card: ProjectDeckCard | null, note?: string) => {
+    async (
+      action: TicketControlAction,
+      card: ProjectDeckCard | null,
+      note?: string,
+      overrideIds?: { readonly ticketId?: string; readonly attentionId?: string; readonly conversationId?: string },
+    ) => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const convId =
+        overrideIds?.conversationId ??
         card?.activeConversations[0]?.conversationId ??
         card?.recentConversations[0]?.conversationId ??
         detail?.conversations[0]?.conversationId;
-      const ticketId = card?.activeTicket?.id ?? detail?.ticket?.id;
-      const attentionId = card?.pendingAttention?.id;
+      const ticketId = overrideIds?.ticketId ?? card?.activeTicket?.id ?? detail?.ticket?.id;
+      const attentionId = overrideIds?.attentionId ?? card?.pendingAttention?.id;
       try {
         await bridge.controlTicket({
           action,
@@ -247,14 +291,14 @@ export const App: React.FC<AppProps> = ({
     for (const card of all) {
       if (filter === 'needs_action') {
         if (card.attentionAssessment.highlighted) active.push(card);
-      } else if (filter === 'attention') {
-        if (card.status === 'attention') active.push(card);
       } else if (filter === 'blocked') {
         if (card.status === 'blocked' || card.status === 'stalled' || card.heartbeatOverdue) {
           active.push(card);
         }
       } else if (filter === 'audit') {
         if (card.summaryPacket.ready && card.status !== 'idle') active.push(card);
+      } else if (filter === 'working') {
+        if (card.status === 'working') active.push(card);
       } else if (card.status === 'idle' && !card.attentionAssessment.highlighted) {
         idle.push(card);
       } else {
@@ -272,84 +316,235 @@ export const App: React.FC<AppProps> = ({
 
   const kpis = liveState?.kpis;
   const brief = liveState?.superAgentBrief;
-  const rootClass = `deck-root surface-${surface}${isHidden ? ' deck-paused' : ''}`;
+  const rootClass = `deck-root surface-${surface}${isHidden || isPaused ? ' deck-paused' : ''}`;
 
-  const renderCommanderHeader = () => (
-    <section className="org-commander" aria-label="SuperAgent 总控总编室">
-      <div className="commander-top">
-        <div>
-          <div className="commander-kicker">
-            <span>SUPERAGENT 总控总编室 · 组织架构总览</span>
-            <button type="button" className="btn" onClick={() => void refreshLiveState()}>
-              立即刷新
-            </button>
-          </div>
-          <h1 className="commander-title">
-            {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
-          </h1>
-          <div className="commander-sub">
-            {brief?.subheadline ??
-              (isHidden ? '后台已暂停动效与轮询' : '自动监测子 Agent 进度汇报与独立审核准入门禁')}
-          </div>
-        </div>
+  const primaryAttention = liveState?.attentionQueue[0] ?? null;
+  const attentionCard = useMemo(() => {
+    if (!primaryAttention || !liveState) return null;
+    return (
+      liveState.projects.find(
+        (p) =>
+          p.pendingAttention?.id === primaryAttention.id ||
+          p.activeTicket?.id === primaryAttention.ticketId,
+      ) ?? null
+    );
+  }, [liveState, primaryAttention]);
 
-        {kpis && (
-          <div className="memo-metrics" aria-label="状态统计与筛选">
-            <button
-              type="button"
-              className={`metric-btn${filter === 'all' ? ' is-active' : ''}`}
-              onClick={() => setFilter('all')}
-            >
-              <span className="metric-val">{kpis.totalProjects}</span>
-              <span className="metric-lbl">全部项目</span>
-            </button>
-            <button
-              type="button"
-              className={`metric-btn${filter === 'needs_action' ? ' is-active' : ''}`}
-              onClick={() => setFilter('needs_action')}
-            >
-              <span className="metric-val" style={{ color: 'var(--c-amber)' }}>
-                {kpis.needsMyAction}
-              </span>
-              <span className="metric-lbl">需我处理</span>
-            </button>
-            <button
-              type="button"
-              className={`metric-btn${filter === 'blocked' ? ' is-active' : ''}`}
-              onClick={() => setFilter('blocked')}
-            >
-              <span className="metric-val" style={{ color: 'var(--c-red)' }}>
-                {kpis.blockedOrStalled + kpis.reportOverdue}
-              </span>
-              <span className="metric-lbl">卡死/逾期</span>
-            </button>
-            <button
-              type="button"
-              className={`metric-btn${filter === 'audit' ? ' is-active' : ''}`}
-              onClick={() => setFilter('audit')}
-            >
-              <span className="metric-val" style={{ color: 'var(--c-green)' }}>
-                {kpis.auditPending}
-              </span>
-              <span className="metric-lbl">待审核汇总</span>
-            </button>
-            <button
-              type="button"
-              className={`metric-btn${filter === 'attention' ? ' is-active' : ''}`}
-              onClick={() => setFilter('attention')}
-            >
-              <span className="metric-val" style={{ color: 'var(--c-blue)' }}>
-                {kpis.working}
-              </span>
-              <span className="metric-lbl">执行中</span>
-            </button>
-          </div>
-        )}
+  const treeEdges = useMemo<TreeEdge[]>(() => {
+    const edges: TreeEdge[] = [];
+    const auditInboxCount = brief?.auditInboxCount ?? 0;
+    const hasAudited = Boolean(liveState?.projects.some((p) => Boolean(p.latestAudit)));
+
+    edges.push({
+      fromId: 'audit-queue',
+      toId: 'audit-head',
+      color: 'var(--c-audit)',
+      active: auditInboxCount > 0,
+    });
+    edges.push({
+      fromId: 'audit-head',
+      toId: 'hub',
+      color: 'var(--c-audit)',
+      active: auditInboxCount > 0 || hasAudited,
+    });
+    edges.push({
+      fromId: 'hub',
+      toId: 'owner',
+      color: 'var(--c-green)',
+      active: (kpis?.working ?? 0) > 0 || (kpis?.needsMyAction ?? 0) > 0,
+      alert: (kpis?.attention ?? 0) > 0 || (kpis?.blockedOrStalled ?? 0) > 0,
+    });
+
+    activeCards.forEach((card, idx) => {
+      const color = BRANCH_COLORS[idx % BRANCH_COLORS.length]!;
+      const isAlert =
+        card.status === 'attention' ||
+        card.status === 'blocked' ||
+        card.status === 'stalled' ||
+        card.heartbeatOverdue;
+      const isFlow = card.status === 'working' || card.summaryPacket.ready;
+      const projId = `proj-${card.project.id}`;
+
+      edges.push({
+        fromId: projId,
+        toId: 'hub',
+        color: isAlert ? (card.status === 'attention' ? 'var(--c-amber)' : 'var(--c-red)') : color,
+        active: isFlow,
+        alert: isAlert,
+      });
+
+      const workerKeys = getProjectWorkerKeys(card);
+      for (const wk of workerKeys) {
+        edges.push({
+          fromId: wk,
+          toId: projId,
+          color: isAlert ? (card.status === 'attention' ? 'var(--c-amber)' : 'var(--c-red)') : color,
+          active: card.status === 'working',
+          alert: isAlert,
+        });
+      }
+    });
+
+    return edges;
+  }, [activeCards, brief, kpis, liveState]);
+
+  const feedItems = useMemo<FeedItem[]>(() => {
+    if (!liveState) return [];
+    const projNameById = new Map<string, string>();
+    const colorById = new Map<string, string>();
+    liveState.projects.forEach((p, idx) => {
+      projNameById.set(p.project.id, p.project.name);
+      colorById.set(p.project.id, BRANCH_COLORS[idx % BRANCH_COLORS.length]!);
+    });
+
+    const items: FeedItem[] = [];
+    for (const card of liveState.projects) {
+      if (!card.latestReport) continue;
+      items.push({
+        id: `rpt_${card.latestReport.id}`,
+        time: formatClockTime(card.latestReport.createdAt),
+        projectName: card.project.name,
+        color: colorById.get(card.project.id) ?? 'var(--c-blue)',
+        text: `${card.latestReport.kind} · ${card.latestReport.summary}`,
+      });
+    }
+
+    for (const ev of liveState.recentEvents) {
+      if (items.length >= 4) break;
+      const pName = (ev.projectId && projNameById.get(ev.projectId)) || '控制面';
+      const payloadSummary =
+        typeof ev.payload.summary === 'string'
+          ? ev.payload.summary
+          : typeof ev.payload.kind === 'string'
+            ? ev.payload.kind
+            : ev.eventType;
+      items.push({
+        id: `ev_${ev.id}`,
+        time: formatClockTime(ev.createdAt),
+        projectName: pName,
+        color: (ev.projectId && colorById.get(ev.projectId)) ?? 'var(--c-teal)',
+        text: payloadSummary,
+      });
+    }
+
+    return items.slice(0, 4);
+  }, [liveState]);
+
+  const ownerBadgeText = useMemo(() => {
+    const att = kpis?.attention ?? 0;
+    const issues = (kpis?.blockedOrStalled ?? 0) + (kpis?.reportOverdue ?? 0);
+    const rev = kpis?.review ?? 0;
+    if (att > 0 && issues > 0) return `待决策 ${att} · 异常 ${issues}`;
+    if (att > 0) return `待决策 ${att}`;
+    if (issues > 0) return `需关注 ${issues}`;
+    if (rev > 0) return `待验收 ${rev}`;
+    return '暂无待办';
+  }, [kpis]);
+
+  const renderHeader = () => (
+    <header className="tree-header">
+      <div className="tree-brand">
+        <span className="tree-logo" aria-hidden="true">
+          ⑂
+        </span>
+        <strong>SuperAgent Deck</strong>
+        <span className="tree-subtitle">组织汇报树 / 实时控制面</span>
       </div>
+
+      <div className="tree-controls">
+        <time className="tree-clock" title="最近同步时间">
+          {formatClockTime(liveState?.generatedAt)}
+        </time>
+        <select
+          className="tree-select"
+          aria-label="刷新间隔"
+          value={refreshSec}
+          onChange={(e) => setRefreshSec(Number(e.target.value))}
+        >
+          <option value={2}>每 2 秒刷新</option>
+          <option value={5}>每 5 秒刷新</option>
+          <option value={15}>每 15 秒刷新</option>
+          <option value={30}>每 30 秒刷新</option>
+        </select>
+        <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
+          {isPaused ? '继续' : '暂停'}
+        </button>
+        <button type="button" className="btn btn-accent" onClick={() => void refreshLiveState()}>
+          立即刷新 ↑
+        </button>
+      </div>
+    </header>
+  );
+
+  const renderOwnerNode = () => (
+    <section className="tree-owner" data-node-id="owner" data-testid="owner-node">
+      <strong>你</strong>
+      <small className="card-meta">负责人</small>
+      <span className="tree-owner-badge">{ownerBadgeText}</span>
+    </section>
+  );
+
+  const renderHubNode = () => (
+    <section
+      className="tree-hub"
+      data-node-id="hub"
+      data-testid="superagent-hub"
+      aria-label="SuperAgent 总控枢纽"
+    >
+      <div className="hub-title-row">
+        <strong className="hub-title">SuperAgent Deck</strong>
+        <small className="card-meta">
+          {kpis ? `${kpis.totalProjects} 项目 · 活跃对话 ${kpis.activeConversations}` : '连接中...'}
+        </small>
+      </div>
+
+      <p className="hub-stats">
+        {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
+      </p>
+
+      {kpis && (
+        <div className="filter-strip" aria-label="状态筛选">
+          <button
+            type="button"
+            className={`filter-pill${filter === 'all' ? ' is-active' : ''}`}
+            onClick={() => setFilter('all')}
+          >
+            全部项目 ({kpis.totalProjects})
+          </button>
+          <button
+            type="button"
+            className={`filter-pill${filter === 'needs_action' ? ' is-active' : ''}`}
+            onClick={() => setFilter('needs_action')}
+          >
+            需我处理 ({kpis.needsMyAction})
+          </button>
+          <button
+            type="button"
+            className={`filter-pill${filter === 'blocked' ? ' is-active' : ''}`}
+            onClick={() => setFilter('blocked')}
+          >
+            卡死/逾期 ({kpis.blockedOrStalled + kpis.reportOverdue})
+          </button>
+          <button
+            type="button"
+            className={`filter-pill${filter === 'audit' ? ' is-active' : ''}`}
+            onClick={() => setFilter('audit')}
+          >
+            待审核汇总 ({kpis.auditPending})
+          </button>
+          <button
+            type="button"
+            className={`filter-pill${filter === 'working' ? ' is-active' : ''}`}
+            onClick={() => setFilter('working')}
+          >
+            执行中 ({kpis.working})
+          </button>
+        </div>
+      )}
 
       {brief && brief.actionItems.length > 0 && surface !== 'inline' && (
         <div className="highlight-strip" data-testid="superagent-highlight-strip">
-          <strong style={{ fontSize: 12 }}>SuperAgent 高亮待办：</strong>
+          <strong style={{ fontSize: 12 }}>高亮待办：</strong>
           {brief.actionItems.slice(0, 6).map((item) => {
             const targetCard = liveState?.projects.find((p) => p.project.id === item.projectId);
             return (
@@ -367,19 +562,162 @@ export const App: React.FC<AppProps> = ({
           })}
         </div>
       )}
+
+      <p className="hub-verdict">
+        ◇ 独立审核 · {brief?.subheadline ?? '先汇总后审核，裁决直报总控'}
+      </p>
+
+      {primaryAttention && (
+        <div className="hub-question" data-testid="hub-decision-box">
+          <strong>
+            待你决策 · {attentionCard?.project.name ?? '受管工单'}
+          </strong>
+          <div className="hub-question-body">{primaryAttention.question}</div>
+          <div className="card-actions">
+            {(primaryAttention.options.length > 0
+              ? primaryAttention.options
+              : ['批准继续', '暂停等待']
+            ).map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                className="btn btn-yes"
+                onClick={() =>
+                  void handleControl('resume', attentionCard, opt, {
+                    attentionId: primaryAttention.id,
+                    ticketId: primaryAttention.ticketId,
+                    conversationId: primaryAttention.conversationId,
+                  })
+                }
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
+  );
+
+  const renderIdleSection = () =>
+    idleCards.length > 0 ? (
+      <div className="idle-index" aria-label="空闲项目索引表">
+        <div className="card-head" style={{ alignItems: 'center' }}>
+          <strong style={{ fontSize: 12.5 }}>空闲项目 ({filteredIdleCards.length})</strong>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <input
+              type="search"
+              className="search-input"
+              placeholder="筛选项目..."
+              value={idleSearch}
+              onChange={(e) => setIdleSearch(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn"
+              data-testid="toggle-idle-btn"
+              onClick={() => setShowIdle((prev) => !prev)}
+            >
+              {showIdle ? '收起空闲项目' : `展开空闲项目 (${filteredIdleCards.length})`}
+            </button>
+          </div>
+        </div>
+
+        {showIdle ? (
+          <div
+            className="project-branches-grid"
+            data-testid="idle-expanded-grid"
+            style={{ marginTop: 10 }}
+          >
+            {filteredIdleCards.map((card, idx) => (
+              <ProjectCard
+                key={card.project.id}
+                card={card}
+                surface={surface}
+                capabilities={capabilities}
+                selected={selectedCardKey === card.project.id}
+                branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+                onSelect={(c) => void handleSelectCard(c)}
+                onControl={(action, c, note) => void handleControl(action, c, note)}
+                onSendMessage={(t) => void handleSendMessage(t)}
+                onAttachContext={(l, t) => void handleAttachContext(l, t)}
+                onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="idle-table" data-testid="idle-chips-list">
+            {filteredIdleCards.map((card) => (
+              <button
+                key={card.project.id}
+                type="button"
+                className={`idle-chip${card.project.isSystem ? ' is-sys' : ''}`}
+                onClick={() => void handleSelectCard(card)}
+              >
+                {card.project.name}
+                {card.project.isSystem ? ' · 系统' : ''}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    ) : null;
+
+  const renderProjectBranches = () =>
+    activeCards.length === 0 ? (
+      <div
+        className="branch-project fx-idle"
+        data-testid="empty-active-state"
+        style={{ textAlign: 'center', padding: '18px 14px', width: '100%' }}
+      >
+        <div>当前筛选下暂无活跃或需处理项目</div>
+        <div className="card-meta">
+          {idleCards.length > 0
+            ? `下方折叠索引收纳了 ${idleCards.length} 个空闲项目，可随时展开查看。`
+            : '派发任务或启动对话后，各项目将在此并列呈现在组织树上。'}
+        </div>
+      </div>
+    ) : (
+      <div className="project-branches-grid" data-testid="parallel-dept-grid">
+        {activeCards.map((card, idx) => (
+          <ProjectCard
+            key={card.project.id}
+            card={card}
+            surface={surface}
+            capabilities={capabilities}
+            selected={selectedCardKey === card.project.id}
+            branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+            onSelect={(c) => void handleSelectCard(c)}
+            onControl={(action, c, note) => void handleControl(action, c, note)}
+            onSendMessage={(t) => void handleSendMessage(t)}
+            onAttachContext={(l, t) => void handleAttachContext(l, t)}
+            onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
+          />
+        ))}
+      </div>
+    );
+
+  const renderAuditorBranch = () => (
+    <AuditorColumn
+      cards={liveState?.projects ?? []}
+      blockedProjectNames={brief?.auditBlockedProjects ?? []}
+      capabilities={capabilities}
+      onSelect={(c) => void handleSelectCard(c)}
+      onControl={(action, c, note) => void handleControl(action, c, note)}
+      onSendMessage={(t) => void handleSendMessage(t)}
+    />
   );
 
   if (surface === 'inline') {
     const topInline = activeCards.slice(0, 5);
     return (
       <main className={rootClass}>
-        {renderCommanderHeader()}
-        <div className="dept-grid" style={{ marginTop: 10 }}>
+        {renderHubNode()}
+        <div className="project-branches-grid" style={{ marginTop: 12 }}>
           {topInline.length === 0 ? (
             <div className="card-meta">当前所有项目均处于平稳空闲状态。</div>
           ) : (
-            topInline.map((card) => (
+            topInline.map((card, idx) => (
               <ProjectCard
                 key={card.project.id}
                 card={card}
@@ -387,6 +725,7 @@ export const App: React.FC<AppProps> = ({
                 capabilities={capabilities}
                 selected={false}
                 compact
+                branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
                 onSelect={(c) => void handleSelectCard(c)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
@@ -400,178 +739,91 @@ export const App: React.FC<AppProps> = ({
     );
   }
 
-  const renderWorkersPanel = () => (
-    <section className="col-panel" aria-label="各项目执行部门">
-      <div className="col-title-row">
-        <div>
-          <strong style={{ fontSize: 13.5 }}>左翼 · 各项目执行部门（同等级并列）</strong>
-          <div className="card-meta">
-            子 Agent 定时汇报进度；只有走完「② 汇总」的项目才进入右侧独立审核部
-          </div>
-        </div>
-        <span className="stamp st-blue">
-          活跃关注 {activeCards.length} · 空闲 {idleCards.length}
-        </span>
-      </div>
-
-      {activeCards.length === 0 ? (
-        <div
-          className="dept-card fx-idle"
-          data-testid="empty-active-state"
-          style={{ textAlign: 'center', padding: '18px 14px' }}
-        >
-          <div>当前筛选下暂无活跃或需处理项目</div>
-          <div className="card-meta">
-            {idleCards.length > 0
-              ? `下方索引表收纳了 ${idleCards.length} 个空闲项目，可随时展开查看。`
-              : '派发任务或启动对话后，各项目将在此并列呈现。'}
-          </div>
-        </div>
-      ) : (
-        <div className="dept-grid" data-testid="parallel-dept-grid">
-          {activeCards.map((card) => (
-            <ProjectCard
-              key={card.project.id}
-              card={card}
-              surface={surface}
-              capabilities={capabilities}
-              selected={selectedCardKey === card.project.id}
-              onSelect={(c) => void handleSelectCard(c)}
-              onControl={(action, c, note) => void handleControl(action, c, note)}
-              onSendMessage={(t) => void handleSendMessage(t)}
-              onAttachContext={(l, t) => void handleAttachContext(l, t)}
-              onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
-            />
-          ))}
-        </div>
-      )}
-
-      {idleCards.length > 0 && (
-        <div className="idle-index" aria-label="空闲项目索引表">
-          <div className="card-head" style={{ alignItems: 'center' }}>
-            <strong style={{ fontSize: 12.5 }}>空闲项目索引表 ({filteredIdleCards.length})</strong>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <input
-                type="search"
-                className="search-input"
-                placeholder="筛选项目..."
-                value={idleSearch}
-                onChange={(e) => setIdleSearch(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn"
-                data-testid="toggle-idle-btn"
-                onClick={() => setShowIdle((prev) => !prev)}
-              >
-                {showIdle ? '收起空闲项目' : `展开空闲项目 (${filteredIdleCards.length})`}
-              </button>
-            </div>
-          </div>
-
-          {showIdle ? (
-            <div className="dept-grid" data-testid="idle-expanded-grid" style={{ marginTop: 8 }}>
-              {filteredIdleCards.map((card) => (
-                <ProjectCard
-                  key={card.project.id}
-                  card={card}
-                  surface={surface}
-                  capabilities={capabilities}
-                  selected={selectedCardKey === card.project.id}
-                  onSelect={(c) => void handleSelectCard(c)}
-                  onControl={(action, c, note) => void handleControl(action, c, note)}
-                  onSendMessage={(t) => void handleSendMessage(t)}
-                  onAttachContext={(l, t) => void handleAttachContext(l, t)}
-                  onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
-                />
-              ))}
-            </div>
-          ) : (
-            <div className="idle-table" data-testid="idle-chips-list">
-              {filteredIdleCards.map((card) => (
-                <button
-                  key={card.project.id}
-                  type="button"
-                  className={`idle-chip${card.project.isSystem ? ' is-sys' : ''}`}
-                  onClick={() => void handleSelectCard(card)}
-                >
-                  {card.project.name}
-                  {card.project.isSystem ? ' · 系统' : ''}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </section>
-  );
-
-  const renderAuditorPanel = () => (
-    <AuditorColumn
-      cards={liveState?.projects ?? []}
-      blockedProjectNames={brief?.auditBlockedProjects ?? []}
-      capabilities={capabilities}
-      onSelect={(c) => void handleSelectCard(c)}
-      onControl={(action, c, note) => void handleControl(action, c, note)}
-      onSendMessage={(t) => void handleSendMessage(t)}
-    />
-  );
-
   return (
-    <main className={rootClass}>
+    <div className={rootClass}>
+      {renderHeader()}
+
       {errorMsg && (
-        <div className="risk-box" role="alert" style={{ marginBottom: 8 }}>
+        <div className="risk-box" role="alert" style={{ margin: '8px 18px 0' }}>
           {errorMsg}
         </div>
       )}
       {noticeMsg && (
-        <div className="card-meta" style={{ marginBottom: 6 }}>
+        <div className="card-meta" style={{ margin: '6px 18px 0' }}>
           {noticeMsg}
         </div>
       )}
 
-      {renderCommanderHeader()}
+      <main className="tree-canvas">
+        <div className="tree-stage" ref={treeRef}>
+          {surface === 'global' && (
+            <TreeConnectors
+              containerRef={treeRef}
+              edges={treeEdges}
+              pulseNonce={pulseNonce}
+              paused={isHidden || isPaused}
+            />
+          )}
 
-      {surface === 'aux_pane' ? (
-        <>
-          <div className="aux-tabs">
-            <button
-              type="button"
-              className={`btn${auxTab === 'workers' ? ' btn-primary' : ''}`}
-              onClick={() => setAuxTab('workers')}
-            >
-              项目部门 ({activeCards.length})
-            </button>
-            <button
-              type="button"
-              className={`btn${auxTab === 'auditor' ? ' btn-emerald' : ''}`}
-              onClick={() => setAuxTab('auditor')}
-            >
-              独立审核部 ({kpis?.auditPending ?? 0})
-            </button>
-          </div>
-          {auxTab === 'workers' ? renderWorkersPanel() : renderAuditorPanel()}
-        </>
-      ) : (
-        <>
-          <div className="tree-seam" aria-hidden="true">
-            <svg viewBox="0 0 1200 30" preserveAspectRatio="none">
-              <path
-                className="seam-line"
-                d="M 600 0 L 600 13 M 340 13 L 960 13 M 340 13 L 340 30 M 960 13 L 960 30"
-              />
-              <path
-                className={`seam-active${(kpis?.auditPending ?? 0) > 0 ? ' on' : ''}`}
-                d="M 960 30 L 960 13 L 600 13 L 600 0"
-              />
-            </svg>
-          </div>
-          <section className="org-departments">
-            {renderWorkersPanel()}
-            {renderAuditorPanel()}
-          </section>
-        </>
-      )}
+          {renderOwnerNode()}
+          {renderHubNode()}
+
+          {surface === 'aux_pane' ? (
+            <>
+              <div className="aux-tabs">
+                <button
+                  type="button"
+                  className={`btn${auxTab === 'workers' ? ' btn-primary' : ''}`}
+                  onClick={() => setAuxTab('workers')}
+                >
+                  项目部门 ({activeCards.length})
+                </button>
+                <button
+                  type="button"
+                  className={`btn${auxTab === 'auditor' ? ' btn-emerald' : ''}`}
+                  onClick={() => setAuxTab('auditor')}
+                >
+                  独立审核部 ({kpis?.auditPending ?? 0})
+                </button>
+              </div>
+              {auxTab === 'workers' ? renderProjectBranches() : renderAuditorBranch()}
+              {auxTab === 'workers' && renderIdleSection()}
+            </>
+          ) : (
+            <>
+              <section className="tree-branches">
+                <div>
+                  {renderProjectBranches()}
+                  {renderIdleSection()}
+                </div>
+                {renderAuditorBranch()}
+              </section>
+            </>
+          )}
+        </div>
+      </main>
+
+      <footer className="tree-footer" data-testid="report-feed">
+        <strong>最新上报 ↑</strong>
+        <div className="feed-list">
+          {feedItems.length === 0 ? (
+            <span className="card-meta">暂无最新 Worker 汇报事件，等待子 Agent 定期上报进展。</span>
+          ) : (
+            feedItems.map((item) => (
+              <div key={item.id} className="feed-row">
+                <time>{item.time}</time>
+                <b style={{ color: item.color }}>{item.projectName}</b>
+                <span>{item.text}</span>
+              </div>
+            ))
+          )}
+        </div>
+        <small className="card-meta">
+          点击「查看对照」核验声明 vs 客观轨迹
+          <br />
+          汇总未就绪时由门禁自动拦截
+        </small>
+      </footer>
 
       {(detail || detailLoading) && (
         <DetailDrawer
@@ -584,6 +836,6 @@ export const App: React.FC<AppProps> = ({
           onControl={(action, note) => void handleControl(action, null, note)}
         />
       )}
-    </main>
+    </div>
   );
 };
