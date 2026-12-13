@@ -692,8 +692,8 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('.fx-working')).not.toBeNull();
     expect(container.textContent).toContain('静默超时 — 疑似等待人工工具审批或卡死');
 
-    // 4层汇报树骨架（Owner / Hub / SVG 连线 / Worker 子卡与 4 段进度条 / 底部最新上报）
-    expect(container.querySelector('[data-testid="owner-node"]')?.textContent).toContain('负责人');
+    // 汇报树骨架（Hub 置顶 / 无冗余负责人卡片 / SVG 连线 / Worker 子卡与 4 段进度条 / 底部最新上报）
+    expect(container.querySelector('[data-testid="owner-node"]')).toBeNull();
     expect(container.querySelector('[data-testid="superagent-hub"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="org-tree-links"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="report-feed"]')?.textContent).toContain('最新上报');

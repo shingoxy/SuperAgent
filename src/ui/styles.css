@@ -297,34 +297,12 @@ select {
   }
 }
 
-/* 第 1 层：你 · 负责人 */
-.tree-owner {
-  position: relative;
-  z-index: 1;
-  width: max-content;
-  max-width: 100%;
-  margin: 0 auto;
-  padding: 7px 18px;
-  border-radius: 12px;
-  background: var(--node-bg);
-  border: 1px solid var(--line-strong);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.tree-owner-badge {
-  color: var(--c-amber);
-  font-size: 12px;
-  font-weight: 700;
-}
-
-/* 第 2 层：SuperAgent Deck 总控枢纽 */
+/* 顶层：SuperAgent Deck 总控枢纽 */
 .tree-hub {
   position: relative;
   z-index: 1;
   width: min(580px, 100%);
-  margin: 14px auto 0;
+  margin: 0 auto;
   padding: 8px 14px;
   border-radius: 12px;
   background: var(--hub-bg);
@@ -577,12 +555,7 @@ select {
   min-width: 180px;
 }
 
-/* 第 3 & 4 层：项目分支网格 + 右侧平行独立审核 Agent */
-.surface-global .tree-owner {
-  padding: 4px 14px;
-  font-size: 12px;
-}
-
+/* 项目分支网格 + 右侧平行独立审核 Agent */
 .tree-branches {
   position: relative;
   z-index: 1;

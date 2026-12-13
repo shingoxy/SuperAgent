@@ -742,13 +742,6 @@ export const App: React.FC<AppProps> = ({
       color: 'var(--c-audit)',
       active: auditInboxCount > 0 || hasAudited,
     });
-    edges.push({
-      fromId: 'hub',
-      toId: 'owner',
-      color: 'var(--c-green)',
-      active: (kpis?.working ?? 0) > 0 || (kpis?.needsMyAction ?? 0) > 0,
-      alert: (kpis?.attention ?? 0) > 0 || (kpis?.blockedOrStalled ?? 0) > 0,
-    });
 
     activeCards.forEach((card, idx) => {
       const color = BRANCH_COLORS[idx % BRANCH_COLORS.length]!;
@@ -791,7 +784,7 @@ export const App: React.FC<AppProps> = ({
     });
 
     return edges;
-  }, [activeCards, brief, kpis, liveState]);
+  }, [activeCards, brief, liveState]);
 
   const feedItems = useMemo<FeedItem[]>(() => {
     if (!liveState) return [];
@@ -892,17 +885,6 @@ export const App: React.FC<AppProps> = ({
     return items.slice(0, 5).map(({ sortMs: _ignored, ...rest }) => rest);
   }, [liveState]);
 
-  const ownerBadgeText = useMemo(() => {
-    const att = kpis?.attention ?? 0;
-    const issues = (kpis?.blockedOrStalled ?? 0) + (kpis?.reportOverdue ?? 0);
-    const rev = kpis?.review ?? 0;
-    if (att > 0 && issues > 0) return `待决策 ${att} · 异常 ${issues}`;
-    if (att > 0) return `待决策 ${att}`;
-    if (issues > 0) return `需关注 ${issues}`;
-    if (rev > 0) return `待验收 ${rev}`;
-    return '暂无待办';
-  }, [kpis]);
-
   const renderHeader = () => (
     <header className="tree-header">
       <div className="tree-brand">
@@ -951,21 +933,6 @@ export const App: React.FC<AppProps> = ({
         </button>
       </div>
     </header>
-  );
-
-  const renderOwnerNode = () => (
-    <section className="tree-owner" data-node-id="owner" data-testid="owner-node">
-      <strong>你</strong>
-      <small className="card-meta">负责人</small>
-      <span className="tree-owner-badge">{ownerBadgeText}</span>
-      <button
-        type="button"
-        className="btn btn-compact"
-        onClick={() => handleOpenComposer('chat', '__superagent__')}
-      >
-        💬 找 SuperAgent
-      </button>
-    </section>
   );
 
   const renderTaskComposer = (embedded: boolean) => (
@@ -1361,7 +1328,6 @@ export const App: React.FC<AppProps> = ({
       {surface === 'aux_pane' ? (
         <main className="tree-canvas">
           <div className="tree-stage" ref={treeRef}>
-            {renderOwnerNode()}
             {renderHubNode()}
             <div className="aux-tabs">
               <button
@@ -1428,7 +1394,6 @@ export const App: React.FC<AppProps> = ({
                 pulseNonce={pulseNonce}
                 paused={isHidden || isPaused}
               />
-              {renderOwnerNode()}
               {renderHubNode()}
               <section className="tree-branches">
                 {renderProjectBranches()}
