@@ -61,6 +61,7 @@ export function runAutoEvidenceAudit(
   const evidence = extractAuditEvidence(
     input.conversationId,
     getTranscriptPath(paths.brainDir, input.conversationId),
+    input.trigger === 'conv_turn_finished' ? { latestTurnOnly: true } : {},
   );
 
   let verdict: AuditVerdict = evidence.suggestedVerdict;

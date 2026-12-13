@@ -1391,4 +1391,208 @@ describe('SuperAgent MCP Server', () => {
       await srv.close();
     }
   });
+
+  it('clears stale turnDigest and audit when user resumes an unmanaged conversation outside Deck, then evaluates only the latest turn', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-direct-resume-1';
+    const nowMs = Date.now();
+    const t1UserIso = new Date(nowMs - 120_000).toISOString();
+    const t1DoneIso = new Date(nowMs - 60_000).toISOString();
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb.prepare('DELETE FROM conversation_summaries').run();
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        convId,
+        '项目日常跟进会话',
+        '项目日常跟进会话',
+        6,
+        t1DoneIso,
+        '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'proj-1',
+        '',
+        0,
+        0,
+        t1UserIso,
+      );
+    sumDb.close();
+
+    const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    const turn1Steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: t1UserIso,
+        content: '<USER_REQUEST>\n跑一下第一轮测试\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t1UserIso,
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"pnpm test"', toolSummary: '"Run tests"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: t1DoneIso,
+        content: 'Command exited with code 0.',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t1DoneIso,
+        content: '第一轮构建与测试已完成，整体运行正常。',
+      },
+    ];
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      turn1Steps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) 第 1 轮完成时产出 turnDigest 与 pass_offline 审计
+      const live1 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const proj1 = (
+        live1.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            latestAudit: { verdict: string } | null;
+            turnDigest?: { whatGenerated: string; needsUserAction: boolean } | null;
+            attentionAssessment: { highlighted: boolean; reasonLabel: string };
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1')!;
+      expect(proj1.latestAudit?.verdict).toBe('pass_offline');
+      expect(proj1.turnDigest?.whatGenerated).toContain('第一轮构建与测试已完成');
+      expect(proj1.turnDigest?.needsUserAction).toBe(false);
+
+      // 2) 用户直接去原会话续派第 2 轮（不经 Deck，且未点 ack）：会话进入运行中，旧 digest 与旧审计立即消失
+      await new Promise((r) => setTimeout(r, 20));
+      const t2UserIso = new Date().toISOString();
+      const sumDb2 = new DatabaseSync(fx.summariesDbPath);
+      sumDb2
+        .prepare(
+          'UPDATE conversation_summaries SET status = ?, not_fully_idle = 1, last_user_input_time = ?, last_modified_time = ?, step_count = 8 WHERE conversation_id = ?',
+        )
+        .run('CASCADE_RUN_STATUS_RUNNING', t2UserIso, t2UserIso, convId);
+      sumDb2.close();
+
+      const liveRunning = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const projRunning = (
+        liveRunning.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            latestAudit: unknown;
+            turnDigest?: unknown;
+            attentionAssessment: { highlighted: boolean; reasonLabel: string };
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1')!;
+      expect(projRunning.status).toBe('working');
+      expect(projRunning.turnDigest ?? null).toBeNull();
+      expect(projRunning.latestAudit).toBeNull();
+      expect(projRunning.attentionAssessment.highlighted).toBe(false);
+
+      // 3) 第 2 轮结束时仅抽取第 2 轮产物，且正文中叙述“待你确认”字样不会误报需要用户确认
+      await new Promise((r) => setTimeout(r, 20));
+      const t2DoneIso = new Date().toISOString();
+      const turn2Steps = [
+        ...turn1Steps,
+        {
+          step_index: 4,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: t2UserIso,
+          content: '<USER_REQUEST>\n说明第 2 轮改造结论\n</USER_REQUEST>',
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: t2DoneIso,
+          content: [
+            '第二轮已完成说明：修复并发活跃会话时生成 turnDigest 高亮到 待你确认 的判断条件。',
+            '所有改动已收口，无额外问题。',
+          ].join('\n'),
+        },
+      ];
+      fs.writeFileSync(
+        path.join(txDir, 'transcript.jsonl'),
+        turn2Steps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+        'utf8',
+      );
+
+      const sumDb3 = new DatabaseSync(fx.summariesDbPath);
+      sumDb3
+        .prepare(
+          'UPDATE conversation_summaries SET status = ?, not_fully_idle = 0, last_modified_time = ?, step_count = 10 WHERE conversation_id = ?',
+        )
+        .run('CASCADE_RUN_STATUS_IDLE', t2DoneIso, convId);
+      sumDb3.close();
+
+      const liveDone = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const projDone = (
+        liveDone.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            status: string;
+            latestAudit: { verdict: string } | null;
+            turnDigest?: {
+              whatGenerated: string;
+              actionNeeded: string;
+              needsUserAction: boolean;
+            } | null;
+            attentionAssessment: { reasonLabel: string };
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1')!;
+      expect(projDone.status).toBe('review');
+      expect(projDone.latestAudit?.verdict).toBe('info_only');
+      expect(projDone.turnDigest?.whatGenerated).toContain('第二轮已完成说明');
+      expect(projDone.turnDigest?.whatGenerated).not.toContain('第一轮构建');
+      expect(projDone.turnDigest?.needsUserAction).toBe(false);
+      expect(projDone.turnDigest?.actionNeeded).toBe('');
+      expect(projDone.attentionAssessment.reasonLabel).not.toBe('待你确认');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
 });

@@ -576,8 +576,18 @@ const CODE_CLAIM_RE =
   /(全部通过|测试通过|验证通过|构建通过|已修复|all tests pass|tests passed|passed all|verified)/i;
 const PENDING_EXTERNAL_RE =
   /(待(?:.{0,12}?(?:实机|真机|硬件|验收|测试|验证|目视))|真机未测|实机未验|需要真机|手动验证|人工目视|GPU|hardware|on-device|pending external|manual verification)/i;
-const ACTION_LINE_RE =
-  /([？?]|拍板|待.{0,6}确认|请.{0,6}选择|你更倾向|选项\s*[123ABC]|方案\s*[123ABC]|是否需要|请回复|下一步.{0,8}确认)/;
+const DIRECT_USER_ACTION_RE =
+  /(请(?:你|您)?(?:确认|拍板|选择|决定|告知|回复|批准|提供)|需要(?:你|您)(?:确认|拍板|选择|决定|提供|授权)|(?:你|您)(?:更倾向|希望|觉得|想先)|请(?:回复|选择|选)\s*(?:选项|方案)|(?:选项|方案)\s*[123ABC一二三].{0,24}(?:还是|或).{0,24}[？?]|(?:是否|要不要|先做|还是)[^。！!]{1,36}[？?]\s*$|please\s+(?:confirm|choose|approve|let me know)|which\s+option|would\s+you\s+like)/i;
+const NARRATIVE_STATEMENT_PREFIX_RE =
+  /^(?:\d+[.、)\s]+)?(?:修复|新增|实现|支持|更新|补齐|优化|已|说明|根因|本次)/;
+const REAL_QUESTION_END_RE = /[？?]\s*$/;
+
+function stripUrlsAndCode(raw: string): string {
+  return raw
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .trim();
+}
 
 function cleanMarkdownLine(raw: string): string {
   return raw
@@ -589,7 +599,7 @@ function cleanMarkdownLine(raw: string): string {
     .trim();
 }
 
-// 从对话末轮文本轻量提炼「生成了什么」与「需要你做什么/拍板的问题」，免去逐条点进原对话
+// 从对话末轮文本轻量提炼「生成了什么」与「真正需要用户拍板/确认的问题」，过滤代码/标题/陈述句误报
 export function extractTurnDigestFromReply(
   reply: string,
   opts: {
@@ -603,46 +613,95 @@ export function extractTurnDigestFromReply(
   readonly actionNeeded: string;
   readonly needsUserAction: boolean;
 } {
-  const lines = reply
-    .split(/\r?\n/)
-    .map(cleanMarkdownLine)
-    .filter((l) => l.length >= 4 && !/^[-=_*]{3,}$/.test(l));
+  interface DigestLineEntry {
+    readonly text: string;
+    readonly rawSanitized: string;
+    readonly allowActionCheck: boolean;
+  }
 
+  const entries: DigestLineEntry[] = [];
+  let inCodeFence = false;
+  for (const rawLine of reply.split(/\r?\n/)) {
+    const trimmedRaw = rawLine.trim();
+    if (/^\s*```/.test(rawLine)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence || !trimmedRaw || /^[-=_*]{3,}$/.test(trimmedRaw)) {
+      continue;
+    }
+    if (/^\|.*\|$/.test(trimmedRaw)) {
+      continue;
+    }
+    const isHeading = /^#+\s/.test(trimmedRaw);
+    const text = cleanMarkdownLine(trimmedRaw);
+    if (text.length < 4) {
+      continue;
+    }
+    entries.push({
+      text,
+      rawSanitized: cleanMarkdownLine(stripUrlsAndCode(trimmedRaw)),
+      allowActionCheck: !isHeading,
+    });
+  }
+
+  const tailStart = Math.max(0, entries.length - 8);
+  const questionWindowStart = Math.max(0, entries.length - 4);
   const actionLines: string[] = [];
   const summaryLines: string[] = [];
-  for (const line of lines) {
-    if (ACTION_LINE_RE.test(line)) {
-      if (actionLines.length < 3 && !actionLines.includes(line)) {
-        actionLines.push(line);
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    let isAction = false;
+    if (i >= tailStart && entry.allowActionCheck) {
+      const endsWithRealQuestion = REAL_QUESTION_END_RE.test(entry.rawSanitized);
+      const matchesDirectAction =
+        DIRECT_USER_ACTION_RE.test(entry.text) &&
+        (endsWithRealQuestion || !NARRATIVE_STATEMENT_PREFIX_RE.test(entry.text));
+      const isTailQuestion = i >= questionWindowStart && endsWithRealQuestion;
+      isAction = matchesDirectAction || isTailQuestion;
+    }
+
+    if (isAction) {
+      if (actionLines.length < 3 && !actionLines.includes(entry.text)) {
+        actionLines.push(entry.text);
       }
-    } else if (summaryLines.length < 3 && !summaryLines.includes(line)) {
-      summaryLines.push(line);
+    } else if (summaryLines.length < 3 && !summaryLines.includes(entry.text)) {
+      summaryLines.push(entry.text);
     }
   }
 
   const modCount = opts.modifiedFiles?.length ?? 0;
-  const cmdCount = opts.commands?.length ?? 0;
-  const errCount = opts.errors?.length ?? 0;
+  const cmds = opts.commands ?? [];
+  const errs = opts.errors ?? [];
+  const unrecoveredErrors = errs.filter(
+    (err) =>
+      !cmds.some(
+        (cmd) => cmd.stepIndex > err.stepIndex && cmd.exitCode === 0 && !cmd.isError,
+      ),
+  );
   const prefixParts: string[] = [];
   if (modCount > 0) prefixParts.push(`修改 ${modCount} 文件`);
-  if (cmdCount > 0) prefixParts.push(`执行 ${cmdCount} 命令`);
+  if (cmds.length > 0) prefixParts.push(`执行 ${cmds.length} 命令`);
   const prefix = prefixParts.length > 0 ? `${prefixParts.join(' · ')} · ` : '';
 
-  const coreText = (summaryLines.join('；') || lines[0] || opts.title || '本轮已完成响应').slice(
-    0,
-    170,
-  );
+  const coreText = (
+    summaryLines.join('；') ||
+    entries[0]?.text ||
+    opts.title ||
+    '本轮已完成响应'
+  ).slice(0, 170);
   const whatGenerated = `${prefix}${coreText}`.slice(0, 200);
 
   let actionNeeded = actionLines.join('；').slice(0, 200);
-  if (!actionNeeded && errCount > 0) {
-    actionNeeded = `检测到 ${errCount} 处执行报错，需要你查看并决定下一步处理`;
+  if (!actionNeeded && unrecoveredErrors.length > 0) {
+    actionNeeded = `检测到 ${unrecoveredErrors.length} 处未恢复的执行报错，需要你查看并决定下一步处理`;
   }
 
   return {
     whatGenerated,
     actionNeeded,
-    needsUserAction: Boolean(actionNeeded || errCount > 0),
+    needsUserAction: Boolean(actionNeeded),
   };
 }
 
@@ -650,7 +709,11 @@ export function extractTurnDigestFromReply(
 export function extractAuditEvidence(
   conversationId: string,
   filePath: string,
-  opts: { readonly maxCommands?: number; readonly sinceStepIndex?: number } = {},
+  opts: {
+    readonly maxCommands?: number;
+    readonly sinceStepIndex?: number;
+    readonly latestTurnOnly?: boolean;
+  } = {},
 ): AuditEvidence {
   if (!fs.existsSync(filePath)) {
     return {
@@ -670,12 +733,26 @@ export function extractAuditEvidence(
   }
 
   const rawText = fs.readFileSync(filePath, 'utf8');
-  const steps: TranscriptStep[] = [];
+  const parsedSteps: TranscriptStep[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     const step = parseTranscriptLine(line);
     if (!step) continue;
     if (opts.sinceStepIndex !== undefined && step.stepIndex < opts.sinceStepIndex) continue;
-    steps.push(step);
+    parsedSteps.push(step);
+  }
+
+  let steps = parsedSteps;
+  if (opts.latestTurnOnly === true && opts.sinceStepIndex === undefined) {
+    let lastUserIdx = -1;
+    for (let i = parsedSteps.length - 1; i >= 0; i -= 1) {
+      if (parsedSteps[i]?.type === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      steps = parsedSteps.slice(lastUserIdx);
+    }
   }
 
   const commands: CommandEvidence[] = [];

@@ -291,6 +291,21 @@ export function buildLiveState(
         ? (store.listAuditsByConversation(targetDigestConv.conversationId, 1)[0] ?? null)
         : null;
 
+    const isTargetRunning = Boolean(
+      targetDigestConv &&
+        (targetDigestConv.notFullyIdle || targetDigestConv.status === 'CASCADE_RUN_STATUS_RUNNING'),
+    );
+    const targetLastUserMs = targetDigestConv?.lastUserInputMs ?? 0;
+
+    if (
+      (!activeTicket || !isOpenStage(activeTicket.stage)) &&
+      isTargetRunning &&
+      latestAudit &&
+      (!targetLastUserMs || (Date.parse(latestAudit.auditedAt) || 0) < targetLastUserMs)
+    ) {
+      latestAudit = null;
+    }
+
     if (activeTicket && shouldAutoAuditReadyTicket(activeTicket, latestReport, latestAudit)) {
       latestAudit = runAutoEvidenceAudit(store, paths, {
         ticketId: activeTicket.id,
@@ -314,18 +329,20 @@ export function buildLiveState(
     }
 
     let turnDigest: TurnDigest | null = null;
-    if (targetDigestConv && !project.isSystem && !project.isOutsideProject) {
+    if (targetDigestConv && !isTargetRunning && !project.isSystem && !project.isOutsideProject) {
       const isRecentFinished =
         !targetDigestConv.notFullyIdle &&
         nowMs - targetDigestConv.lastModifiedMs <= RECENT_TAIL_WINDOW_MS;
-      const hasMatchingAudit =
-        latestAudit !== null && latestAudit.conversationId === targetDigestConv.conversationId;
-      if (isRecentFinished || hasMatchingAudit) {
-        const replySource = hasMatchingAudit ? latestAudit!.evidence.lastAssistantReply : '';
+      const auditFreshForTurn =
+        latestAudit !== null &&
+        latestAudit.conversationId === targetDigestConv.conversationId &&
+        (!targetLastUserMs || (Date.parse(latestAudit.auditedAt) || 0) >= targetLastUserMs);
+      if (isRecentFinished) {
+        const replySource = auditFreshForTurn ? latestAudit!.evidence.lastAssistantReply : '';
         if (replySource || latestReport?.summary) {
           const parsed = extractTurnDigestFromReply(
             replySource || latestReport?.summary || targetDigestConv.preview || targetDigestConv.title,
-            hasMatchingAudit
+            auditFreshForTurn
               ? {
                   title: targetDigestConv.title,
                   modifiedFiles: latestAudit!.evidence.modifiedFiles,
@@ -340,8 +357,8 @@ export function buildLiveState(
             whatGenerated: parsed.whatGenerated,
             actionNeeded: parsed.actionNeeded,
             needsUserAction: parsed.needsUserAction,
-            modifiedFilesCount: hasMatchingAudit ? latestAudit!.evidence.modifiedFiles.length : 0,
-            commandsCount: hasMatchingAudit ? latestAudit!.evidence.commands.length : 0,
+            modifiedFilesCount: auditFreshForTurn ? latestAudit!.evidence.modifiedFiles.length : 0,
+            commandsCount: auditFreshForTurn ? latestAudit!.evidence.commands.length : 0,
             finishedAt: targetDigestConv.lastModifiedTime,
             acknowledged: ackMs >= targetDigestConv.lastModifiedMs,
           };
@@ -575,12 +592,17 @@ export function buildTicketDetail(
   }
 
   const evidence: AuditEvidence | null = primaryConvId
-    ? extractAuditEvidence(primaryConvId, getTranscriptPath(paths.brainDir, primaryConvId))
+    ? extractAuditEvidence(
+        primaryConvId,
+        getTranscriptPath(paths.brainDir, primaryConvId),
+        !ticket ? { latestTurnOnly: true } : {},
+      )
     : null;
 
-  const activeConvList = convSummary && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING')
-    ? [convSummary]
-    : [];
+  const isConvRunning = Boolean(
+    convSummary && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING'),
+  );
+  const activeConvList = isConvRunning && convSummary ? [convSummary] : [];
   const detailStatus = computeProjectStatus(ticket ? [ticket] : [], activeConvList, liveSnapshots);
   const summaryPacket = evaluateSummaryPacket({
     ticket,
@@ -599,7 +621,7 @@ export function buildTicketDetail(
     : [];
 
   const turnDigest: TurnDigest | null =
-    primaryConvId && evidence && (evidence.lastAssistantReply || reports[0]?.summary)
+    !isConvRunning && primaryConvId && evidence && (evidence.lastAssistantReply || reports[0]?.summary)
       ? (() => {
           const parsed = extractTurnDigestFromReply(
             evidence.lastAssistantReply || reports[0]?.summary || convSummary?.preview || '',

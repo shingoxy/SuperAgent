@@ -276,4 +276,127 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(digest.actionNeeded).toContain('选项 1 还是选项 2');
     expect(digest.needsUserAction).toBe(true);
   });
+
+  it('does not falsely flag narrative mentions, markdown headings/code/URLs, or recovered errors as needsUserAction', () => {
+    const reply = [
+      '### 为什么会出现这个问题？',
+      '```ts',
+      'const prompt = "请确认选项 1 还是选项 2？";',
+      '```',
+      '- 修复同一项目下存在其他并发活跃会话时，仍能识别近期未确认对话并生成 turnDigest 高亮到 待你确认。',
+      '- 支持方案 A 零 Token 对拍与 `foo?: string` 参数配置。',
+      '- 参考 https://example.com/help?confirm=1&mode=a 获取更多背景。',
+      '所有修改已部署并完成离线验证，无待办事项。',
+    ].join('\n');
+
+    const digest = extractTurnDigestFromReply(reply, {
+      title: '完成修复与验证',
+      modifiedFiles: ['src/core/transcript.ts'],
+      commands: [
+        {
+          stepIndex: 2,
+          toolName: 'run_command',
+          command: 'pnpm test',
+          summary: 'Run tests (initial failure)',
+          exitCode: 1,
+          status: 'ERROR',
+          isError: true,
+          truncated: false,
+          createdAt: '2026-12-13T06:00:00Z',
+          outputPreview: '1 failed',
+        },
+        {
+          stepIndex: 5,
+          toolName: 'run_command',
+          command: 'pnpm test',
+          summary: 'Run tests (recovered pass)',
+          exitCode: 0,
+          status: 'DONE',
+          isError: false,
+          truncated: false,
+          createdAt: '2026-12-13T06:02:00Z',
+          outputPreview: 'all passed',
+        },
+      ],
+      errors: [
+        {
+          stepIndex: 2,
+          toolName: 'run_command',
+          status: 'ERROR',
+          message: 'initial failure before fix',
+          createdAt: '2026-12-13T06:00:00Z',
+        },
+      ],
+    });
+
+    expect(digest.needsUserAction).toBe(false);
+    expect(digest.actionNeeded).toBe('');
+    expect(digest.whatGenerated).toContain('修改 1 文件');
+  });
+
+  it('limits extractAuditEvidence to latest user turn when latestTurnOnly is enabled', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T05:00:00Z',
+        content: '<USER_REQUEST>\n第一轮改动\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T05:00:05Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"src/old.ts"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-13T05:00:06Z',
+        content: 'Command exited with code 1.',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T05:00:10Z',
+        content: '第一轮完成。',
+      },
+      {
+        step_index: 4,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T06:00:00Z',
+        content: '<USER_REQUEST>\n第二轮仅做说明\n</USER_REQUEST>',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T06:00:05Z',
+        content: '第二轮已完成分析，已将结果同步说明，无文件修改。',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const fullEv = extractAuditEvidence('conv-2turn', file);
+    expect(fullEv.modifiedFiles).toEqual(['src/old.ts']);
+    expect(fullEv.errors).toHaveLength(1);
+
+    const latestEv = extractAuditEvidence('conv-2turn', file, { latestTurnOnly: true });
+    expect(latestEv.modifiedFiles).toEqual([]);
+    expect(latestEv.commands).toEqual([]);
+    expect(latestEv.errors).toEqual([]);
+    expect(latestEv.suggestedVerdict).toBe('info_only');
+    expect(latestEv.lastAssistantReply).toContain('第二轮已完成分析');
+  });
 });
