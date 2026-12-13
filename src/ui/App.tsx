@@ -1030,159 +1030,167 @@ export const App: React.FC<AppProps> = ({
     </>
   );
 
-  const renderHubNode = () => (
-    <section
-      className="tree-hub"
-      data-node-id="hub"
-      data-testid="superagent-hub"
-      aria-label="SuperAgent 总控枢纽"
-    >
-      <div className="hub-title-row">
-        <strong className="hub-title">SuperAgent Deck</strong>
-        <div className="hub-meta-actions">
-          <small className="card-meta" data-testid="hub-memory-stats">
-            {kpis ? `${kpis.totalProjects} 项目 · 活跃对话 ${kpis.activeConversations}` : '连接中...'}
-            {liveState?.memoryStats
-              ? ` · 🧠 记忆 ${liveState.memoryStats.totalActiveMemories} · 会话 ${liveState.memoryStats.indexedSessionsCount}`
-              : ''}
-            {liveState?.settings?.memoryConsent === 'granted' && (
-              <span
+  const renderHubNode = () => {
+    const isGlobal = surface === 'global';
+    const mem = liveState?.memoryStats;
+    const settings = liveState?.settings;
+    const blockedCount = kpis ? kpis.blockedOrStalled + kpis.reportOverdue : 0;
+    const statsTitle = kpis
+      ? `活跃对话 ${kpis.activeConversations}${
+          mem ? ` · 记忆 ${mem.totalActiveMemories} · 会话 ${mem.indexedSessionsCount}` : ''
+        }`
+      : undefined;
+
+    // 全局分栏视图隐藏零计数次要筛选胶囊，保留「全部」与非零/当前选中状态
+    const filterItems = kpis
+      ? (
+          [
+            ['all', `全部 (${kpis.totalProjects})`, kpis.totalProjects],
+            ['needs_action', `需处理 (${kpis.needsMyAction})`, kpis.needsMyAction],
+            ['blocked', `卡死/逾期 (${blockedCount})`, blockedCount],
+            ['audit', `待审核 (${kpis.auditPending})`, kpis.auditPending],
+            ['working', `执行中 (${kpis.working})`, kpis.working],
+          ] as ReadonlyArray<readonly [FilterKey, string, number]>
+        ).filter(([id, , count]) => !isGlobal || id === 'all' || count > 0 || filter === id)
+      : [];
+
+    return (
+      <section
+        className="tree-hub"
+        data-node-id="hub"
+        data-testid="superagent-hub"
+        aria-label="SuperAgent 总控枢纽"
+      >
+        <div className="hub-title-row">
+          <strong className="hub-title">SuperAgent Deck</strong>
+          <div className="hub-meta-actions">
+            <small className="card-meta" data-testid="hub-memory-stats" title={statsTitle}>
+              {kpis
+                ? `${kpis.totalProjects} 项目${isGlobal ? '' : ` · 活跃 ${kpis.activeConversations}`}${
+                    mem ? ` · 🧠 记忆 ${mem.totalActiveMemories}` : ''
+                  }`
+                : '连接中...'}
+            </small>
+            {settings?.memoryConsent === 'granted' && (
+              <button
+                type="button"
                 className="hub-storage-pill"
                 data-testid="hub-storage-pill"
-                title={liveState.settings.activeDbPath}
+                title={`记忆库：${settings.activeDbPath}`}
+                aria-label={settings.memoryStorageDir ?? '默认目录'}
+                onClick={() => setSettingsOpen(true)}
               >
-                {` · 💾 ${liveState.settings.memoryStorageDir ?? '默认目录'}`}
-              </span>
-            )}
-          </small>
-          {surface !== 'inline' && (
-            <button
-              type="button"
-              className="btn btn-compact"
-              data-testid="sync-memory-btn"
-              disabled={syncingMemory || settingsBusy}
-              onClick={() => {
-                if (liveState?.settings?.memoryConsent !== 'granted') {
-                  void handleSettingsControl({ action: 'grant_memory_consent', includeCodex: true });
-                } else {
-                  void handleMemoryControl({ action: 'sync', includeCodex: true });
-                }
-              }}
-            >
-              {syncingMemory
-                ? '同步中...'
-                : liveState?.settings?.memoryConsent !== 'granted'
-                  ? '授权扫描'
-                  : '同步记忆'}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {surface === 'aux_pane' && renderNoticeAndConsent()}
-
-      <p className="hub-stats">
-        {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
-      </p>
-
-      {kpis && (
-        <div className="filter-strip" aria-label="状态筛选">
-          <button
-            type="button"
-            className={`filter-pill${filter === 'all' ? ' is-active' : ''}`}
-            onClick={() => setFilter('all')}
-          >
-            全部项目 ({kpis.totalProjects})
-          </button>
-          <button
-            type="button"
-            className={`filter-pill${filter === 'needs_action' ? ' is-active' : ''}`}
-            onClick={() => setFilter('needs_action')}
-          >
-            需我处理 ({kpis.needsMyAction})
-          </button>
-          <button
-            type="button"
-            className={`filter-pill${filter === 'blocked' ? ' is-active' : ''}`}
-            onClick={() => setFilter('blocked')}
-          >
-            卡死/逾期 ({kpis.blockedOrStalled + kpis.reportOverdue})
-          </button>
-          <button
-            type="button"
-            className={`filter-pill${filter === 'audit' ? ' is-active' : ''}`}
-            onClick={() => setFilter('audit')}
-          >
-            待审核汇总 ({kpis.auditPending})
-          </button>
-          <button
-            type="button"
-            className={`filter-pill${filter === 'working' ? ' is-active' : ''}`}
-            onClick={() => setFilter('working')}
-          >
-            执行中 ({kpis.working})
-          </button>
-        </div>
-      )}
-
-      {surface === 'aux_pane' && renderTaskComposer(false)}
-
-      {brief && brief.actionItems.length > 0 && surface === 'aux_pane' && (
-        <div className="highlight-strip" data-testid="superagent-highlight-strip">
-          <strong style={{ fontSize: 12 }}>高亮待办：</strong>
-          {brief.actionItems.slice(0, 6).map((item) => {
-            const targetCard = liveState?.projects.find((p) => p.project.id === item.projectId);
-            return (
-              <button
-                key={item.projectId}
-                type="button"
-                className={`highlight-pill urgency-${item.urgency}`}
-                onClick={() => targetCard && void handleSelectCard(targetCard)}
-              >
-                <strong>[{item.reasonLabel}]</strong>
-                <span>{item.projectName}</span>
-                <span className="card-meta">{item.actionPrompt}</span>
+                💾
               </button>
-            );
-          })}
-        </div>
-      )}
-
-      <p className="hub-verdict">
-        ◇ 独立审核 · {brief?.subheadline ?? '先汇总后审核，裁决直报总控'}
-      </p>
-
-      {surface === 'aux_pane' && primaryAttention && (
-        <div className="hub-question" data-testid="hub-decision-box">
-          <strong>
-            待你决策 · {attentionCard?.project.name ?? '受管工单'}
-          </strong>
-          <div className="hub-question-body">{primaryAttention.question}</div>
-          <div className="card-actions">
-            {(primaryAttention.options.length > 0
-              ? primaryAttention.options
-              : ['批准继续', '暂停等待']
-            ).map((opt) => (
+            )}
+            {surface !== 'inline' && (
               <button
-                key={opt}
                 type="button"
-                className="btn btn-yes"
-                onClick={() =>
-                  void handleControl('resume', attentionCard, opt, {
-                    attentionId: primaryAttention.id,
-                    ticketId: primaryAttention.ticketId,
-                    conversationId: primaryAttention.conversationId,
-                  })
-                }
+                className="btn btn-compact"
+                data-testid="sync-memory-btn"
+                disabled={syncingMemory || settingsBusy}
+                onClick={() => {
+                  if (settings?.memoryConsent !== 'granted') {
+                    void handleSettingsControl({ action: 'grant_memory_consent', includeCodex: true });
+                  } else {
+                    void handleMemoryControl({ action: 'sync', includeCodex: true });
+                  }
+                }}
               >
-                {opt}
+                {syncingMemory
+                  ? '同步中...'
+                  : settings?.memoryConsent !== 'granted'
+                    ? '授权扫描'
+                    : '同步记忆'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {surface === 'aux_pane' && renderNoticeAndConsent()}
+
+        {(!isGlobal || !kpis) && (
+          <p className="hub-stats">
+            {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
+          </p>
+        )}
+
+        {kpis && (
+          <div className="filter-strip" aria-label="状态筛选">
+            {filterItems.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`filter-pill${filter === id ? ' is-active' : ''}`}
+                onClick={() => setFilter(id)}
+              >
+                {label}
               </button>
             ))}
           </div>
-        </div>
-      )}
-    </section>
-  );
+        )}
+
+        {surface === 'aux_pane' && renderTaskComposer(false)}
+
+        {brief && brief.actionItems.length > 0 && surface === 'aux_pane' && (
+          <div className="highlight-strip" data-testid="superagent-highlight-strip">
+            <strong style={{ fontSize: 12 }}>高亮待办：</strong>
+            {brief.actionItems.slice(0, 6).map((item) => {
+              const targetCard = liveState?.projects.find((p) => p.project.id === item.projectId);
+              return (
+                <button
+                  key={item.projectId}
+                  type="button"
+                  className={`highlight-pill urgency-${item.urgency}`}
+                  onClick={() => targetCard && void handleSelectCard(targetCard)}
+                >
+                  <strong>[{item.reasonLabel}]</strong>
+                  <span>{item.projectName}</span>
+                  <span className="card-meta">{item.actionPrompt}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {surface === 'aux_pane' && (
+          <p className="hub-verdict">
+            ◇ 独立审核 · {brief?.subheadline ?? '先汇总后审核，裁决直报总控'}
+          </p>
+        )}
+
+        {surface === 'aux_pane' && primaryAttention && (
+          <div className="hub-question" data-testid="hub-decision-box">
+            <strong>
+              待你决策 · {attentionCard?.project.name ?? '受管工单'}
+            </strong>
+            <div className="hub-question-body">{primaryAttention.question}</div>
+            <div className="card-actions">
+              {(primaryAttention.options.length > 0
+                ? primaryAttention.options
+                : ['批准继续', '暂停等待']
+              ).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  className="btn btn-yes"
+                  onClick={() =>
+                    void handleControl('resume', attentionCard, opt, {
+                      attentionId: primaryAttention.id,
+                      ticketId: primaryAttention.ticketId,
+                      conversationId: primaryAttention.conversationId,
+                    })
+                  }
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  };
 
   const renderIdleSection = () =>
     idleCards.length > 0 ? (

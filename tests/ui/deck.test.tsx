@@ -744,6 +744,11 @@ describe('SuperAgent Deck UI', () => {
       expect.objectContaining({ action: 'reaudit', ticketId: 'tkt_p_inbox' }),
     );
 
+    // 全局 Hub 保持极简双行，不渲染冗余综述与重复门禁提示
+    const hubEl = container.querySelector('[data-testid="superagent-hub"]');
+    expect(hubEl?.querySelector('.hub-stats')).toBeNull();
+    expect(hubEl?.querySelector('.hub-verdict')).toBeNull();
+
     // 「执行中」筛选胶囊与顶部「暂停/继续」按钮交互
     const workingFilterBtn = [...container.querySelectorAll('.filter-pill')].find((b) =>
       b.textContent?.includes('执行中'),
@@ -757,7 +762,7 @@ describe('SuperAgent Deck UI', () => {
     expect(gridNodesAfterFilter).toHaveLength(1);
     expect(gridNodesAfterFilter[0]?.getAttribute('data-project-id')).toBe('p_wrk');
     const allFilterBtn = [...container.querySelectorAll('.filter-pill')].find((b) =>
-      b.textContent?.includes('全部项目'),
+      b.textContent?.includes('全部'),
     ) as HTMLButtonElement;
     await act(async () => {
       allFilterBtn.click();
@@ -1160,7 +1165,11 @@ describe('SuperAgent Deck UI', () => {
     });
 
     const statsEl = container.querySelector('[data-testid="hub-memory-stats"]');
-    expect(statsEl?.textContent).toContain('记忆 4 · 会话 3');
+    expect(statsEl?.textContent).toContain('记忆 4');
+    expect(statsEl?.getAttribute('title')).toContain('会话 3');
+    const pillTexts = [...container.querySelectorAll('.filter-pill')].map((el) => el.textContent ?? '');
+    expect(pillTexts.some((text) => text.includes('执行中'))).toBe(true);
+    expect(pillTexts.some((text) => text.includes('卡死/逾期'))).toBe(false);
 
     const syncBtn = container.querySelector('[data-testid="sync-memory-btn"]') as HTMLButtonElement;
     expect(syncBtn).not.toBeNull();
@@ -1405,9 +1414,10 @@ describe('SuperAgent Deck UI', () => {
     const noticeBanner = container.querySelector('[data-testid="deck-notice-banner"]');
     expect(noticeBanner?.textContent).toContain('Memory 已完成建立');
     expect(noticeBanner?.textContent).toContain('D:\\SuperAgentMemory\\superagent.db');
-    expect(container.querySelector('[data-testid="hub-storage-pill"]')?.textContent).toContain(
-      'D:\\SuperAgentMemory',
-    );
+    const storagePill = container.querySelector('[data-testid="hub-storage-pill"]') as HTMLButtonElement;
+    expect(storagePill).not.toBeNull();
+    expect(storagePill.getAttribute('title')).toContain('D:\\SuperAgentMemory');
+    expect(storagePill.getAttribute('aria-label')).toContain('D:\\SuperAgentMemory');
 
     // 2) 打开设置弹窗修改三角色默认模型与存储目录
     const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;

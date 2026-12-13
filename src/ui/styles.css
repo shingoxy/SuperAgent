@@ -323,9 +323,9 @@ select {
 .tree-hub {
   position: relative;
   z-index: 1;
-  width: min(720px, 100%);
-  margin: 26px auto 0;
-  padding: 14px 18px;
+  width: min(580px, 100%);
+  margin: 14px auto 0;
+  padding: 8px 14px;
   border-radius: 12px;
   background: var(--hub-bg);
   border: 1px solid var(--hub-border);
@@ -337,18 +337,18 @@ select {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .hub-meta-actions {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .hub-title {
-  font-size: 17px;
+  font-size: 14.5px;
   font-weight: 750;
   color: var(--hub-title);
 }
@@ -369,17 +369,17 @@ select {
 .filter-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
+  gap: 5px;
+  margin-top: 7px;
 }
 
 .filter-pill {
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: var(--node-bg);
   color: var(--ink-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
 }
 
@@ -583,15 +583,10 @@ select {
   font-size: 12px;
 }
 
-.surface-global .tree-hub {
-  margin-top: 16px;
-  padding: 10px 14px;
-}
-
 .tree-branches {
   position: relative;
   z-index: 1;
-  margin-top: 28px;
+  margin-top: 22px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(220px, 250px);
   gap: 14px;
@@ -1224,8 +1219,14 @@ select {
 }
 
 .hub-storage-pill {
-  font-family: var(--sa-font-mono);
+  padding: 1px 5px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--node-bg);
   color: var(--c-teal);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
 }
 
 .consent-head {
