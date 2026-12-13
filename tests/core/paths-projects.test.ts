@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   decodeFileUriToPath,
+  isDirectEntryModule,
   normalizeFsPathForCompare,
   parseAntigravityTimestamp,
   resolvePaths,
@@ -65,6 +67,24 @@ describe('paths & decodeFileUriToPath', () => {
       env: { PLUGIN_DATA: 'D:\\env-data' },
     });
     expect(p2.dataDir).toBe(path.resolve('D:\\env-data'));
+  });
+
+  it('matches direct entry module through Windows junction / symlink paths', () => {
+    const root = makeTempDir();
+    const realDir = path.join(root, 'real');
+    const linkDir = path.join(root, 'junction-link');
+    fs.mkdirSync(realDir, { recursive: true });
+    const entryFile = path.join(realDir, 'mcp-server.mjs');
+    const otherFile = path.join(realDir, 'other.mjs');
+    fs.writeFileSync(entryFile, '// entry', 'utf8');
+    fs.writeFileSync(otherFile, '// other', 'utf8');
+    fs.symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const viaLink = path.join(linkDir, 'mcp-server.mjs');
+    expect(isDirectEntryModule(pathToFileURL(entryFile).href, viaLink)).toBe(true);
+    expect(isDirectEntryModule(pathToFileURL(viaLink).href, entryFile)).toBe(true);
+    expect(isDirectEntryModule(pathToFileURL(entryFile).href, otherFile)).toBe(false);
+    expect(isDirectEntryModule(pathToFileURL(entryFile).href, undefined)).toBe(false);
   });
 });
 

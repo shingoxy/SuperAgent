@@ -15,7 +15,12 @@ import {
   searchConversationsFts,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
-import { getTranscriptPath, resolvePaths, type PathOverrides } from '../core/paths.js';
+import {
+  getTranscriptPath,
+  isDirectEntryModule,
+  resolvePaths,
+  type PathOverrides,
+} from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import {
   deriveStageFromControlAction,
@@ -809,12 +814,8 @@ export function createSuperAgentServer(
   };
 }
 
-// 仅作为命令行主入口运行时启动 stdio 传输
-const isDirectEntry =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isDirectEntry) {
+// 仅作为命令行主入口运行时启动 stdio 传输（穿透 Windows Junction / Symlink）
+if (isDirectEntryModule(import.meta.url)) {
   const instance = createSuperAgentServer();
   const transport = new StdioServerTransport();
 

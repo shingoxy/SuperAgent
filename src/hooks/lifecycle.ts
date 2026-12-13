@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
-import { getTranscriptPath, resolvePaths, type PathOverrides } from '../core/paths.js';
+import {
+  getTranscriptPath,
+  isDirectEntryModule,
+  resolvePaths,
+  type PathOverrides,
+} from '../core/paths.js';
 import { loadProjects, matchProjectByWorkspacePaths } from '../core/projects.js';
 import { readTailSummary } from '../core/transcript.js';
 import type { ReportKind, ResolvedPaths, TicketStage } from '../core/types.js';
@@ -224,11 +228,7 @@ export function handleHookStdinText(
   }
 }
 
-const isDirectEntry =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isDirectEntry) {
+if (isDirectEntryModule(import.meta.url)) {
   let chunks = '';
   try {
     chunks = fs.readFileSync(0, 'utf8');

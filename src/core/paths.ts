@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ResolvedPaths } from './types.js';
 
 export interface PathOverrides {
@@ -141,4 +143,24 @@ export function parseAntigravityTimestamp(ts: string | null | undefined): number
     .replace(/(\.\d{3})\d+/, '$1');
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+// 解析真实路径（穿透 Windows Junction / POSIX Symlink）判断模块是否作为 CLI 主入口直接执行
+export function isDirectEntryModule(
+  metaUrl: string,
+  argv1: string | undefined = process.argv[1],
+): boolean {
+  if (typeof argv1 !== 'string' || !argv1.trim()) return false;
+  const resolveReal = (p: string): string => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const entryReal = resolveReal(argv1);
+  const moduleReal = resolveReal(fileURLToPath(metaUrl));
+  return process.platform === 'win32'
+    ? entryReal.toLowerCase() === moduleReal.toLowerCase()
+    : entryReal === moduleReal;
 }
