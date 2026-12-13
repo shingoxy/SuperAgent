@@ -303,6 +303,7 @@ function createMockBridge(opts: {
   threadById?: Readonly<Record<string, ConversationThreadPayload>>;
   dispatchTicketImpl?: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
   sendSuperAgentMessageImpl?: (params: UiSendChatInput) => Promise<UiSendChatResult>;
+  getLiveStateImpl?: () => Promise<DeckLiveState>;
 }) {
   const sendMessageToAgent = vi.fn(async () => true);
   const attachContextToAgent = vi.fn(async () => true);
@@ -515,7 +516,7 @@ function createMockBridge(opts: {
   const bridge: DeckBridge = {
     connect: async () => ({ capabilities: opts.capabilities, surfaceHint: opts.surfaceHint }),
     disconnect: () => {},
-    getLiveState: async () => ({ ...opts.state, settings: currentSettings }),
+    getLiveState: opts.getLiveStateImpl ?? (async () => ({ ...opts.state, settings: currentSettings })),
     getTicketDetail,
     getConversationThread,
     controlTicket,
@@ -2332,5 +2333,112 @@ describe('SuperAgent Deck UI', () => {
     expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
     expect(css).toContain('@media (prefers-contrast: more)');
     expect(css).toContain('backdrop-filter: none');
+  });
+
+  it('SettingsModal preserves unsaved Auditor model selection across live-state polls, blocks stale poll overwrite, and displays catalog label', async () => {
+    const state = makeMockState([makeCard('p_mod', 'ProjModel', 'review')], 'global');
+    let getCount = 0;
+    let resolveStalePoll!: (val: DeckLiveState) => void;
+    let savedAuditorModel = 'pro';
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      getLiveStateImpl: () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return Promise.resolve({
+            ...state,
+            settings: {
+              ...state.settings!,
+              models: { superagent: 'pro', worker: 'flash', auditor: 'pro' },
+            },
+          });
+        }
+        if (getCount === 2) {
+          return new Promise<DeckLiveState>((resolve) => {
+            resolveStalePoll = resolve;
+          });
+        }
+        return Promise.resolve({
+          ...state,
+          settings: {
+            ...state.settings!,
+            models: { superagent: 'pro', worker: 'flash', auditor: savedAuditorModel },
+          },
+        });
+      },
+    });
+    mock.controlSettings.mockImplementation(async (params) => {
+      if (params.models?.auditor) {
+        savedAuditorModel = params.models.auditor;
+      }
+      return {
+        settings: {
+          ...state.settings!,
+          models: { superagent: 'pro', worker: 'flash', auditor: savedAuditorModel },
+        },
+        availableModels: state.availableModels,
+        stats: state.memoryStats,
+      };
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    // 1) 打开设置弹窗并改选 Auditor 为目录模型 MODEL_PLACEHOLDER_M532 (Gemini 4 Neon)
+    const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      openSettingsBtn.click();
+    });
+    const auditorSelect = container.querySelector('[data-testid="model-select-auditor"]') as HTMLSelectElement;
+    await act(async () => {
+      setNativeValue(auditorSelect, 'MODEL_PLACEHOLDER_M532');
+    });
+    expect(auditorSelect.value).toBe('MODEL_PLACEHOLDER_M532');
+
+    // 2) 未保存期间触发一次返回旧 pro 配置的轮询，下拉框应保持未保存的 MODEL_PLACEHOLDER_M532
+    const refreshBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('立即刷新'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    expect(auditorSelect.value).toBe('MODEL_PLACEHOLDER_M532');
+
+    // 3) 发起一次在途慢轮询（稍后返回旧 pro），并在其完成前点击保存；保存后再让旧轮询落地
+    await act(async () => {
+      refreshBtn.click();
+    });
+    const saveBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await act(async () => {
+      resolveStalePoll({
+        ...state,
+        settings: {
+          ...state.settings!,
+          models: { superagent: 'pro', worker: 'flash', auditor: 'pro' },
+        },
+      });
+    });
+
+    expect(mock.controlSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'update',
+        models: expect.objectContaining({ auditor: 'MODEL_PLACEHOLDER_M532' }),
+      }),
+    );
+    const auditorCol = container.querySelector('[data-testid="auditor-column"]')!;
+    expect(auditorCol.textContent).toContain('AUDITOR · Gemini 4 Neon (High)');
   });
 });

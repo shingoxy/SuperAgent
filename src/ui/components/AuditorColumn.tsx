@@ -58,7 +58,13 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
       >
         <div className="branch-title-row">
           <strong className="branch-name">◇ 独立审核 Agent</strong>
-          <small className="card-meta">AUDITOR · {auditorModelLabel ?? 'pro'}</small>
+          <small
+            className="card-meta"
+            title={auditorModelLabel ?? 'pro'}
+            style={{ maxWidth: 145, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            AUDITOR · {auditorModelLabel ?? 'pro'}
+          </small>
         </div>
         <div className="branch-meta">核验证据 · 先汇总后审 · 直报主控</div>
         <div className="branch-verdict">

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   DeckUserSettings,
   MemoryConsentStatus,
@@ -138,13 +138,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
   const [autoLlmAudit, setAutoLlmAudit] = useState(settings.autoLlmAudit !== false);
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
+  const wasOpenRef = useRef(false);
 
+  // 仅在弹窗从关闭切为打开时同步一次配置，防止后台 2s 轮询覆盖用户未保存的模型选择
   useEffect(() => {
-    if (!open) return;
-    setStorageDir(settings.memoryStorageDir ?? '');
-    setMasterConvId(settings.masterConversationId ?? '');
-    setAutoLlmAudit(settings.autoLlmAudit !== false);
-    setModels(settings.models);
+    if (open && !wasOpenRef.current) {
+      setStorageDir(settings.memoryStorageDir ?? '');
+      setMasterConvId(settings.masterConversationId ?? '');
+      setAutoLlmAudit(settings.autoLlmAudit !== false);
+      setModels(settings.models);
+    }
+    wasOpenRef.current = open;
   }, [open, settings]);
 
   if (!open) return null;

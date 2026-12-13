@@ -4,6 +4,7 @@ import type {
   ConversationThreadPayload,
   DeckLiveState,
   MessageAttachmentInput,
+  ModelOption,
   ProjectDeckCard,
   TicketControlAction,
   TicketDetailPayload,
@@ -54,6 +55,17 @@ function isDeckLiveState(
   raw: Record<string, unknown> | undefined,
 ): raw is Record<string, unknown> & DeckLiveState {
   return Boolean(raw && Array.isArray(raw.projects) && raw.kpis && typeof raw.kpis === 'object');
+}
+
+// 将底层目录模型 ID（如 MODEL_PLACEHOLDER_M532）解析为可读显示名称（如 Gemini 4 Neon (High)）
+function formatModelBadge(
+  modelId: string | undefined,
+  availableModels: readonly ModelOption[] | undefined,
+): string | undefined {
+  if (!modelId) return undefined;
+  const hit = availableModels?.find((m) => m.id === modelId);
+  if (hit && hit.tier === 'catalog') return hit.label;
+  return modelId;
 }
 
 const AUDIT_VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
@@ -120,6 +132,7 @@ export const App: React.FC<AppProps> = ({
   activeThreadIdRef.current = activeThreadId;
   const userClearedThreadRef = useRef(false);
   const activeThreadReqRef = useRef(0);
+  const liveStateSeqRef = useRef(0);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -146,8 +159,10 @@ export const App: React.FC<AppProps> = ({
     async (hint?: DeckSurface) => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
+      const reqSeq = (liveStateSeqRef.current += 1);
       try {
         const next = await bridge.getLiveState(hint ?? surfaceRef.current);
+        if (liveStateSeqRef.current !== reqSeq) return;
         setLiveState(next);
         setPulseNonce((n) => n + 1);
         setErrorMsg(null);
@@ -155,7 +170,9 @@ export const App: React.FC<AppProps> = ({
           void loadConversationThread(activeThreadIdRef.current, true);
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        if (liveStateSeqRef.current === reqSeq) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
       }
     },
     [loadConversationThread],
@@ -181,6 +198,7 @@ export const App: React.FC<AppProps> = ({
       onToolResult: (sc, toolName) => {
         if (!active || !sc) return;
         if (isDeckLiveState(sc)) {
+          liveStateSeqRef.current += 1;
           setLiveState(sc);
           setPulseNonce((n) => n + 1);
           const nextSurface =
@@ -419,6 +437,8 @@ export const App: React.FC<AppProps> = ({
       setErrorMsg(null);
       try {
         const res: UiSettingsControlResult = await bridge.controlSettings(params);
+        // 保存成功后立即作废早先仍在途的旧轮询响应，防止陈旧 settings 覆盖新保存值
+        liveStateSeqRef.current += 1;
         setLiveState((prev) =>
           prev
             ? {
@@ -456,12 +476,19 @@ export const App: React.FC<AppProps> = ({
             userClearedThreadRef.current = false;
             setActiveThreadId(res.settings.masterConversationId);
           }
+          const auditorBadge =
+            formatModelBadge(
+              res.settings.models.auditor,
+              res.availableModels ?? liveState?.availableModels,
+            ) ?? res.settings.models.auditor;
           setNoticeMsg(
             res.migratedDb
               ? `✓ 已迁移记忆库并保存设置：${res.settings.activeDbPath}`
-              : res.settings.masterConversationId
-                ? `✓ 已保存配置（主控会话 ${res.settings.masterConversationId.slice(0, 8)}）`
-                : `✓ 已保存配置（当前库：${res.settings.activeDbPath}）`,
+              : `✓ 已保存配置（审核模型：${auditorBadge}${
+                  res.settings.masterConversationId
+                    ? ` · 主控 ${res.settings.masterConversationId.slice(0, 8)}`
+                    : ''
+                }）`,
           );
           setSettingsOpen(false);
         }
@@ -1297,7 +1324,10 @@ export const App: React.FC<AppProps> = ({
       cards={liveState?.projects ?? []}
       blockedProjectNames={brief?.auditBlockedProjects ?? []}
       capabilities={capabilities}
-      auditorModelLabel={liveState?.settings?.models.auditor}
+      auditorModelLabel={formatModelBadge(
+        liveState?.settings?.models.auditor,
+        liveState?.availableModels,
+      )}
       onSelect={(c) => void handleSelectCard(c)}
       onControl={(action, c, note) => void handleControl(action, c, note)}
       onSendMessage={(t) => void handleSendMessage(t)}
@@ -1453,8 +1483,14 @@ export const App: React.FC<AppProps> = ({
           detail={detail}
           loading={detailLoading}
           assessment={selectedDetailCard?.attentionAssessment}
-          superagentModelLabel={liveState?.settings?.models.superagent}
-          auditorModelLabel={liveState?.settings?.models.auditor}
+          superagentModelLabel={formatModelBadge(
+            liveState?.settings?.models.superagent,
+            liveState?.availableModels,
+          )}
+          auditorModelLabel={formatModelBadge(
+            liveState?.settings?.models.auditor,
+            liveState?.availableModels,
+          )}
           onClose={() => {
             setDetail(null);
             setSelectedCardKey(null);
