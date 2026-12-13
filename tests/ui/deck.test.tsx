@@ -2292,6 +2292,7 @@ describe('SuperAgent Deck UI', () => {
     ) as HTMLButtonElement;
     expect(deepBtn.disabled).toBe(true);
     expect(deepBtn.textContent).toContain('二审中…');
+    expect(container.querySelector('.chat-top-dock .chat-head-row')).not.toBeNull();
   });
 
   it('enforces Apple Liquid Glass split-pane separation, GPU layer discipline, and accessibility fallbacks', () => {
@@ -2307,21 +2308,27 @@ describe('SuperAgent Deck UI', () => {
     const rootBlock = ruleBody(':root');
     const darkBlock = ruleBody("[data-theme='dark']");
     expect(rootBlock).toContain('--gl-side:');
+    expect(rootBlock).toContain('--gl-dock:');
     expect(rootBlock).toContain('--stage-bg:');
     expect(darkBlock).toContain('--gl-side:');
+    expect(darkBlock).toContain('--gl-dock:');
     expect(darkBlock).toContain('--stage-bg:');
 
-    // 2. 仅功能层（顶栏、左侧磨玻璃控制区、详情抽屉）启用 backdrop-filter
-    for (const sel of ['.tree-header', '.chat-pane', '.detail-drawer']) {
+    // 2. 仅外层功能面板与浮动停靠条启用 backdrop-filter，内层唯一滚动容器 .chat-pane 不叠加 blur
+    for (const sel of ['.tree-header', '.deck-left-col', '.chat-top-dock', '.chat-pane-composer', '.detail-drawer']) {
       expect(ruleBody(sel)).toContain('backdrop-filter:');
     }
+    expect(ruleBody('.chat-pane')).not.toContain('backdrop-filter');
 
-    // 3. 右侧内容舞台及流光动画卡片禁止叠加 backdrop-filter（防 glass-on-glass 与 GPU 过载）
+    // 3. 左侧按钮强制单行不折行（防止「+ 新篇章」竖排换行）
+    expect(ruleBody('.chat-pane .btn,\n.chat-pane .chat-link-chip')).toContain('white-space: nowrap');
+
+    // 4. 右侧内容舞台及流光动画卡片禁止叠加 backdrop-filter（防 glass-on-glass 与 GPU 过载）
     for (const sel of ['.deck-right-col', '.branch-project', '.worker-node', '.fx-working', '.fx-working::before']) {
       expect(ruleBody(sel)).not.toContain('backdrop-filter');
     }
 
-    // 4. 系统“减弱透明度”与“增强对比度”无障碍降级规则就绪
+    // 5. 系统“减弱透明度”与“增强对比度”无障碍降级规则就绪
     expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
     expect(css).toContain('@media (prefers-contrast: more)');
     expect(css).toContain('backdrop-filter: none');

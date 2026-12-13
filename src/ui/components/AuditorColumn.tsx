@@ -60,7 +60,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
           <strong className="branch-name">◇ 独立审核 Agent</strong>
           <small className="card-meta">AUDITOR · {auditorModelLabel ?? 'pro'}</small>
         </div>
-        <div className="branch-meta">跨项目核验证据 · 先汇总后审核 · 直报主控</div>
+        <div className="branch-meta">核验证据 · 先汇总后审 · 直报主控</div>
         <div className="branch-verdict">
           {auditedCards.length} / {Math.max(1, trackedCards.length)} 已出结论 · 待审 {inboxCards.length} ↗
         </div>

@@ -704,8 +704,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             rows={2}
             placeholder={
               mode === 'chat'
-                ? '跟 SuperAgent 聊近况或交代任务（支持贴图/拖文件，Ctrl+Enter 发送）'
-                : '写下工单目标与验收要求（支持贴图/拖文件，Ctrl+Enter 建单）'
+                ? '跟 SuperAgent 聊近况或派任务（贴图/拖拽，Ctrl+Enter 发送）'
+                : '写下工单目标与验收要求（贴图/拖拽，Ctrl+Enter 建单）'
             }
             value={promptText}
             onChange={(e) => setPromptText(e.target.value)}

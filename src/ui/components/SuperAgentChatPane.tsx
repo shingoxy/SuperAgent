@@ -163,215 +163,219 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
       data-testid="superagent-chat-pane"
       aria-label="SuperAgent 主控对话工作台"
     >
-      <div className="chat-pane-head">
-        <div className="composer-title-group">
-          <strong>🧭 SuperAgent 主控对话</strong>
-          {activeThreadId ? (
-            <>
-              <span
-                className={`stamp ${activeThreadId === masterConversationId ? 'st-green' : 'st-muted'}`}
-                data-testid={
-                  activeThreadId === masterConversationId
-                    ? 'master-session-badge'
-                    : 'target-session-badge'
-                }
-                title={`${rawTitle || activeThreadId} (${activeThreadId})`}
-              >
-                {activeThreadId === masterConversationId ? '★ 主控 ' : ''}
-                {activeThreadId.slice(0, 8)}
-                {shortTitle ? ` · ${shortTitle}` : ''}
-              </span>
-              {activeThreadId !== masterConversationId && onSetMasterConversation && (
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  data-testid="set-master-btn"
-                  onClick={() => onSetMasterConversation(activeThreadId)}
-                >
-                  设为主控
-                </button>
-              )}
-            </>
-          ) : (
-            <span className="stamp st-muted" data-testid="new-master-badge">
-              ✨ 新建主控
-            </span>
-          )}
-          {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
-        </div>
-        <button
-          type="button"
-          className="btn btn-primary btn-compact"
-          data-testid="new-chat-thread-btn"
-          onClick={() => onStartNewChapter(activeThreadId)}
-        >
-          + 新篇章
-        </button>
-      </div>
-
-      {threads.length > 1 && (
-        <div className="chat-thread-list" data-testid="chat-thread-list" role="tablist">
-          {threads.map((t, idx) => {
-            const isActive = t.conversationId === activeThreadId;
-            return (
-              <button
-                key={t.conversationId}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                data-testid="chat-thread-item"
-                className={`chat-thread-pill${isActive ? ' is-active' : ''}${t.isRunning ? ' is-running' : ''}`}
-                onClick={() => onSelectThread(t.conversationId)}
-                title={`${t.title}${t.linkedProjectNames.length > 0 ? ` · 涉及：${t.linkedProjectNames.join('、')}` : ''}`}
-              >
-                <span className="chat-thread-title">
-                  {t.conversationId === masterConversationId ? '★ ' : ''}
-                  篇章 {threads.length - idx} · {t.title}
-                </span>
-                {t.dispatchedCount > 0 && (
-                  <small className="chat-thread-dispatch">🚀{t.dispatchedCount}</small>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {(linkedIds.length > 0 || activeProjectFilter) && (
-        <div className="chat-linked-bar" data-testid="chat-linked-projects">
-          <span className="card-meta">涉及项目：</span>
-          {linkedIds.map((pid, idx) => {
-            const filtered = activeProjectFilter === pid;
-            return (
-              <button
-                key={pid}
-                type="button"
-                className={`chat-link-chip${filtered ? ' is-filtered' : ''}`}
-                onClick={() => {
-                  onProjectFilterChange(filtered ? null : pid);
-                  onSelectLinkedProject?.(pid);
-                }}
-              >
-                {linkedNames[idx] ?? pid}
-              </button>
-            );
-          })}
-          {activeProjectFilter && (
+      <div className="chat-top-dock">
+        <div className="chat-pane-head">
+          <div className="chat-head-row">
+            <strong className="chat-head-title">🧭 SuperAgent 主控对话</strong>
             <button
               type="button"
-              className="btn btn-compact"
-              data-testid="clear-project-filter-btn"
-              onClick={() => onProjectFilterChange(null)}
+              className="btn btn-primary btn-compact"
+              data-testid="new-chat-thread-btn"
+              onClick={() => onStartNewChapter(activeThreadId)}
             >
-              看全部对话
+              + 新篇章
             </button>
-          )}
-        </div>
-      )}
-
-      {activeThread && turnCount >= 30 && (
-        <div className="notice-banner chat-handoff-banner" data-testid="chapter-handoff-banner">
-          <span>已对话 {turnCount} 轮，建议开启新篇章（自动带记忆接力）。</span>
-          <button
-            type="button"
-            className="btn btn-primary btn-compact"
-            onClick={() => onStartNewChapter(activeThread.conversationId)}
-          >
-            开启新篇章 →
-          </button>
-        </div>
-      )}
-
-      {(primaryAttention || decisionCards.length > 0) && (
-        <div className="left-decision-queue" data-testid="left-decision-queue">
-          <div className="decision-queue-title">
-            ⚡ 待你裁决 ({(primaryAttention ? 1 : 0) + decisionCards.length})
           </div>
-          {primaryAttention && (
-            <div className="hub-question" data-testid="hub-decision-box">
-              <strong>待你决策 · {attentionCard?.project.name ?? '受管工单'}</strong>
-              <div className="hub-question-body">{primaryAttention.question}</div>
-              <div className="card-actions">
-                {(primaryAttention.options.length > 0
-                  ? primaryAttention.options
-                  : ['批准继续', '暂停等待']
-                ).map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    className="btn btn-yes btn-compact"
-                    onClick={() =>
-                      onResolveAttention?.(primaryAttention, opt, attentionCard ?? null)
-                    }
-                  >
-                    {opt}
-                  </button>
-                ))}
-                {attentionCard && onSuperAgentTriage && (
+          <div className="chat-head-meta">
+            {activeThreadId ? (
+              <>
+                <span
+                  className={`stamp ${activeThreadId === masterConversationId ? 'st-green' : 'st-muted'}`}
+                  data-testid={
+                    activeThreadId === masterConversationId
+                      ? 'master-session-badge'
+                      : 'target-session-badge'
+                  }
+                  title={`${rawTitle || activeThreadId} (${activeThreadId})`}
+                >
+                  {activeThreadId === masterConversationId ? '★ 主控 ' : ''}
+                  {activeThreadId.slice(0, 8)}
+                  {shortTitle ? ` · ${shortTitle}` : ''}
+                </span>
+                {activeThreadId !== masterConversationId && onSetMasterConversation && (
                   <button
                     type="button"
                     className="btn btn-compact"
-                    onClick={() => onSuperAgentTriage(attentionCard)}
+                    data-testid="set-master-btn"
+                    onClick={() => onSetMasterConversation(activeThreadId)}
                   >
-                    💬 交 SuperAgent 讨论
+                    设为主控
                   </button>
                 )}
-              </div>
-            </div>
-          )}
-
-          {decisionCards.map((card) => (
-            <div key={card.project.id} className="decision-card" data-testid="left-decision-card">
-              <div className="decision-card-head">
-                <strong>{card.project.name}</strong>
-                <span className="stamp st-amber">{card.attentionAssessment.reasonLabel}</span>
-              </div>
-              <div className="card-meta line-clamp-2">
-                {card.turnDigest?.actionNeeded || card.attentionAssessment.actionPrompt}
-              </div>
-              <div className="card-actions">
-                {card.activeTicket && card.status === 'review' && onControlCard && (
-                  <button
-                    type="button"
-                    className="btn btn-emerald btn-compact"
-                    onClick={() => onControlCard('approve', card, '左侧裁决批准通过')}
-                  >
-                    批准通过
-                  </button>
-                )}
-                {card.turnDigest && !card.turnDigest.acknowledged && onControlCard && (
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    data-testid="ack-turn-btn"
-                    onClick={() => onControlCard('ack', card, '左侧已阅确认')}
-                  >
-                    已阅确认
-                  </button>
-                )}
-                {onSuperAgentTriage && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-compact"
-                    onClick={() => onSuperAgentTriage(card)}
-                  >
-                    🧭 交 SuperAgent 处理
-                  </button>
-                )}
-                {onInspectCard && (
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    onClick={() => onInspectCard(card)}
-                  >
-                    查看对照
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+              </>
+            ) : (
+              <span className="stamp st-muted" data-testid="new-master-badge">
+                ✨ 新建主控
+              </span>
+            )}
+            {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
+          </div>
         </div>
-      )}
+
+        {threads.length > 1 && (
+          <div className="chat-thread-list" data-testid="chat-thread-list" role="tablist">
+            {threads.map((t, idx) => {
+              const isActive = t.conversationId === activeThreadId;
+              return (
+                <button
+                  key={t.conversationId}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  data-testid="chat-thread-item"
+                  className={`chat-thread-pill${isActive ? ' is-active' : ''}${t.isRunning ? ' is-running' : ''}`}
+                  onClick={() => onSelectThread(t.conversationId)}
+                  title={`${t.title}${t.linkedProjectNames.length > 0 ? ` · 涉及：${t.linkedProjectNames.join('、')}` : ''}`}
+                >
+                  <span className="chat-thread-title">
+                    {t.conversationId === masterConversationId ? '★ ' : ''}
+                    篇章 {threads.length - idx} · {t.title}
+                  </span>
+                  {t.dispatchedCount > 0 && (
+                    <small className="chat-thread-dispatch">🚀{t.dispatchedCount}</small>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {(linkedIds.length > 0 || activeProjectFilter) && (
+          <div className="chat-linked-bar" data-testid="chat-linked-projects">
+            <span className="card-meta">涉及项目：</span>
+            {linkedIds.map((pid, idx) => {
+              const filtered = activeProjectFilter === pid;
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  className={`chat-link-chip${filtered ? ' is-filtered' : ''}`}
+                  onClick={() => {
+                    onProjectFilterChange(filtered ? null : pid);
+                    onSelectLinkedProject?.(pid);
+                  }}
+                >
+                  {linkedNames[idx] ?? pid}
+                </button>
+              );
+            })}
+            {activeProjectFilter && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                data-testid="clear-project-filter-btn"
+                onClick={() => onProjectFilterChange(null)}
+              >
+                看全部对话
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeThread && turnCount >= 30 && (
+          <div className="notice-banner chat-handoff-banner" data-testid="chapter-handoff-banner">
+            <span>已对话 {turnCount} 轮，建议开启新篇章（自动带记忆接力）。</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-compact"
+              onClick={() => onStartNewChapter(activeThread.conversationId)}
+            >
+              开启新篇章 →
+            </button>
+          </div>
+        )}
+
+        {(primaryAttention || decisionCards.length > 0) && (
+          <div className="left-decision-queue" data-testid="left-decision-queue">
+            <div className="decision-queue-title">
+              ⚡ 待你裁决 ({(primaryAttention ? 1 : 0) + decisionCards.length})
+            </div>
+            {primaryAttention && (
+              <div className="hub-question" data-testid="hub-decision-box">
+                <strong>待你决策 · {attentionCard?.project.name ?? '受管工单'}</strong>
+                <div className="hub-question-body">{primaryAttention.question}</div>
+                <div className="card-actions">
+                  {(primaryAttention.options.length > 0
+                    ? primaryAttention.options
+                    : ['批准继续', '暂停等待']
+                  ).map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      className="btn btn-yes btn-compact"
+                      onClick={() =>
+                        onResolveAttention?.(primaryAttention, opt, attentionCard ?? null)
+                      }
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                  {attentionCard && onSuperAgentTriage && (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => onSuperAgentTriage(attentionCard)}
+                    >
+                      💬 交 SuperAgent 讨论
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {decisionCards.map((card) => (
+              <div key={card.project.id} className="decision-card" data-testid="left-decision-card">
+                <div className="decision-card-head">
+                  <strong>{card.project.name}</strong>
+                  <span className="stamp st-amber">{card.attentionAssessment.reasonLabel}</span>
+                </div>
+                <div className="card-meta line-clamp-2">
+                  {card.turnDigest?.actionNeeded || card.attentionAssessment.actionPrompt}
+                </div>
+                <div className="card-actions">
+                  {card.activeTicket && card.status === 'review' && onControlCard && (
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-compact"
+                      onClick={() => onControlCard('approve', card, '左侧裁决批准通过')}
+                    >
+                      批准通过
+                    </button>
+                  )}
+                  {card.turnDigest && !card.turnDigest.acknowledged && onControlCard && (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      data-testid="ack-turn-btn"
+                      onClick={() => onControlCard('ack', card, '左侧已阅确认')}
+                    >
+                      已阅确认
+                    </button>
+                  )}
+                  {onSuperAgentTriage && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      onClick={() => onSuperAgentTriage(card)}
+                    >
+                      🧭 交 SuperAgent 处理
+                    </button>
+                  )}
+                  {onInspectCard && (
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      onClick={() => onInspectCard(card)}
+                    >
+                      查看对照
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="chat-timeline" data-testid="chat-context-timeline">
         {!activeThreadId ? (
