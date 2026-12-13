@@ -957,11 +957,15 @@ const DISPATCH_TOOL_RE = /(?:^|_)(?:ticket_dispatch|ui_send_message)$/;
 function stripThreadPromptWrappers(raw: string): string {
   let body = cleanUserRequestText(raw);
   body = body.replace(/^\[背景项目：[^\]]*\]\s*\r?\n?/, '').trim();
-  if (body.startsWith('[SuperAgent 自由沟通模式')) {
+  if (
+    body.startsWith('[SuperAgent 自由沟通模式') ||
+    body.startsWith('[SuperAgent 实时态势与记忆快照')
+  ) {
     const sepMatch = body.match(/\r?\n---\r?\n([\s\S]*)$/);
     if (sepMatch) {
       body = sepMatch[1]!.trim();
     }
+    body = body.replace(/^\[背景项目：[^\]]*\]\s*\r?\n?/, '').trim();
   } else if (body.startsWith('[独立只读证据审核模式')) {
     body = body
       .replace(/^\[独立只读证据审核模式[^\n]*\](?:\r?\n目标项目：[^\n]*)?(?:\r?\n){1,2}/, '')
@@ -1203,6 +1207,7 @@ export function readConversationThreadMessages(
         inferredRole = inferredRole ?? 'auditor';
       } else if (
         rawContent.includes('[SuperAgent 自由沟通模式') ||
+        rawContent.includes('[SuperAgent 实时态势与记忆快照') ||
         rawContent.includes('[SuperAgent 总控统筹工单')
       ) {
         inferredRole = 'superagent';

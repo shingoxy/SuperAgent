@@ -988,6 +988,7 @@ export function createSuperAgentServer(
           fetchImpl: options.fetchImpl,
           defaultModels: currentSettings.models,
           attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
+          masterConversationId: currentSettings.masterConversationId,
         });
         const targetConvId = args.conversationId?.trim();
         if (targetConvId && result.delivered) {
@@ -1312,6 +1313,11 @@ export function createSuperAgentServer(
       inputSchema: {
         action: z.enum(['get', 'update', 'grant_memory_consent', 'decline_memory_consent']),
         memoryStorageDir: z.string().nullable().optional().describe('自定义记忆库目录绝对路径，传空字符串还原默认路径'),
+        masterConversationId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('固定指定的 SuperAgent 主控会话 ID，留空则自动选择'),
         models: z
           .object({
             superagent: z.string().optional(),
@@ -1350,6 +1356,7 @@ export function createSuperAgentServer(
         const consentPatch: {
           memoryConsent?: MemoryConsentStatus;
           memoryStorageDir?: string | null;
+          masterConversationId?: string | null;
           models?: { superagent?: string; worker?: string; auditor?: string };
         } = {};
         if (args.action === 'grant_memory_consent') {
@@ -1359,6 +1366,9 @@ export function createSuperAgentServer(
         }
         if (args.memoryStorageDir !== undefined) {
           consentPatch.memoryStorageDir = args.memoryStorageDir;
+        }
+        if (args.masterConversationId !== undefined) {
+          consentPatch.masterConversationId = args.masterConversationId;
         }
         if (args.models) {
           consentPatch.models = args.models;
@@ -1434,8 +1444,10 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
+        const currentSettings = loadDeckSettings(paths);
         const thread = buildConversationThread(store, paths, args.conversationId.trim(), {
           maxMessages: args.maxMessages,
+          masterConversationId: currentSettings.masterConversationId,
         });
         return {
           content: [{ type: 'text', text: 'ok' }],

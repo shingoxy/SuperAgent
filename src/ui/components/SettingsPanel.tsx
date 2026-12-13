@@ -135,11 +135,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSave,
 }) => {
   const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
+  const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
 
   useEffect(() => {
     if (!open) return;
     setStorageDir(settings.memoryStorageDir ?? '');
+    setMasterConvId(settings.masterConversationId ?? '');
     setModels(settings.models);
   }, [open, settings]);
 
@@ -172,13 +174,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <section className="drawer-section" style={{ marginTop: 12 }}>
-          <strong style={{ fontSize: 13 }}>🎭 三角色默认模型分配</strong>
-          <p className="card-meta" style={{ margin: '4px 0 10px' }}>
-            为不同职责指定独立大脑模型；SuperAgent 统筹派活时仍可在单张工单里显式覆盖，也可在此设定全局默认。
-          </p>
+          <strong style={{ fontSize: 13 }}>🎭 三角色默认模型与主控会话</strong>
+          <div className="settings-field" style={{ marginTop: 8 }}>
+            <label htmlFor="settings-master-conv-input">SuperAgent 主控会话 ID</label>
+            <input
+              id="settings-master-conv-input"
+              type="text"
+              className="composer-input"
+              data-testid="settings-master-conv-input"
+              placeholder="留空自动匹配；主控模型可直接在该会话窗口中切换"
+              value={masterConvId}
+              disabled={busy}
+              onChange={(e) => setMasterConvId(e.target.value)}
+            />
+          </div>
 
           <div className="settings-field">
-            <label htmlFor="model-select-superagent">SuperAgent 总控大脑模型</label>
+            <label htmlFor="model-select-superagent">
+              新建主控篇章默认模型（已有主控沿用会话内所选模型）
+            </label>
             <select
               id="model-select-superagent"
               className="tree-select"
@@ -273,6 +287,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 void onSave({
                   action: 'update',
                   memoryStorageDir: storageDir.trim(),
+                  masterConversationId: masterConvId.trim() || null,
                   models,
                 })
               }

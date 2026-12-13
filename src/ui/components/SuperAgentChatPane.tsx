@@ -13,6 +13,7 @@ export interface SuperAgentChatPaneProps {
   readonly threads: readonly ConversationThreadSummary[];
   readonly projects: readonly ProjectDeckCard[];
   readonly activeThreadId: string | null;
+  readonly masterConversationId?: string | null;
   readonly activeThread: ConversationThreadPayload | null;
   readonly threadLoading: boolean;
   readonly activeProjectFilter: string | null;
@@ -35,6 +36,7 @@ export interface SuperAgentChatPaneProps {
   readonly onSelectThread: (conversationId: string | null) => void;
   readonly onStartNewChapter: (fromConvId: string | null) => void;
   readonly onSelectLinkedProject?: (projectId: string) => void;
+  readonly onSetMasterConversation?: (conversationId: string) => void;
   readonly composer: React.ReactNode;
 }
 
@@ -104,6 +106,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   threads,
   projects,
   activeThreadId,
+  masterConversationId,
   activeThread,
   threadLoading,
   activeProjectFilter,
@@ -118,6 +121,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   onSelectThread,
   onStartNewChapter,
   onSelectLinkedProject,
+  onSetMasterConversation,
   composer,
 }) => {
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +160,23 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
       <div className="chat-pane-head">
         <div className="composer-title-group">
           <strong>🧭 SuperAgent 主控对话</strong>
+          {activeThreadId && activeThreadId === masterConversationId ? (
+            <span className="stamp st-green" data-testid="master-session-badge" title={activeThreadId}>
+              ★ 主控 {activeThreadId.slice(0, 8)}
+            </span>
+          ) : (
+            activeThreadId &&
+            onSetMasterConversation && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                data-testid="set-master-btn"
+                onClick={() => onSetMasterConversation(activeThreadId)}
+              >
+                设为主控
+              </button>
+            )
+          )}
           {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
         </div>
         <button
@@ -184,6 +205,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                 title={`${t.title}${t.linkedProjectNames.length > 0 ? ` · 涉及：${t.linkedProjectNames.join('、')}` : ''}`}
               >
                 <span className="chat-thread-title">
+                  {t.conversationId === masterConversationId ? '★ ' : ''}
                   篇章 {threads.length - idx} · {t.title}
                 </span>
                 {t.dispatchedCount > 0 && (

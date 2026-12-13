@@ -141,6 +141,7 @@ function buildSuperAgentThreads(
   activeConvs: readonly ConversationSummary[],
   recentConvs: readonly ConversationSummary[],
   allEvents: readonly ActivityEventRecord[],
+  masterConversationId: string | null = null,
 ): readonly ConversationThreadSummary[] {
   const resolveName = (projectId: string): string | null =>
     projectMap.get(projectId)?.name ?? null;
@@ -173,6 +174,9 @@ function buildSuperAgentThreads(
     candidateIds.push(clean);
   };
 
+  if (masterConversationId?.trim()) {
+    pushCandidate(masterConversationId);
+  }
   for (const convId of chatEventsByConv.keys()) {
     pushCandidate(convId);
   }
@@ -217,13 +221,12 @@ function buildSuperAgentThreads(
         e.payload.isSuperAgentMain === true ||
         (e.payload.mode === 'created_conversation' && e.payload.role !== 'auditor'),
     );
+    const isMasterPinned = Boolean(
+      masterConversationId?.trim() && convId === masterConversationId.trim(),
+    );
     if (parsed.inferredRole === 'auditor' || title.includes('深度审核') || isAuditorEvent) {
       role = 'auditor';
-    } else if (
-      parsed.inferredRole === 'superagent' ||
-      isSuperAgentEvent ||
-      conv?.projectId === 'outside-of-project'
-    ) {
+    } else if (isMasterPinned || parsed.inferredRole === 'superagent' || isSuperAgentEvent) {
       role = 'superagent';
     }
 
@@ -290,6 +293,10 @@ function buildSuperAgentThreads(
   }
 
   summaries.sort((a, b) => {
+    const pinnedId = masterConversationId?.trim();
+    const aMaster = Boolean(pinnedId && a.conversationId === pinnedId);
+    const bMaster = Boolean(pinnedId && b.conversationId === pinnedId);
+    if (aMaster !== bMaster) return aMaster ? -1 : 1;
     if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
     if (b.lastModifiedMs !== a.lastModifiedMs) return b.lastModifiedMs - a.lastModifiedMs;
     return a.conversationId.localeCompare(b.conversationId);
@@ -421,6 +428,7 @@ export function buildLiveState(
     activeConvs,
     recentConvs,
     allRecentEvents,
+    opts.settings?.masterConversationId ?? null,
   );
   const superAgentMainConvIds = new Set(superAgentThreads.map((t) => t.conversationId));
 
@@ -937,7 +945,7 @@ export function buildConversationThread(
   store: LedgerStore,
   paths: ResolvedPaths,
   conversationId: string,
-  opts: { readonly maxMessages?: number } = {},
+  opts: { readonly maxMessages?: number; readonly masterConversationId?: string | null } = {},
 ): ConversationThreadPayload {
   const loadedProjects = loadProjects(paths.projectsDir);
   const outside = createOutsideProject();
@@ -978,13 +986,12 @@ export function buildConversationThread(
       e.payload.isSuperAgentMain === true ||
       (e.payload.mode === 'created_conversation' && e.payload.role !== 'auditor'),
   );
+  const isMasterPinned = Boolean(
+    opts.masterConversationId?.trim() && conversationId === opts.masterConversationId.trim(),
+  );
   if (parsed.inferredRole === 'auditor' || title.includes('深度审核') || isAuditorEvent) {
     role = 'auditor';
-  } else if (
-    parsed.inferredRole === 'superagent' ||
-    isSuperAgentEvent ||
-    conv?.projectId === 'outside-of-project'
-  ) {
+  } else if (isMasterPinned || parsed.inferredRole === 'superagent' || isSuperAgentEvent) {
     role = 'superagent';
   }
 

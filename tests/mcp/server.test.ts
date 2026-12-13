@@ -766,7 +766,7 @@ describe('SuperAgent MCP Server', () => {
       expect(firstPrompt).toContain('SuperAgent 自由沟通模式 · 请自主判断用户意图');
       expect(firstPrompt).toContain('DemoProject (projectId=proj-1)');
 
-      // 2) 后续轮次：传入已有 conversationId -> 直接注入纯消息，不重复套首轮框定提示
+      // 2) 后续轮次：传入已有主控 conversationId -> 注入紧凑实时态势与记忆快照（仍不重复首轮框定提示，且不覆盖会话自选模型）
       const secondChat = await client.callTool({
         name: 'ui_send_message',
         arguments: {
@@ -783,8 +783,10 @@ describe('SuperAgent MCP Server', () => {
       expect(secondSc.delivered).toBe(true);
       expect(srv.store.listTickets()).toHaveLength(ticketsBefore);
       const followUpText = ((cascadeBodies[0]?.items as Array<{ text: string }>)?.[0]?.text ?? '');
-      expect(followUpText).toBe('顺便问下目前整体进展怎样');
+      expect(followUpText).toContain('[SuperAgent 实时态势与记忆快照');
+      expect(followUpText).toContain('顺便问下目前整体进展怎样');
       expect(followUpText).not.toContain('自由沟通模式');
+      expect(cascadeBodies[0]?.model).toBeUndefined();
     } finally {
       await client.close();
       await srv.close();
@@ -1932,6 +1934,190 @@ describe('SuperAgent MCP Server', () => {
         delivered: true,
       });
       expect(sendCalls).toEqual([busyDbConvId]);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('pins masterConversationId, injects live progress + memory on master follow-ups without overriding model, and unwraps bubbles', async () => {
+    const fx = createTestFixtureEnv();
+    const pinnedConvId = 'conv-pinned-master';
+    const outsideRandomConvId = 'conv-outside-random';
+    const tsIso = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(fx.daemonDir, 'hub_55559.json'),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: 55559,
+        csrfToken: 'master-csrf',
+        lsVersion: '2.40.0',
+      }),
+    );
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+      )
+      .run(
+        pinnedConvId,
+        '指定主控总话',
+        '这是我的主控会话',
+        4,
+        tsIso,
+        '[]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'antigravity',
+        'outside-of-project',
+        'Assistant',
+        tsIso,
+      );
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+      )
+      .run(
+        outsideRandomConvId,
+        '普通外部闲聊',
+        '评估某个无关网页插件',
+        8,
+        tsIso,
+        '[]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'antigravity',
+        'outside-of-project',
+        'Code',
+        tsIso,
+      );
+    sumDb.close();
+
+    const masterTxDir = path.join(fx.brainDir, pinnedConvId, '.system_generated', 'logs');
+    fs.mkdirSync(masterTxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(masterTxDir, 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: tsIso,
+          content:
+            '[SuperAgent 实时态势与记忆快照 · 以下供意图判断与路由参考]\n当前活跃/受管项目:\n- DemoProject (projectId=proj-1): conv-rpc[RUNNING:"RPC 活跃测试会话"]\n\n---\n检查 DemoProject 进度',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: tsIso,
+          content: 'DemoProject 的 conv-rpc-1 正在执行中。',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const cascadeBodies: Array<Record<string, unknown>> = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+          return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          cascadeBodies.push(body);
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          projectId: 'proj-1',
+          kind: 'decision',
+          factKey: 'demo:plan',
+          content: 'DemoProject 当前优先完成固件校准重构',
+          verificationTier: 'user_stated',
+        },
+      });
+
+      const saveRes = await client.callTool({
+        name: 'ui_settings_control',
+        arguments: {
+          action: 'update',
+          masterConversationId: pinnedConvId,
+        },
+      });
+      const saveSc = saveRes.structuredContent as {
+        settings: { masterConversationId?: string | null };
+      };
+      expect(saveSc.settings.masterConversationId).toBe(pinnedConvId);
+
+      const liveRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const threads =
+        (
+          liveRes.structuredContent as {
+            superAgentThreads?: Array<{ conversationId: string; role: string }>;
+          }
+        ).superAgentThreads ?? [];
+      expect(threads[0]?.conversationId).toBe(pinnedConvId);
+      expect(threads[0]?.role).toBe('superagent');
+      expect(threads.some((t) => t.conversationId === outsideRandomConvId)).toBe(false);
+
+      const threadRes = await client.callTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { conversationId: pinnedConvId },
+      });
+      const threadPayload = threadRes.structuredContent as {
+        role: string;
+        messages: Array<{ role: string; text: string }>;
+      };
+      expect(threadPayload.role).toBe('superagent');
+      expect(threadPayload.messages[0]?.text).toBe('检查 DemoProject 进度');
+
+      const sendRes = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: pinnedConvId,
+          message: '检查 DemoProject 进度',
+        },
+      });
+      expect(sendRes.structuredContent).toMatchObject({
+        mode: 'sent_existing',
+        conversationId: pinnedConvId,
+        delivered: true,
+      });
+      expect(cascadeBodies).toHaveLength(1);
+      expect(cascadeBodies[0]?.model).toBeUndefined();
+      const injected = String(((cascadeBodies[0]?.items as Array<{ text: string }>)?.[0]?.text ?? ''));
+      expect(injected).toContain('[SuperAgent 实时态势与记忆快照');
+      expect(injected).toContain('DemoProject (projectId=proj-1)');
+      expect(injected).toContain('RUNNING');
+      expect(injected).toContain('固件校准重构');
+      expect(injected).toContain('检查 DemoProject 进度');
     } finally {
       await client.close();
       await srv.close();

@@ -104,6 +104,7 @@ export interface DeckUserSettings {
   readonly memoryStorageDir: string | null;
   readonly activeDbPath: string;
   readonly defaultDbPath: string;
+  readonly masterConversationId?: string | null;
   readonly models: RoleModelSettings;
 }
 

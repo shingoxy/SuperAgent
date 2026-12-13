@@ -258,11 +258,16 @@ export const App: React.FC<AppProps> = ({
 
   useEffect(() => {
     if (surface !== 'global' || activeThreadId !== null || userClearedThreadRef.current) return;
+    const pinnedMaster = liveState?.settings?.masterConversationId?.trim();
+    if (pinnedMaster) {
+      setActiveThreadId(pinnedMaster);
+      return;
+    }
     const threads = liveState?.superAgentThreads ?? [];
     if (threads.length === 0) return;
     const preferred = threads.find((t) => t.role === 'superagent') ?? threads[0]!;
     setActiveThreadId(preferred.conversationId);
-  }, [activeThreadId, liveState?.superAgentThreads, surface]);
+  }, [activeThreadId, liveState?.settings?.masterConversationId, liveState?.superAgentThreads, surface]);
 
   useEffect(() => {
     if (surface !== 'global' || !activeThreadId || !capabilities.canCallTools) return;
@@ -445,10 +450,16 @@ export const App: React.FC<AppProps> = ({
         } else if (params.action === 'decline_memory_consent') {
           setNoticeMsg('已暂缓自动全机记忆扫描；需要时可在「⚙ 模型与记忆」中随时开启');
         } else {
+          if (res.settings.masterConversationId) {
+            userClearedThreadRef.current = false;
+            setActiveThreadId(res.settings.masterConversationId);
+          }
           setNoticeMsg(
             res.migratedDb
               ? `✓ 已迁移记忆库并保存设置：${res.settings.activeDbPath}`
-              : `✓ 已保存模型与记忆配置（当前库：${res.settings.activeDbPath}）`,
+              : res.settings.masterConversationId
+                ? `✓ 已保存配置（主控会话 ${res.settings.masterConversationId.slice(0, 8)}）`
+                : `✓ 已保存配置（当前库：${res.settings.activeDbPath}）`,
           );
           setSettingsOpen(false);
         }
@@ -536,10 +547,12 @@ export const App: React.FC<AppProps> = ({
         card.recentConversations[0]?.conversationId ??
         card.turnDigest?.conversationId;
       const superModel = liveState?.settings?.models.superagent ?? 'pro';
+      const targetMainConvId =
+        activeThreadIdRef.current ?? liveState?.settings?.masterConversationId ?? undefined;
       try {
         const res = await bridge.sendSuperAgentMessage({
           role: 'superagent',
-          ...(activeThreadIdRef.current ? { conversationId: activeThreadIdRef.current } : {}),
+          ...(targetMainConvId ? { conversationId: targetMainConvId } : {}),
           projectId: card.project.id,
           model: superModel,
           message: `请研判项目「${card.project.name}」${
@@ -561,7 +574,12 @@ export const App: React.FC<AppProps> = ({
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [liveState?.settings?.models.superagent, loadConversationThread, refreshLiveState],
+    [
+      liveState?.settings?.masterConversationId,
+      liveState?.settings?.models.superagent,
+      loadConversationThread,
+      refreshLiveState,
+    ],
   );
 
   const handleDispatch = useCallback(
@@ -1357,6 +1375,7 @@ export const App: React.FC<AppProps> = ({
               threads={liveState?.superAgentThreads ?? []}
               projects={liveState?.projects ?? []}
               activeThreadId={activeThreadId}
+              masterConversationId={liveState?.settings?.masterConversationId ?? null}
               activeThread={activeThread}
               threadLoading={threadLoading}
               activeProjectFilter={chatProjectFilter}
@@ -1382,6 +1401,9 @@ export const App: React.FC<AppProps> = ({
               }}
               onStartNewChapter={handleStartNewChapter}
               onSelectLinkedProject={handleFocusLinkedProject}
+              onSetMasterConversation={(convId) =>
+                void handleSettingsControl({ action: 'update', masterConversationId: convId })
+              }
               composer={renderTaskComposer(true)}
             />
           </section>

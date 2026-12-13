@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getConversationSummary } from '../core/antigravity-read.js';
+import { getConversationSummary, listConversationSummaries } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
 import {
   resolveLanguageServerEndpoint,
@@ -11,9 +11,11 @@ import {
 import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
+import { isOpenStage } from '../core/state-machine.js';
 import { extractChapterHandoffSummary } from '../core/transcript.js';
 import type {
   AssignmentRecord,
+  ConversationSummary,
   MessageAttachmentInput,
   ProjectInfo,
   ResolvedPaths,
@@ -905,6 +907,116 @@ function deriveChatTitle(message: string): string {
   return (firstLine || 'SuperAgent 对话').slice(0, 36);
 }
 
+// 为主控会话后续追问自动拼装轻量实时进度与匹配记忆，不覆盖会话自选模型
+export function buildSuperAgentFollowUpContext(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  projects: readonly ProjectInfo[],
+  message: string,
+  contextProject?: ProjectInfo | null,
+): string {
+  const MAX_CONTEXT_CHARS = 1200;
+  const projectById = new Map<string, ProjectInfo>();
+  for (const p of projects) {
+    if (!p.isOutsideProject) {
+      projectById.set(p.id, p);
+    }
+  }
+
+  let recentConvs: readonly ConversationSummary[] = [];
+  try {
+    recentConvs = listConversationSummaries(paths.summariesDbPath, {
+      includeSubagents: false,
+      limit: 25,
+    });
+  } catch {
+    recentConvs = [];
+  }
+
+  const allTickets = store.listTickets();
+  const openTicketsByProj = new Map<string, TicketRecord[]>();
+  for (const t of allTickets) {
+    if (!isOpenStage(t.stage) || !projectById.has(t.projectId)) continue;
+    const list = openTicketsByProj.get(t.projectId) ?? [];
+    list.push(t);
+    openTicketsByProj.set(t.projectId, list);
+  }
+
+  const convsByProj = new Map<string, ConversationSummary[]>();
+  for (const c of recentConvs) {
+    if (!projectById.has(c.projectId)) continue;
+    const list = convsByProj.get(c.projectId) ?? [];
+    list.push(c);
+    convsByProj.set(c.projectId, list);
+  }
+
+  const activeProjIds = new Set<string>();
+  const activeLines: string[] = [];
+  for (const [pid, proj] of projectById) {
+    if (activeLines.length >= 6) break;
+    const pConvs = convsByProj.get(pid) ?? [];
+    const pTickets = openTicketsByProj.get(pid) ?? [];
+    const hasRunning = pConvs.some(
+      (c) => c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING',
+    );
+    if (!hasRunning && pTickets.length === 0) continue;
+
+    activeProjIds.add(pid);
+    const convParts = pConvs.slice(0, 2).map((c) => {
+      const running = c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING';
+      const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
+      return `${c.conversationId.slice(0, 8)}[${running ? 'RUNNING' : 'IDLE'}:"${title}"]`;
+    });
+    const ticketPart =
+      convParts.length === 0 && pTickets[0]
+        ? `工单[${pTickets[0].stage}:"${pTickets[0].title.slice(0, 22)}"]`
+        : '';
+    activeLines.push(`- ${proj.name} (projectId=${pid}): ${convParts.join('; ') || ticketPart}`);
+  }
+
+  const idleLines: string[] = [];
+  for (const c of recentConvs) {
+    if (idleLines.length >= 4) break;
+    if (activeProjIds.has(c.projectId)) continue;
+    const proj = projectById.get(c.projectId);
+    if (!proj || proj.isSystem) continue;
+    if (c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING') continue;
+    const title = (c.title || c.preview || '未命名').replace(/\s+/g, ' ').trim().slice(0, 22);
+    idleLines.push(
+      `- ${proj.name} (projectId=${c.projectId}): ${c.conversationId.slice(0, 8)}[IDLE:"${title}"]`,
+    );
+  }
+
+  const memBlock = buildMemoryContextBlock(store, {
+    query: message,
+    projectId: contextProject?.id,
+    budgetChars: 650,
+  });
+
+  const sections: string[] = [];
+  if (activeLines.length > 0) {
+    sections.push('当前活跃/受管项目:', ...activeLines);
+  }
+  if (idleLines.length > 0) {
+    sections.push('近期空闲项目会话:', ...idleLines);
+  }
+  if (memBlock.trim()) {
+    sections.push(...memBlock.trim().split(/\r?\n/));
+  }
+  if (sections.length === 0) return '';
+
+  const header =
+    '[SuperAgent 实时态势与记忆快照 · 以下供意图判断与路由参考，切勿向 RUNNING 会话传 targetConversationId]';
+  const lines = [header];
+  let used = header.length;
+  for (const line of sections) {
+    if (used + line.length + 1 > MAX_CONTEXT_CHARS) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.length > 1 ? lines.join('\n') : '';
+}
+
 // 与 SuperAgent 自由对话/同步项目情况（不写入 tickets 或 assignments，是否派单由 SuperAgent 自主决定）
 export async function sendSuperAgentMessage(
   store: LedgerStore,
@@ -915,6 +1027,7 @@ export async function sendSuperAgentMessage(
     readonly fetchImpl?: typeof fetch;
     readonly defaultModels?: RoleModelSettings;
     readonly attachmentsDir?: string;
+    readonly masterConversationId?: string | null;
   } = {},
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
@@ -966,9 +1079,26 @@ export async function sendSuperAgentMessage(
       }
     }
 
-    const followUpText = contextProject
+    const isMasterTarget =
+      input.role !== 'auditor' &&
+      (input.role === 'superagent' ||
+        Boolean(opts.masterConversationId?.trim() && existingConvId === opts.masterConversationId.trim()) ||
+        store
+          .listActivityEvents({ conversationId: existingConvId, limit: 20 })
+          .some(
+            (e) =>
+              e.eventType === 'chat' &&
+              (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
+          ));
+    const rawFollowUpText = contextProject
       ? `[背景项目：${contextProject.name}]\n${message}`
       : message;
+    const followUpContext = isMasterTarget
+      ? buildSuperAgentFollowUpContext(store, paths, projects, message, contextProject)
+      : '';
+    const followUpText = followUpContext
+      ? `${followUpContext}\n\n---\n${rawFollowUpText}`
+      : rawFollowUpText;
     const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
       postSendUserCascadeMessage(endpoint, existingConvId, followUpText, fetchFn, persisted),
     );
@@ -980,7 +1110,8 @@ export async function sendSuperAgentMessage(
 
     store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
       mode: 'sent_existing',
-      role: input.role ?? 'existing',
+      role: input.role ?? (isMasterTarget ? 'superagent' : 'existing'),
+      ...(isMasterTarget ? { isSuperAgentMain: true } : {}),
       delivered,
       preview: message.slice(0, 80),
       lsSource,

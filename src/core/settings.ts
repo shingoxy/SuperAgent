@@ -17,6 +17,7 @@ interface PersistedSettingsFile {
   memoryConsent?: MemoryConsentStatus;
   memoryConsentAt?: string | null;
   memoryStorageDir?: string | null;
+  masterConversationId?: string | null;
   models?: Partial<RoleModelSettings>;
 }
 
@@ -24,6 +25,7 @@ export interface SaveDeckSettingsPatch {
   readonly memoryConsent?: MemoryConsentStatus;
   readonly memoryConsentAt?: string | null;
   readonly memoryStorageDir?: string | null;
+  readonly masterConversationId?: string | null;
   readonly models?: Partial<RoleModelSettings>;
 }
 
@@ -67,6 +69,10 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     typeof raw.memoryStorageDir === 'string' && raw.memoryStorageDir.trim()
       ? path.resolve(raw.memoryStorageDir.trim())
       : null;
+  const masterConversationId =
+    typeof raw.masterConversationId === 'string' && raw.masterConversationId.trim()
+      ? raw.masterConversationId.trim()
+      : null;
   const models: RoleModelSettings = {
     superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
     worker: normalizeModelId(raw.models?.worker, DEFAULT_ROLE_MODELS.worker),
@@ -79,6 +85,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     memoryStorageDir: storageDir,
     activeDbPath: computeActiveDbPath(paths.superagentDbPath, storageDir),
     defaultDbPath: paths.superagentDbPath,
+    masterConversationId,
     models,
   };
 }
@@ -119,10 +126,18 @@ export function saveDeckSettings(
     auditor: normalizeModelId(patch.models?.auditor, current.models.auditor),
   };
 
+  const nextMasterConvId =
+    patch.masterConversationId !== undefined
+      ? typeof patch.masterConversationId === 'string' && patch.masterConversationId.trim()
+        ? patch.masterConversationId.trim()
+        : null
+      : current.masterConversationId ?? null;
+
   const toPersist: PersistedSettingsFile = {
     memoryConsent: nextConsent,
     memoryConsentAt: nextConsentAt,
     memoryStorageDir: nextStorageDir,
+    masterConversationId: nextMasterConvId,
     models: nextModels,
   };
 
@@ -135,6 +150,7 @@ export function saveDeckSettings(
     memoryStorageDir: nextStorageDir,
     activeDbPath: computeActiveDbPath(paths.superagentDbPath, nextStorageDir),
     defaultDbPath: paths.superagentDbPath,
+    masterConversationId: nextMasterConvId,
     models: nextModels,
   };
 }

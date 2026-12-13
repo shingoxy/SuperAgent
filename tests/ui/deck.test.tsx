@@ -2079,4 +2079,89 @@ describe('SuperAgent Deck UI', () => {
       }),
     );
   });
+
+  it('pins configured masterConversationId and allows promoting another thread via set-master-btn', async () => {
+    const p1 = makeCard('p1', 'AlphaProject', 'working');
+    const baseState = makeMockState([p1], 'global');
+    const state: DeckLiveState = {
+      ...baseState,
+      settings: {
+        ...baseState.settings!,
+        masterConversationId: 'conv-sa-pinned',
+      },
+      superAgentThreads: [
+        {
+          conversationId: 'conv-sa-pinned',
+          title: '主控置顶会话',
+          role: 'superagent',
+          primaryProjectId: null,
+          primaryProjectName: null,
+          linkedProjectIds: [],
+          linkedProjectNames: [],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 12,
+          turnCount: 4,
+          lastModifiedTime: '2026-12-13T08:00:00Z',
+          lastModifiedMs: 1797148800000,
+          preview: '主控就绪',
+          dispatchedCount: 0,
+        },
+        {
+          conversationId: 'conv-sa-other',
+          title: '备用篇章',
+          role: 'superagent',
+          primaryProjectId: null,
+          primaryProjectName: null,
+          linkedProjectIds: [],
+          linkedProjectNames: [],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 6,
+          turnCount: 2,
+          lastModifiedTime: '2026-12-13T07:50:00Z',
+          lastModifiedMs: 1797148200000,
+          preview: '备用',
+          dispatchedCount: 0,
+        },
+      ],
+    };
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const masterBadge = container.querySelector('[data-testid="master-session-badge"]');
+    expect(masterBadge?.textContent).toContain('★ 主控 conv-sa-');
+    expect(container.querySelector('[data-testid="set-master-btn"]')).toBeNull();
+
+    const pills = [...container.querySelectorAll('[data-testid="chat-thread-item"]')];
+    expect(pills).toHaveLength(2);
+    expect(pills[0]?.textContent).toContain('★ ');
+    await act(async () => {
+      (pills[1] as HTMLButtonElement).click();
+    });
+
+    expect(container.querySelector('[data-testid="master-session-badge"]')).toBeNull();
+    const setMasterBtn = container.querySelector('[data-testid="set-master-btn"]') as HTMLButtonElement;
+    expect(setMasterBtn).not.toBeNull();
+    await act(async () => {
+      setMasterBtn.click();
+    });
+    expect(mock.controlSettings).toHaveBeenCalledWith({
+      action: 'update',
+      masterConversationId: 'conv-sa-other',
+    });
+  });
 });

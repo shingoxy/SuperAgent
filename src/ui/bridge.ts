@@ -100,6 +100,7 @@ export interface UiMemoryControlResult {
 export interface UiSettingsControlInput {
   readonly action: 'get' | 'update' | 'grant_memory_consent' | 'decline_memory_consent';
   readonly memoryStorageDir?: string | null;
+  readonly masterConversationId?: string | null;
   readonly models?: Partial<RoleModelSettings>;
   readonly includeCodex?: boolean;
 }
