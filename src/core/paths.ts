@@ -10,6 +10,7 @@ export interface PathOverrides {
   readonly projectsDir?: string;
   readonly summariesDbPath?: string;
   readonly brainDir?: string;
+  readonly daemonDir?: string;
   readonly argv?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -67,6 +68,7 @@ export function resolvePaths(overrides: PathOverrides = {}): ResolvedPaths {
       overrides.summariesDbPath ?? path.join(antigravityDir, 'conversation_summaries.db'),
     ),
     brainDir: path.resolve(overrides.brainDir ?? path.join(antigravityDir, 'brain')),
+    daemonDir: path.resolve(overrides.daemonDir ?? path.join(antigravityDir, 'daemon')),
   };
 }
 

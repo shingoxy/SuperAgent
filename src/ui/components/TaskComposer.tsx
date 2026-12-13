@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { DeckLiveState, ProjectDeckCard } from '../../core/types.js';
 import type {
   HostCapabilitiesSummary,
@@ -21,6 +21,13 @@ export interface TaskComposerProps {
 }
 
 const SUPERAGENT_TARGET_ID = '__superagent__';
+const NEW_SESSION_VALUE = '__new__';
+const CUSTOM_SESSION_VALUE = '__custom__';
+
+interface SessionOption {
+  readonly conversationId: string;
+  readonly label: string;
+}
 
 function deriveTitle(explicitTitle: string, prompt: string): string {
   if (explicitTitle.trim()) return explicitTitle.trim().slice(0, 60);
@@ -31,7 +38,7 @@ function deriveTitle(explicitTitle: string, prompt: string): string {
   return (firstLine || 'SuperAgent 新任务').slice(0, 36);
 }
 
-// 顶层向下派活窗口：允许负责人直接向 SuperAgent 或任意项目下达工单
+// 顶层向下派活窗口：支持新建会话自动启动、直投已有会话以及手动绑定并推送指令
 export const TaskComposer: React.FC<TaskComposerProps> = ({
   projects,
   selectedProjectId,
@@ -47,12 +54,15 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 }) => {
   const [promptText, setPromptText] = useState('');
   const [titleText, setTitleText] = useState('');
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(NEW_SESSION_VALUE);
+  const [customConvId, setCustomConvId] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [heartbeatIntervalMin, setHeartbeatIntervalMin] = useState(5);
   const [model, setModel] = useState('flash');
   const [pinned, setPinned] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [lastResult, setLastResult] = useState<UiDispatchTicketResult | null>(null);
+  const [lastTargetedExisting, setLastTargetedExisting] = useState(false);
   const [chatSent, setChatSent] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
@@ -73,6 +83,46 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     }
     return { activeProjects: active, idleProjects: idle, systemProjects: sys };
   }, [projects]);
+
+  const availableSessions = useMemo<SessionOption[]>(() => {
+    const scopeCards =
+      selectedProjectId === SUPERAGENT_TARGET_ID
+        ? projects
+        : projects.filter((p) => p.project.id === selectedProjectId);
+
+    const seen = new Set<string>();
+    const options: SessionOption[] = [];
+
+    const appendFromCard = (card: ProjectDeckCard, activeOnly: boolean) => {
+      const convs = activeOnly ? card.activeConversations : card.recentConversations;
+      for (const conv of convs) {
+        if (options.length >= 15) return;
+        if (seen.has(conv.conversationId)) continue;
+        seen.add(conv.conversationId);
+        const title = conv.title.trim() || '未命名会话';
+        const shortId = conv.conversationId.slice(0, 8);
+        const label =
+          selectedProjectId === SUPERAGENT_TARGET_ID
+            ? `[${card.project.name}] ${title} (${shortId})`
+            : `${title} (${shortId})${activeOnly ? ' · 运行中' : ''}`;
+        options.push({ conversationId: conv.conversationId, label });
+      }
+    };
+
+    for (const c of scopeCards) appendFromCard(c, true);
+    for (const c of scopeCards) appendFromCard(c, false);
+    return options;
+  }, [projects, selectedProjectId]);
+
+  useEffect(() => {
+    if (
+      selectedSessionId !== NEW_SESSION_VALUE &&
+      selectedSessionId !== CUSTOM_SESSION_VALUE &&
+      !availableSessions.some((s) => s.conversationId === selectedSessionId)
+    ) {
+      setSelectedSessionId(NEW_SESSION_VALUE);
+    }
+  }, [availableSessions, selectedSessionId]);
 
   const directReady = runtimeEnv.hasLsAddress && runtimeEnv.hasCsrfToken;
 
@@ -98,6 +148,18 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     const goal = promptText.trim();
     if (!goal || submitting) return;
 
+    let targetConversationId: string | undefined;
+    if (selectedSessionId === CUSTOM_SESSION_VALUE) {
+      const trimmedCustom = customConvId.trim();
+      if (!trimmedCustom) {
+        setErrorMsg('请输入目标已有会话 ID（conversationId）');
+        return;
+      }
+      targetConversationId = trimmedCustom;
+    } else if (selectedSessionId !== NEW_SESSION_VALUE) {
+      targetConversationId = selectedSessionId;
+    }
+
     const title = deriveTitle(titleText, goal);
     const isSuperAgent = selectedProjectId === SUPERAGENT_TARGET_ID;
     setSubmitting(true);
@@ -113,10 +175,13 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
         heartbeatIntervalMin,
         model,
         pinned,
+        ...(targetConversationId ? { targetConversationId } : {}),
       });
+      setLastTargetedExisting(Boolean(targetConversationId));
       setLastResult(result);
       setPromptText('');
       setTitleText('');
+      setCustomConvId('');
       setBindConvId('');
       onDispatched?.();
     } catch (err) {
@@ -173,7 +238,9 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       const boundResult = await onDispatch({
         bindTicketId: lastResult.ticket.id,
         conversationId: bindConvId.trim(),
+        deliverPrompt: true,
       });
+      setLastTargetedExisting(true);
       setLastResult(boundResult);
       setBindConvId('');
       onDispatched?.();
@@ -186,6 +253,9 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const buildTakeoverPrompt = (res: UiDispatchTicketResult): string =>
     `/superagent 请查看并执行排队工单 ${res.ticket.id}（${res.ticket.title}，项目 ${res.project.name}）：通过 project_inspect 检查详情后用 CreateConversation 启动执行，并调用 ticket_dispatch(bindTicketId="${res.ticket.id}", conversationId=...) 完成绑定。`;
+
+  const boundDeliveryFailed =
+    lastResult?.mode === 'bound' && lastResult.deliveredToConversation !== true;
 
   return (
     <section className="task-composer" data-testid="task-composer" aria-label="给 SuperAgent 安排活">
@@ -241,6 +311,26 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               )}
             </select>
 
+            <select
+              className="tree-select composer-select"
+              aria-label="目标会话"
+              data-testid="composer-session-select"
+              value={selectedSessionId}
+              onChange={(e) => setSelectedSessionId(e.target.value)}
+            >
+              <option value={NEW_SESSION_VALUE}>✨ 自动新建会话并开始执行</option>
+              {availableSessions.length > 0 && (
+                <optgroup label="直接派到已有会话（实时推送指令）">
+                  {availableSessions.map((s) => (
+                    <option key={s.conversationId} value={s.conversationId}>
+                      {s.label}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <option value={CUSTOM_SESSION_VALUE}>✎ 手动输入已有会话 ID...</option>
+            </select>
+
             <button
               type="button"
               className="btn"
@@ -249,6 +339,18 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               {showAdvanced ? '收起高级选项' : '高级选项'}
             </button>
           </div>
+
+          {selectedSessionId === CUSTOM_SESSION_VALUE && (
+            <input
+              type="text"
+              className="search-input"
+              aria-label="输入既有会话 ID"
+              data-testid="composer-custom-conv-input"
+              placeholder="粘贴目标 conversationId (UUID)..."
+              value={customConvId}
+              onChange={(e) => setCustomConvId(e.target.value)}
+            />
+          )}
 
           {showAdvanced && (
             <div className="composer-advanced">
@@ -339,18 +441,29 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
           )}
 
           {(lastResult || chatSent) && (
-            <div className="composer-feedback" data-testid="composer-feedback">
+            <div
+              className={`composer-feedback${boundDeliveryFailed ? ' is-warn' : ''}`}
+              data-testid="composer-feedback"
+            >
               {chatSent && <div>✓ 已将任务发送给当前 SuperAgent 对话</div>}
 
-              {lastResult?.mode === 'direct_rpc' && (
+              {lastResult?.mode === 'direct_rpc' && !lastTargetedExisting && (
                 <div>
-                  ✓ 已直接派发并启动对话 ({lastResult.conversationId}) · 工单 {lastResult.ticket.id}
+                  ✓ 已自动创建会话 ({lastResult.conversationId}) 并下发任务 · 工单 {lastResult.ticket.id}
                 </div>
               )}
 
-              {lastResult?.mode === 'bound' && (
+              {((lastResult?.mode === 'direct_rpc' && lastTargetedExisting) ||
+                (lastResult?.mode === 'bound' && lastResult.deliveredToConversation === true)) && (
                 <div>
-                  ✓ 工单 {lastResult.ticket.id} 已绑定对话 {lastResult.conversationId} 并进入执行态
+                  ✓ 已将任务下发至会话 ({lastResult.conversationId}) · 工单 {lastResult.ticket.id}
+                </div>
+              )}
+
+              {boundDeliveryFailed && (
+                <div>
+                  ⚠ 工单 {lastResult.ticket.id} 已绑定会话 {lastResult.conversationId}，但消息推送未送达：
+                  {lastResult.deliveryError || '未找到活跃 Language Server'}
                 </div>
               )}
 
@@ -397,7 +510,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                       disabled={submitting || !bindConvId.trim()}
                       onClick={() => void handleBindSubmit()}
                     >
-                      绑定
+                      绑定并派发
                     </button>
                   </div>
                 </>

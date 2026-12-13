@@ -3,6 +3,7 @@ import {
   listConversationSummaries,
 } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
+import type { ResolvedLsEndpoint } from '../core/ls-discovery.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import {
@@ -40,6 +41,7 @@ export interface LiveStateOptions {
   readonly stallThresholdSec?: number;
   readonly nowMs?: number;
   readonly env?: NodeJS.ProcessEnv;
+  readonly lsEndpoint?: ResolvedLsEndpoint | null;
 }
 
 export interface TicketDetailQuery {
@@ -369,8 +371,8 @@ export function buildLiveState(
     generatedAt: new Date(nowMs).toISOString(),
     ...(opts.viewHint ? { viewHint: opts.viewHint } : {}),
     runtimeEnv: {
-      hasLsAddress: Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim()),
-      hasCsrfToken: Boolean(env.ANTIGRAVITY_CSRF_TOKEN?.trim()),
+      hasLsAddress: Boolean(opts.lsEndpoint?.address || env.ANTIGRAVITY_LS_ADDRESS?.trim()),
+      hasCsrfToken: Boolean(opts.lsEndpoint?.csrfToken || env.ANTIGRAVITY_CSRF_TOKEN?.trim()),
     },
     kpis,
     superAgentBrief,

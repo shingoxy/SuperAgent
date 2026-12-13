@@ -25,6 +25,8 @@ export interface UiDispatchTicketInput {
   readonly role?: 'worker' | 'superagent';
   readonly bindTicketId?: string;
   readonly conversationId?: string;
+  readonly targetConversationId?: string;
+  readonly deliverPrompt?: boolean;
 }
 
 export interface UiDispatchTicketResult {
@@ -34,6 +36,9 @@ export interface UiDispatchTicketResult {
   readonly project: ProjectInfo;
   readonly pwshSnippet?: string;
   readonly fallbackReason?: string;
+  readonly deliveredToConversation?: boolean;
+  readonly deliveryError?: string;
+  readonly lsSource?: 'env' | 'daemon_hub' | 'none';
 }
 
 export interface HostCapabilitiesSummary {

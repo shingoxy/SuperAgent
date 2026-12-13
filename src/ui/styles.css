@@ -524,6 +524,11 @@ select {
   font-size: 12px;
 }
 
+.composer-feedback.is-warn {
+  background: var(--c-amber-bg);
+  border-color: var(--c-amber);
+}
+
 .composer-bind-row {
   display: flex;
   align-items: center;

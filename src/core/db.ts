@@ -309,9 +309,11 @@ export interface LedgerStore {
   getTicket(ticketId: string): TicketRecord | null;
   listTickets(filter?: { projectId?: string; stages?: readonly TicketStage[] }): TicketRecord[];
   updateTicketStage(ticketId: string, stage: TicketStage, activeAssignmentId?: string | null): TicketRecord | null;
+  updateTicketProject(ticketId: string, projectId: string, projectName: string): TicketRecord | null;
   setTicketPinned(ticketId: string, pinned: boolean): TicketRecord | null;
   deleteTicket(ticketId: string): boolean;
   createAssignment(input: CreateAssignmentInput): AssignmentRecord;
+  upsertAssignmentForConversation(input: CreateAssignmentInput): AssignmentRecord;
   getAssignmentByConversation(conversationId: string): AssignmentRecord | null;
   listAssignmentsByTicket(ticketId: string): AssignmentRecord[];
   updateAssignmentStatus(
@@ -489,6 +491,17 @@ export function openLedgerDb(
       return getTicket(ticketId);
     },
 
+    updateTicketProject(ticketId: string, projectId: string, projectName: string): TicketRecord | null {
+      const now = nowIso();
+      db.prepare('UPDATE tickets SET project_id = ?, project_name = ?, updated_at = ? WHERE id = ?').run(
+        projectId,
+        projectName,
+        now,
+        ticketId,
+      );
+      return getTicket(ticketId);
+    },
+
     setTicketPinned(ticketId: string, pinned: boolean): TicketRecord | null {
       db.prepare('UPDATE tickets SET pinned = ?, updated_at = ? WHERE id = ?').run(
         pinned ? 1 : 0,
@@ -526,6 +539,29 @@ export function openLedgerDb(
 
       db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
         id,
+        now,
+        input.ticketId,
+      );
+
+      return getAssignmentByConversation(input.conversationId)!;
+    },
+
+    upsertAssignmentForConversation(input: CreateAssignmentInput): AssignmentRecord {
+      const existing = getAssignmentByConversation(input.conversationId);
+      if (!existing) {
+        return this.createAssignment(input);
+      }
+
+      const now = nowIso();
+      const status = input.status ?? 'running';
+      db.prepare(
+        `UPDATE assignments
+         SET ticket_id = ?, project_id = ?, status = ?, ended_at = NULL, last_heartbeat_at = ?
+         WHERE conversation_id = ?`,
+      ).run(input.ticketId, input.projectId, status, now, input.conversationId);
+
+      db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
+        existing.id,
         now,
         input.ticketId,
       );

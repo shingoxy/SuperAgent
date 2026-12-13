@@ -1,4 +1,9 @@
+import { getConversationSummary } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
+import {
+  resolveLanguageServerEndpoint,
+  type ResolvedLsEndpoint,
+} from '../core/ls-discovery.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import type {
   AssignmentRecord,
@@ -20,6 +25,8 @@ export interface TicketDispatchInput {
   readonly role?: 'worker' | 'superagent';
   readonly bindTicketId?: string;
   readonly conversationId?: string;
+  readonly targetConversationId?: string;
+  readonly deliverPrompt?: boolean;
 }
 
 export interface TicketDispatchResult {
@@ -33,6 +40,9 @@ export interface TicketDispatchResult {
   readonly pwshSnippet?: string;
   readonly bashSnippet?: string;
   readonly fallbackReason?: string;
+  readonly deliveredToConversation?: boolean;
+  readonly deliveryError?: string;
+  readonly lsSource?: 'env' | 'daemon_hub' | 'none';
 }
 
 export function buildWorkerDispatchPrompt(
@@ -102,7 +112,119 @@ function findProject(projects: readonly ProjectInfo[], projectId: string): Proje
   return projects.find((p) => p.id === projectId) ?? null;
 }
 
-// 派发工单：优先直连 Language Server ConversationService，无 LS env 时自动降级为 shell_fallback
+function reconcileTicketProjectForConversation(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  projects: readonly ProjectInfo[],
+  ticket: TicketRecord,
+  conversationId: string,
+  fallbackProject: ProjectInfo,
+): { readonly ticket: TicketRecord; readonly project: ProjectInfo } {
+  if (ticket.projectId !== 'outside-of-project') {
+    return { ticket, project: fallbackProject };
+  }
+  const conv = getConversationSummary(paths.summariesDbPath, conversationId);
+  if (conv && conv.projectId && conv.projectId !== 'outside-of-project') {
+    const matched = findProject(projects, conv.projectId);
+    if (matched) {
+      const updated = store.updateTicketProject(ticket.id, matched.id, matched.name) ?? ticket;
+      return { ticket: updated, project: matched };
+    }
+  }
+  return { ticket, project: fallbackProject };
+}
+
+interface HttpCallOutcome<T> {
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly retryable: boolean;
+  readonly value?: T;
+  readonly error?: string;
+}
+
+async function runWithLsEndpoint<T>(
+  paths: ResolvedPaths,
+  env: NodeJS.ProcessEnv,
+  fetchFn: typeof fetch,
+  call: (ls: ResolvedLsEndpoint) => Promise<HttpCallOutcome<T>>,
+): Promise<{
+  readonly ls: ResolvedLsEndpoint | null;
+  readonly outcome: HttpCallOutcome<T> | null;
+}> {
+  let ls = await resolveLanguageServerEndpoint({
+    env,
+    daemonDir: paths.daemonDir,
+    fetchImpl: fetchFn,
+  });
+  if (!ls) {
+    return { ls: null, outcome: null };
+  }
+
+  let outcome = await call(ls);
+  if (!outcome.ok && outcome.retryable && ls.source === 'daemon_hub') {
+    const refreshed = await resolveLanguageServerEndpoint({
+      env,
+      daemonDir: paths.daemonDir,
+      fetchImpl: fetchFn,
+      forceRefresh: true,
+    });
+    if (refreshed) {
+      ls = refreshed;
+      outcome = await call(ls);
+    }
+  }
+
+  return { ls, outcome };
+}
+
+async function postSendUserCascadeMessage(
+  ls: ResolvedLsEndpoint,
+  conversationId: string,
+  text: string,
+  fetchFn: typeof fetch,
+): Promise<HttpCallOutcome<true>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(
+      `http://${ls.address}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': ls.csrfToken,
+        },
+        body: JSON.stringify({
+          cascadeId: conversationId,
+          items: [{ text }],
+          blocking: false,
+        }),
+        signal: controller.signal,
+      },
+    );
+    if (res.ok) {
+      return { ok: true, status: res.status, retryable: false, value: true };
+    }
+    const errText = (await res.text().catch(() => '')).slice(0, 160);
+    return {
+      ok: false,
+      status: res.status,
+      retryable: res.status === 401 || res.status === 403,
+      error: `HTTP ${res.status}${errText ? `: ${errText}` : ''}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      retryable: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 派发工单：支持自动探测 Language Server、直接向已有会话投递消息及无 LS 降级入队
 export async function dispatchTicket(
   store: LedgerStore,
   paths: ResolvedPaths,
@@ -116,27 +238,16 @@ export async function dispatchTicket(
   const fetchFn = opts.fetchImpl ?? fetch;
   const projects = loadProjects(paths.projectsDir);
 
-  // 分支 A：回填绑定已由 Shell 创建的对话
+  // 分支 A：绑定已有对话 ID（若 deliverPrompt=true 则同时通过 SendUserCascadeMessage 推送任务正文）
   if (input.bindTicketId && input.conversationId) {
-    const existing = store.getTicket(input.bindTicketId);
+    const bindTicketId = input.bindTicketId.trim();
+    const convId = input.conversationId.trim();
+    const existing = store.getTicket(bindTicketId);
     if (!existing) {
-      throw new Error(`未找到待绑定的工单: ${input.bindTicketId}`);
+      throw new Error(`未找到待绑定的工单: ${bindTicketId}`);
     }
-    const existingAsg = store.getAssignmentByConversation(input.conversationId);
-    const assignment =
-      existingAsg ??
-      store.createAssignment({
-        ticketId: existing.id,
-        conversationId: input.conversationId,
-        projectId: existing.projectId,
-        status: 'running',
-      });
-    const updatedTicket = store.updateTicketStage(existing.id, 'working/active', assignment.id)!;
-    store.insertActivityEvent(input.conversationId, existing.projectId, 'dispatch', {
-      mode: 'bound',
-      ticketId: existing.id,
-    });
-    const proj = findProject(projects, existing.projectId) ?? {
+
+    const baseProject = findProject(projects, existing.projectId) ?? {
       id: existing.projectId,
       name: existing.projectName,
       folderPaths: [],
@@ -144,12 +255,74 @@ export async function dispatchTicket(
       isSystem: true,
       isOutsideProject: existing.projectId === 'outside-of-project',
     };
+    const reconciled = reconcileTicketProjectForConversation(
+      store,
+      paths,
+      projects,
+      existing,
+      convId,
+      baseProject,
+    );
+
+    const assignment = store.upsertAssignmentForConversation({
+      ticketId: reconciled.ticket.id,
+      conversationId: convId,
+      projectId: reconciled.ticket.projectId,
+      status: 'running',
+    });
+    const updatedTicket = store.updateTicketStage(
+      reconciled.ticket.id,
+      'working/active',
+      assignment.id,
+    )!;
+
+    if (input.deliverPrompt === true) {
+      const hbMin = Math.max(1, Math.round(updatedTicket.heartbeatIntervalSec / 60));
+      const useSuperAgent =
+        input.role === 'superagent' || reconciled.ticket.projectId === 'outside-of-project';
+      const promptText = useSuperAgent
+        ? buildSuperAgentDispatchPrompt(updatedTicket.title, updatedTicket.goal, updatedTicket.id, hbMin)
+        : buildWorkerDispatchPrompt(updatedTicket.title, updatedTicket.goal, updatedTicket.id, hbMin);
+
+      const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
+        postSendUserCascadeMessage(endpoint, convId, promptText, fetchFn),
+      );
+      const deliveredToConversation = Boolean(outcome?.ok);
+      const deliveryError = outcome?.ok
+        ? undefined
+        : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
+      const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
+
+      store.insertActivityEvent(convId, reconciled.ticket.projectId, 'dispatch', {
+        mode: 'bound',
+        ticketId: updatedTicket.id,
+        deliveredToConversation,
+        deliveryError,
+        lsSource,
+      });
+
+      return {
+        mode: 'bound',
+        ticket: updatedTicket,
+        assignment,
+        conversationId: convId,
+        project: reconciled.project,
+        deliveredToConversation,
+        ...(deliveryError ? { deliveryError } : {}),
+        lsSource,
+      };
+    }
+
+    store.insertActivityEvent(convId, reconciled.ticket.projectId, 'dispatch', {
+      mode: 'bound',
+      ticketId: updatedTicket.id,
+    });
     return {
       mode: 'bound',
       ticket: updatedTicket,
       assignment,
-      conversationId: input.conversationId,
-      project: proj,
+      conversationId: convId,
+      project: reconciled.project,
     };
   }
 
@@ -157,7 +330,9 @@ export async function dispatchTicket(
   const title = input.title?.trim();
   const prompt = input.prompt?.trim();
   if (!projectId || !title || !prompt) {
-    throw new Error('创建并派发工单必须提供 projectId、title 与 prompt（或使用 bindTicketId + conversationId 绑定已有对话）');
+    throw new Error(
+      '创建并派发工单必须提供 projectId、title 与 prompt（或使用 bindTicketId + conversationId 绑定已有对话）',
+    );
   }
 
   const project = findProject(projects, projectId);
@@ -189,6 +364,62 @@ export async function dispatchTicket(
   const fullPrompt = isSuperAgentRole
     ? buildSuperAgentDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin)
     : buildWorkerDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin);
+
+  // 分支 B：指定目标已有会话 ID（直接注入指令到该对话并激活工单）
+  const targetConvId = input.targetConversationId?.trim();
+  if (targetConvId) {
+    const reconciled = reconcileTicketProjectForConversation(
+      store,
+      paths,
+      projects,
+      ticket,
+      targetConvId,
+      project,
+    );
+    const assignment = store.upsertAssignmentForConversation({
+      ticketId: reconciled.ticket.id,
+      conversationId: targetConvId,
+      projectId: reconciled.ticket.projectId,
+      status: 'running',
+    });
+    const activeTicket = store.updateTicketStage(
+      reconciled.ticket.id,
+      'working/active',
+      assignment.id,
+    )!;
+
+    const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
+      postSendUserCascadeMessage(endpoint, targetConvId, fullPrompt, fetchFn),
+    );
+    const delivered = Boolean(outcome?.ok);
+    const deliveryError = outcome?.ok
+      ? undefined
+      : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
+    const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
+
+    store.insertActivityEvent(targetConvId, reconciled.ticket.projectId, 'dispatch', {
+      mode: delivered ? 'direct_rpc' : 'bound',
+      ticketId: activeTicket.id,
+      title,
+      deliveredToConversation: delivered,
+      deliveryError,
+      lsSource,
+    });
+
+    return {
+      mode: delivered ? 'direct_rpc' : 'bound',
+      ticket: activeTicket,
+      assignment,
+      conversationId: targetConvId,
+      project: reconciled.project,
+      endpointPath: '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+      deliveredToConversation: delivered,
+      ...(deliveryError ? { deliveryError } : {}),
+      lsSource,
+    };
+  }
+
+  // 分支 C：新建对话并发送初始任务（优先 env，缺失时自动探测 daemon/hub_*.json）
   const requestBody: Record<string, unknown> = {
     ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
     ...(input.environmentId ? { environmentId: input.environmentId } : {}),
@@ -197,102 +428,102 @@ export async function dispatchTicket(
     model: input.model?.trim() || 'flash',
     prompt: [{ text: fullPrompt }],
   };
-
-  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
-  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   const endpointPath = '/product.v1.ConversationService/CreateConversation';
 
-  if (lsAddress && csrfToken) {
-    try {
+  const { ls, outcome } = await runWithLsEndpoint<{ readonly conversationId: string }>(
+    paths,
+    env,
+    fetchFn,
+    async (endpoint) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10_000);
-      const response = await fetchFn(`http://${lsAddress}${endpointPath}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': csrfToken,
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timer));
-
-      if (response.ok) {
-        const json = (await response.json()) as { conversation?: { id?: string } };
-        const conversationId = json.conversation?.id?.trim();
-        if (conversationId) {
-          const assignment = store.createAssignment({
-            ticketId: ticket.id,
-            conversationId,
-            projectId: project.id,
-            status: 'running',
-          });
-          const activeTicket = store.updateTicketStage(ticket.id, 'working/active', assignment.id)!;
-          store.insertActivityEvent(conversationId, project.id, 'dispatch', {
-            mode: 'direct_rpc',
-            ticketId: ticket.id,
-            title,
-          });
+      try {
+        const response = await fetchFn(`http://${endpoint.address}${endpointPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': endpoint.csrfToken,
+          },
+          body: JSON.stringify(requestBody),
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const json = (await response.json()) as { conversation?: { id?: string } };
+          const convId = json.conversation?.id?.trim();
+          if (convId) {
+            return {
+              ok: true,
+              status: response.status,
+              retryable: false,
+              value: { conversationId: convId },
+            };
+          }
           return {
-            mode: 'direct_rpc',
-            ticket: activeTicket,
-            assignment,
-            conversationId,
-            project,
-            endpointPath,
-            requestBody,
+            ok: false,
+            status: response.status,
+            retryable: false,
+            error: 'CreateConversation 未返回有效的 conversation.id',
           };
         }
+        return {
+          ok: false,
+          status: response.status,
+          retryable: response.status === 401 || response.status === 403,
+          error: `ConversationService 返回 HTTP ${response.status}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          retryable: true,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        clearTimeout(timer);
       }
+    },
+  );
 
-      const reason = `ConversationService 返回 HTTP ${response.status}`;
-      const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
-      store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
-        mode: 'shell_fallback',
-        ticketId: ticket.id,
-        reason,
-      });
-      return {
-        mode: 'shell_fallback',
-        ticket,
-        assignment: null,
-        conversationId: null,
-        project,
-        endpointPath,
-        requestBody,
-        pwshSnippet,
-        bashSnippet,
-        fallbackReason: reason,
-      };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
-      store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
-        mode: 'shell_fallback',
-        ticketId: ticket.id,
-        reason,
-      });
-      return {
-        mode: 'shell_fallback',
-        ticket,
-        assignment: null,
-        conversationId: null,
-        project,
-        endpointPath,
-        requestBody,
-        pwshSnippet,
-        bashSnippet,
-        fallbackReason: reason,
-      };
-    }
+  if (outcome?.ok && outcome.value) {
+    const conversationId = outcome.value.conversationId;
+    const assignment = store.upsertAssignmentForConversation({
+      ticketId: ticket.id,
+      conversationId,
+      projectId: project.id,
+      status: 'running',
+    });
+    const activeTicket = store.updateTicketStage(ticket.id, 'working/active', assignment.id)!;
+    const lsSource = ls?.source ?? 'env';
+    store.insertActivityEvent(conversationId, project.id, 'dispatch', {
+      mode: 'direct_rpc',
+      ticketId: ticket.id,
+      title,
+      deliveredToConversation: true,
+      lsSource,
+    });
+    return {
+      mode: 'direct_rpc',
+      ticket: activeTicket,
+      assignment,
+      conversationId,
+      project,
+      endpointPath,
+      requestBody,
+      deliveredToConversation: true,
+      lsSource,
+    };
   }
 
-  const reason = '当前 MCP 子进程未注入 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN，已转为 shell_fallback';
+  const reason =
+    outcome?.error ??
+    '未检测到环境变量或活跃 Antigravity Language Server（daemon/hub_*.json），已转为 shell_fallback';
+  const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
   const { pwshSnippet, bashSnippet } = buildShellFallbacks(requestBody, ticket.id);
   store.insertActivityEvent(ticket.id, project.id, 'dispatch', {
     mode: 'shell_fallback',
     ticketId: ticket.id,
     reason,
+    lsSource,
   });
 
   return {
@@ -306,5 +537,6 @@ export async function dispatchTicket(
     pwshSnippet,
     bashSnippet,
     fallbackReason: reason,
+    lsSource,
   };
 }

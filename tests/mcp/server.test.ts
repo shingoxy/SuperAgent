@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
+import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { APP_RESOURCE_URI, createSuperAgentServer } from '../../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -17,8 +18,10 @@ function createTestFixtureEnv() {
   const projectsDir = path.join(root, 'projects');
   const summariesDbPath = path.join(root, 'conversation_summaries.db');
   const brainDir = path.join(root, 'brain');
+  const daemonDir = path.join(root, 'daemon');
   fs.mkdirSync(projectsDir, { recursive: true });
   fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
 
   fs.writeFileSync(
     path.join(projectsDir, 'proj-1.json'),
@@ -165,10 +168,11 @@ function createTestFixtureEnv() {
     'utf8',
   );
 
-  return { root, dataDir, projectsDir, summariesDbPath, brainDir };
+  return { root, dataDir, projectsDir, summariesDbPath, brainDir, daemonDir };
 }
 
 afterEach(() => {
+  clearLsEndpointCache();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -185,6 +189,7 @@ describe('SuperAgent MCP Server', () => {
       projectsDir: fx.projectsDir,
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
       env: { SUPERAGENT_DEV_HTML: devHtml },
     });
 
@@ -246,6 +251,7 @@ describe('SuperAgent MCP Server', () => {
       projectsDir: fx.projectsDir,
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
       env: {
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
@@ -467,6 +473,7 @@ describe('SuperAgent MCP Server', () => {
       projectsDir: fx.projectsDir,
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
       env: {},
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -506,6 +513,134 @@ describe('SuperAgent MCP Server', () => {
       expect(boundSc.mode).toBe('bound');
       expect(boundSc.ticket.stage).toBe('working/active');
       expect(boundSc.conversationId).toBe('conv-shell-bound-1');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('auto-discovers LS from daemonDir when env is absent and delivers tasks to targetConversationId & bound conversations', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(
+      path.join(fx.daemonDir, 'hub_55555.json'),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: 55555,
+        csrfToken: 'daemon-token',
+        lsVersion: '2.40.0',
+      }),
+    );
+
+    const cascadeRequests: Array<{ url: string; csrf: string; body: Record<string, unknown> }> = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      env: {},
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const csrf = String((init?.headers as Record<string, string> | undefined)?.['x-antigravity-csrf-token'] ?? '');
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+          return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
+        }
+        if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+          return new Response(JSON.stringify({ conversation: { id: 'conv-auto-1' } }), { status: 200 });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          cascadeRequests.push({ url: u, csrf, body });
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) 无 env 时通过 daemon/hub_*.json 自动检测到活跃 LS
+      const live = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const liveSc = live.structuredContent as {
+        runtimeEnv: { hasLsAddress: boolean; hasCsrfToken: boolean };
+      };
+      expect(liveSc.runtimeEnv).toEqual({ hasLsAddress: true, hasCsrfToken: true });
+
+      // 2) 新建会话自动走 daemon_hub 完成 CreateConversation
+      const autoDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '自动发现派单',
+          prompt: '执行巡检',
+        },
+      });
+      const autoSc = autoDispatch.structuredContent as {
+        mode: string;
+        lsSource: string;
+        conversationId: string;
+        deliveredToConversation: boolean;
+      };
+      expect(autoSc.mode).toBe('direct_rpc');
+      expect(autoSc.lsSource).toBe('daemon_hub');
+      expect(autoSc.conversationId).toBe('conv-auto-1');
+      expect(autoSc.deliveredToConversation).toBe(true);
+
+      // 3) targetConversationId 直接通过 SendUserCascadeMessage 注入既有会话
+      const targetDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '直投已有会话',
+          prompt: '继续检查错误并汇报',
+          targetConversationId: 'conv-rpc-1',
+        },
+      });
+      const targetSc = targetDispatch.structuredContent as {
+        mode: string;
+        conversationId: string;
+        deliveredToConversation: boolean;
+        ticket: { id: string; stage: string };
+      };
+      expect(targetSc.mode).toBe('direct_rpc');
+      expect(targetSc.conversationId).toBe('conv-rpc-1');
+      expect(targetSc.deliveredToConversation).toBe(true);
+      expect(targetSc.ticket.stage).toBe('working/active');
+      expect(cascadeRequests[0]?.csrf).toBe('daemon-token');
+      expect(cascadeRequests[0]?.body.cascadeId).toBe('conv-rpc-1');
+      expect(cascadeRequests[0]?.body.blocking).toBe(false);
+
+      // 4) bindTicketId + deliverPrompt=true 自动修正 outside-of-project 归属、复用 assignment 并推送消息
+      const queuedTicket = srv.store.createTicket({
+        projectId: 'outside-of-project',
+        projectName: '未归属项目',
+        title: '待绑定跨项目任务',
+        goal: '绑定到 conv-rpc-1 后立即下发正文',
+        stage: 'working/queued',
+      });
+      const rebound = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          bindTicketId: queuedTicket.id,
+          conversationId: 'conv-rpc-1',
+          deliverPrompt: true,
+        },
+      });
+      const reboundSc = rebound.structuredContent as {
+        mode: string;
+        deliveredToConversation: boolean;
+        ticket: { id: string; projectId: string; projectName: string; stage: string };
+      };
+      expect(reboundSc.mode).toBe('bound');
+      expect(reboundSc.deliveredToConversation).toBe(true);
+      expect(reboundSc.ticket.projectId).toBe('proj-1');
+      expect(reboundSc.ticket.projectName).toBe('DemoProject');
+      expect(reboundSc.ticket.stage).toBe('working/active');
+      expect(cascadeRequests).toHaveLength(2);
+      expect(cascadeRequests[1]?.body.cascadeId).toBe('conv-rpc-1');
     } finally {
       await client.close();
       await srv.close();

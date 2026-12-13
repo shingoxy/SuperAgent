@@ -15,6 +15,7 @@ import {
   searchConversationsFts,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
+import { resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
 import {
   getTranscriptPath,
   isDirectEntryModule,
@@ -207,9 +208,15 @@ export function createSuperAgentServer(
     },
     async (args) => {
       // 仅当调用方显式传入 viewHint 时才透传；否则留空交给前端按宿主能力识别 global vs aux_pane
+      const lsEndpoint = await resolveLanguageServerEndpoint({
+        env,
+        daemonDir: paths.daemonDir,
+        fetchImpl: options.fetchImpl,
+      });
       const live = buildLiveState(store, paths, {
         ...(args.viewHint ? { viewHint: args.viewHint } : {}),
         env,
+        lsEndpoint,
       });
       const text = clampToolText(
         [
@@ -253,7 +260,12 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
-      const live = buildLiveState(store, paths, { viewHint: 'inline', env });
+      const lsEndpoint = await resolveLanguageServerEndpoint({
+        env,
+        daemonDir: paths.daemonDir,
+        fetchImpl: options.fetchImpl,
+      });
+      const live = buildLiveState(store, paths, { viewHint: 'inline', env, lsEndpoint });
       const limit = args.limit ?? 5;
       const filter = args.filter ?? 'all';
       const filteredProjects = live.projects.filter((card) => {
@@ -380,7 +392,15 @@ export function createSuperAgentServer(
           .optional()
           .describe('执行角色：worker（单项目执行）或 superagent（总控统筹拆解）'),
         bindTicketId: z.string().optional().describe('回填模式：已有工单 ID'),
-        conversationId: z.string().optional().describe('回填模式：通过 Shell 创建后的对话 ID'),
+        conversationId: z.string().optional().describe('回填模式：已有对话 ID'),
+        targetConversationId: z
+          .string()
+          .optional()
+          .describe('指定既有对话 ID（创建工单并直接推送指令到该对话执行）'),
+        deliverPrompt: z
+          .boolean()
+          .optional()
+          .describe('回填绑定模式（bindTicketId+conversationId）下是否立即将工单正文推送至该对话'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
@@ -671,10 +691,16 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
+      const lsEndpoint = await resolveLanguageServerEndpoint({
+        env,
+        daemonDir: paths.daemonDir,
+        fetchImpl: options.fetchImpl,
+      });
       const live = buildLiveState(store, paths, {
         viewHint: args.viewHint,
         stallThresholdSec: args.stallThresholdSec,
         env,
+        lsEndpoint,
       });
       return {
         content: [{ type: 'text', text: 'ok' }],

@@ -61,6 +61,7 @@ export interface ResolvedPaths {
   readonly projectsDir: string;
   readonly summariesDbPath: string;
   readonly brainDir: string;
+  readonly daemonDir: string;
 }
 
 export interface ProjectInfo {

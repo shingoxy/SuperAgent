@@ -465,4 +465,48 @@ describe('SQLite WAL ledger & state machine', () => {
     expect(brief.actionItems.map((x) => x.projectName)).toEqual(['DemoOverdue', 'DemoReady']);
     expect(brief.headline).toContain('1 项高优异常/拍板');
   });
+
+  it('upserts assignments per conversation and updates ticket project cleanly', () => {
+    const db = openLedgerDb(makeTempDbPath());
+    try {
+      const t1 = db.createTicket({
+        projectId: 'outside-of-project',
+        projectName: '未归属项目',
+        title: '任务 1',
+        goal: '测试绑定 1',
+      });
+      const t2 = db.createTicket({
+        projectId: 'outside-of-project',
+        projectName: '未归属项目',
+        title: '任务 2',
+        goal: '测试重绑到同一会话',
+      });
+
+      const a1 = db.upsertAssignmentForConversation({
+        ticketId: t1.id,
+        conversationId: 'conv-rebind',
+        projectId: t1.projectId,
+        status: 'running',
+      });
+      expect(a1.ticketId).toBe(t1.id);
+
+      const moved = db.updateTicketProject(t2.id, 'proj-real', 'DemoReal');
+      expect(moved?.projectId).toBe('proj-real');
+      expect(moved?.projectName).toBe('DemoReal');
+
+      // 同一 conversationId 再次绑定新工单时复用记录而非触发 UNIQUE 冲突
+      const a2 = db.upsertAssignmentForConversation({
+        ticketId: t2.id,
+        conversationId: 'conv-rebind',
+        projectId: 'proj-real',
+        status: 'running',
+      });
+      expect(a2.id).toBe(a1.id);
+      expect(a2.ticketId).toBe(t2.id);
+      expect(a2.projectId).toBe('proj-real');
+      expect(db.getTicket(t2.id)?.activeAssignmentId).toBe(a1.id);
+    } finally {
+      db.close();
+    }
+  });
 });
