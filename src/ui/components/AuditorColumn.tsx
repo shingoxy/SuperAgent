@@ -42,14 +42,10 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   onSendMessage,
   onDeepAudit,
 }) => {
-  const trackedCards = cards.filter((c) => c.status !== 'idle' || Boolean(c.latestAudit));
-  const inboxCards = cards.filter(
-    (c) => c.summaryPacket.ready && !c.latestAudit && c.status !== 'idle',
-  );
-  const auditedCards = cards.filter((c) => Boolean(c.latestAudit));
-  const trackingCards = cards.filter(
-    (c) => !c.summaryPacket.ready && !c.latestAudit && c.status !== 'idle',
-  );
+  const trackedCards = cards.filter((c) => c.status !== 'idle');
+  const inboxCards = trackedCards.filter((c) => c.summaryPacket.ready && !c.latestAudit);
+  const auditedCards = trackedCards.filter((c) => Boolean(c.latestAudit));
+  const trackingCards = trackedCards.filter((c) => !c.summaryPacket.ready && !c.latestAudit);
   const topTarget = inboxCards[0] ?? auditedCards[0] ?? trackedCards[0] ?? null;
 
   return (
@@ -145,8 +141,15 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
         {auditedCards.map((card) => {
           const audit = card.latestAudit!;
           const meta = VERDICT_META[audit.verdict];
+          const isManagedReview = Boolean(
+            card.activeTicket &&
+              card.activeTicket.stage !== 'completed' &&
+              card.activeTicket.stage !== 'stopped' &&
+              card.activeTicket.stage !== 'idle' &&
+              card.status === 'review',
+          );
           return (
-            <div key={audit.id} className="audit-item">
+            <div key={`${card.project.id}_${audit.id}`} className="audit-item">
               <button
                 type="button"
                 className="audit-item-btn"
@@ -160,8 +163,18 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
                 </div>
               </button>
-              {onDeepAudit && (
-                <div className="card-actions" style={{ marginTop: 4 }}>
+              <div className="card-actions" style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-compact"
+                  data-testid={`audit-ack-${card.project.id}`}
+                  onClick={() =>
+                    onControl(isManagedReview ? 'approve' : 'ack', card, '审核区已确认完成')
+                  }
+                >
+                  ✓ 已确认
+                </button>
+                {onDeepAudit && (
                   <button
                     type="button"
                     className="btn btn-compact"
@@ -169,8 +182,8 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   >
                     深度复核
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           );
         })}

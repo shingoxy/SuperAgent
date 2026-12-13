@@ -6,9 +6,9 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// 裁剪 zod/v4/locales 中未使用的多国语言包，仅保留 en 与 zh-CN，使单文件 UI 远低于 500 KB 目标
+// 裁剪 zod/v4/locales 中未使用的多国语言包，仅保留 en，使单文件 UI 远低于 500 KB 目标
 function pruneUnusedZodLocales(): Plugin {
-  const keepFiles = new Set(['index.js', 'en.js', 'zh-CN.js']);
+  const keepFiles = new Set(['index.js', 'en.js']);
   return {
     name: 'prune-unused-zod-locales',
     enforce: 'pre',

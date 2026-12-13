@@ -2165,4 +2165,92 @@ describe('SuperAgent Deck UI', () => {
       masterConversationId: 'conv-sa-other',
     });
   });
+
+  it('AuditorColumn hides idle cards, handles shared audit IDs safely, and triggers ack/approve on quick confirm', async () => {
+    const sharedAudit: AuditRecord = {
+      id: 'aud_shared_dup',
+      ticketId: null,
+      conversationId: 'conv-unmg-1',
+      verdict: 'pass_with_pending',
+      evidence: {
+        conversationId: 'conv-unmg-1',
+        fileExists: true,
+        totalSteps: 4,
+        lastStepIndex: 3,
+        commands: [],
+        modifiedFiles: [],
+        errors: [],
+        truncatedStepsCount: 1,
+        lastUserInput: '',
+        lastAssistantReply: '',
+        claimRisks: [],
+        suggestedVerdict: 'pass_with_pending',
+      },
+      notes: '发现 1 条风险提示：存在真机待验项',
+      auditedAt: '2026-12-13T08:48:28Z',
+    };
+
+    const idleWithStaleAudit: ProjectDeckCard = {
+      ...makeCard('p_idle_aud', 'ProjIdleAudit', 'idle', { withAudit: false }),
+      latestAudit: { ...sharedAudit, id: 'aud_idle_only' },
+    };
+    const unmanagedReview: ProjectDeckCard = {
+      ...makeCard('p_unmg', 'ProjUnmg', 'review', { withAudit: false }),
+      activeTicket: null,
+      latestAudit: sharedAudit,
+    };
+    const managedReview: ProjectDeckCard = {
+      ...makeCard('p_mgd', 'ProjMgd', 'review', { withAudit: false }),
+      latestAudit: { ...sharedAudit, conversationId: 'conv-mgd-1' },
+    };
+
+    const state = makeMockState([idleWithStaleAudit, unmanagedReview, managedReview], 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const auditorCol = container.querySelector('[data-testid="auditor-column"]')!;
+    const items = auditorCol.querySelectorAll('.audit-item');
+    expect(items).toHaveLength(2);
+    expect(auditorCol.textContent).not.toContain('ProjIdleAudit');
+    expect(auditorCol.textContent).toContain('ProjUnmg');
+    expect(auditorCol.textContent).toContain('ProjMgd');
+
+    const ackUnmgBtn = auditorCol.querySelector('[data-testid="audit-ack-p_unmg"]') as HTMLButtonElement;
+    expect(ackUnmgBtn.textContent).toContain('已确认');
+    await act(async () => {
+      ackUnmgBtn.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'ack',
+        conversationId: 'conv-unmg-1',
+        note: '审核区已确认完成',
+      }),
+    );
+
+    const ackMgdBtn = auditorCol.querySelector('[data-testid="audit-ack-p_mgd"]') as HTMLButtonElement;
+    await act(async () => {
+      ackMgdBtn.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'approve',
+        ticketId: 'tkt_p_mgd',
+        note: '审核区已确认完成',
+      }),
+    );
+  });
 });

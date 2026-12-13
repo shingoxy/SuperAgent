@@ -2203,13 +2203,57 @@ describe('SuperAgent MCP Server', () => {
           projects: Array<{
             project: { id: string };
             status: string;
+            latestAudit: { id: string; verdict: string } | null;
             turnDigest?: { conversationId: string; acknowledged: boolean } | null;
           }>;
         }
       ).projects.find((p) => p.project.id === 'proj-1');
       expect(beforeProj?.status).toBe('review');
+      expect(beforeProj?.latestAudit?.verdict).toBe('info_only');
       expect(beforeProj?.turnDigest?.conversationId).toBe(unmgConv1);
       expect(beforeProj?.turnDigest?.acknowledged).toBe(false);
+
+      // 模拟跨项目已完结历史工单绑定到同一对话，不得把 audit 克隆复制到未归属项目
+      const closedTicket = srv.store.createTicket({
+        projectId: 'outside-of-project',
+        projectName: '未归属项目',
+        title: '历史已完结工单',
+        goal: '验证跨项目已完结工单不外溢历史审核记录',
+      });
+      const closedAsg = srv.store.upsertAssignmentForConversation({
+        ticketId: closedTicket.id,
+        conversationId: unmgConv1,
+        projectId: 'outside-of-project',
+        status: 'idle',
+      });
+      srv.store.updateTicketStage(closedTicket.id, 'completed', closedAsg.id);
+      srv.store.insertAudit({
+        ticketId: closedTicket.id,
+        conversationId: unmgConv1,
+        verdict: 'pass_with_pending',
+        evidence: {
+          conversationId: unmgConv1,
+          fileExists: true,
+          totalSteps: 2,
+          lastStepIndex: 1,
+          commands: [],
+          modifiedFiles: [],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '请收口当前改动',
+          lastAssistantReply: '已完成修改并推至远端，请确认。',
+          claimRisks: [],
+          suggestedVerdict: 'pass_with_pending',
+        },
+        notes: '已完结工单历史记录',
+      });
+      const dupCheckRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const outsideCheck = (
+        dupCheckRes.structuredContent as {
+          projects: Array<{ project: { id: string }; latestAudit: unknown }>;
+        }
+      ).projects.find((p) => p.project.id === 'outside-of-project');
+      expect(outsideCheck?.latestAudit ?? null).toBeNull();
 
       const resolveRes = await client.callTool({
         name: 'attention_resolve',
@@ -2233,12 +2277,23 @@ describe('SuperAgent MCP Server', () => {
           projects: Array<{
             project: { id: string };
             status: string;
+            latestAudit: unknown;
             turnDigest?: { acknowledged: boolean } | null;
           }>;
         }
       ).projects.find((p) => p.project.id === 'proj-1');
       expect(afterProj?.status).toBe('idle');
       expect(afterProj?.turnDigest?.acknowledged).toBe(true);
+      expect(afterProj?.latestAudit).toBeNull();
+
+      // 验证完整审核历史仍在详情抽屉可查
+      const detailRes = await client.callTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { projectId: 'proj-1', conversationId: unmgConv1 },
+      });
+      expect(
+        (detailRes.structuredContent as { audits: Array<unknown> }).audits.length,
+      ).toBeGreaterThanOrEqual(1);
 
       // 新增第二条无工单已完成对话后，仅传 projectId + decision="ack" 也能清除待确认状态
       const laterIso = new Date(Date.now() - 2_000).toISOString();
@@ -2285,12 +2340,14 @@ describe('SuperAgent MCP Server', () => {
           projects: Array<{
             project: { id: string };
             status: string;
+            latestAudit: unknown;
             turnDigest?: { acknowledged: boolean } | null;
           }>;
         }
       ).projects.find((p) => p.project.id === 'proj-1');
       expect(finalProj?.status).toBe('idle');
       expect(finalProj?.turnDigest?.acknowledged).toBe(true);
+      expect(finalProj?.latestAudit).toBeNull();
     } finally {
       await client.close();
       await srv.close();

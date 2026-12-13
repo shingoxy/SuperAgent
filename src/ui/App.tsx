@@ -309,7 +309,9 @@ export const App: React.FC<AppProps> = ({
       const convId =
         overrideIds?.conversationId ??
         (action === 'ack'
-          ? card?.turnDigest?.conversationId ?? detail?.turnDigest?.conversationId
+          ? card?.turnDigest?.conversationId ??
+            card?.latestAudit?.conversationId ??
+            detail?.turnDigest?.conversationId
           : undefined) ??
         card?.activeConversations[0]?.conversationId ??
         card?.recentConversations[0]?.conversationId ??

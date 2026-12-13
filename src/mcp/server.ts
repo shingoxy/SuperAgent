@@ -1012,6 +1012,20 @@ export function createSuperAgentServer(
             store.resolveAttention(att.id, 'resolved', args.note?.trim() || 'approve');
           }
         }
+        if (action === 'approve' || action === 'stop' || action === 'drop') {
+          const ackConvIds = new Set<string>();
+          if (args.conversationId?.trim()) ackConvIds.add(args.conversationId.trim());
+          for (const asg of store.listAssignmentsByTicket(ticket!.id)) {
+            if (asg.conversationId) ackConvIds.add(asg.conversationId);
+          }
+          for (const cid of ackConvIds) {
+            const conv = getConversationSummary(paths.summariesDbPath, cid);
+            store.setMetaValue(
+              `ack_conv:${cid}`,
+              String(Math.max(Date.now(), conv?.lastModifiedMs ?? 0)),
+            );
+          }
+        }
       }
 
       store.insertActivityEvent(

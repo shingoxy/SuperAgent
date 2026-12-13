@@ -517,8 +517,8 @@ export function buildLiveState(
     }
 
     let status = computeProjectStatus(projTickets, projActive, snapshots);
-    const activeTicket =
-      projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
+    const openTicket = projTickets.find((t) => isOpenStage(t.stage)) ?? null;
+    const activeTicket = openTicket ?? projTickets[0] ?? null;
 
     let pendingAttention: AttentionRecord | null = null;
     for (const t of projTickets) {
@@ -555,9 +555,9 @@ export function buildLiveState(
         : [];
     const latestReport = reports[0] ?? null;
     const latestWorkerReport = reports.find((r) => r.source === 'worker_tool') ?? null;
-    let latestAudit = activeTicket
-      ? (store.listAuditsByTicket(activeTicket.id, 1)[0] ?? null)
-      : targetDigestConv
+    let latestAudit = openTicket
+      ? (store.listAuditsByTicket(openTicket.id, 1)[0] ?? null)
+      : !project.isOutsideProject && targetDigestConv
         ? (store.listAuditsByConversation(targetDigestConv.conversationId, 1)[0] ?? null)
         : null;
 
@@ -646,6 +646,17 @@ export function buildLiveState(
       nowMs - targetDigestConv.lastModifiedMs <= RECENT_TAIL_WINDOW_MS
     ) {
       status = 'review';
+    }
+
+    // 已完成/已确认且当前无打开工单的项目，不再在实时控制面继续挂着陈旧审核红黄标（完整记录仍保留在对照抽屉）
+    const latestAuditMs = latestAudit ? Date.parse(latestAudit.auditedAt) || 0 : 0;
+    if (
+      !openTicket &&
+      latestAudit &&
+      ((status === 'idle' && (!turnDigest || turnDigest.acknowledged)) ||
+        (ackMs > 0 && latestAuditMs > 0 && ackMs >= latestAuditMs))
+    ) {
+      latestAudit = null;
     }
 
     const lastWorkerReportAt = latestWorkerReport?.createdAt ?? null;
