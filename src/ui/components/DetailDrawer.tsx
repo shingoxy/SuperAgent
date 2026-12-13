@@ -9,6 +9,11 @@ export interface DetailDrawerProps {
   readonly onClose: () => void;
   readonly onControl: (action: TicketControlAction, note?: string) => void;
   readonly onMemoryControl?: (params: UiMemoryControlInput) => Promise<void> | void;
+  readonly onQuickReply?: (
+    conversationId: string,
+    text: string,
+    projectId: string,
+  ) => Promise<void>;
 }
 
 export const DetailDrawer: React.FC<DetailDrawerProps> = ({
@@ -17,10 +22,13 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   onClose,
   onControl,
   onMemoryControl,
+  onQuickReply,
 }) => {
   const [memKind, setMemKind] = useState<MemoryKind>('user_note');
   const [memText, setMemText] = useState('');
   const [memBusy, setMemBusy] = useState(false);
+  const [replyText, setReplyText] = useState('');
+  const [replyBusy, setReplyBusy] = useState(false);
 
   if (loading) {
     return (
@@ -51,10 +59,23 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     attentions,
     events,
     summaryPacket,
+    turnDigest,
     memories = [],
     catalogSessions = [],
   } = detail;
   const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
+
+  const handleDrawerQuickReply = async () => {
+    const trimmed = replyText.trim();
+    if (!trimmed || !turnDigest || !onQuickReply || replyBusy) return;
+    setReplyBusy(true);
+    try {
+      await onQuickReply(turnDigest.conversationId, trimmed, project?.id ?? 'outside-of-project');
+      setReplyText('');
+    } finally {
+      setReplyBusy(false);
+    }
+  };
 
   const handleSaveMemory = async () => {
     const trimmed = memText.trim();
@@ -133,6 +154,47 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
             >
               删除测试工单
             </button>
+          </div>
+        )}
+
+        {turnDigest && (
+          <div className="digest-box" style={{ marginTop: 10 }} data-testid="drawer-turn-digest">
+            <div>
+              <strong>生成了什么：</strong>
+              <span>{turnDigest.whatGenerated}</span>
+            </div>
+            {turnDigest.actionNeeded && (
+              <div className="digest-action">
+                <strong>需你确认：</strong>
+                <span>{turnDigest.actionNeeded}</span>
+              </div>
+            )}
+            {onQuickReply && (
+              <div className="digest-reply-row">
+                <input
+                  type="text"
+                  className="composer-input"
+                  placeholder="直接向该会话发送确认或指令..."
+                  value={replyText}
+                  disabled={replyBusy}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleDrawerQuickReply();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary btn-compact"
+                  disabled={replyBusy || !replyText.trim()}
+                  onClick={() => void handleDrawerQuickReply()}
+                >
+                  回复原会话
+                </button>
+              </div>
+            )}
           </div>
         )}
 

@@ -16,7 +16,7 @@ import {
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import { runAutoEvidenceAudit } from '../core/auto-audit.js';
-import { resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
+import { fetchAvailableModels, resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
 import {
@@ -27,11 +27,17 @@ import {
 } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import {
+  loadDeckSettings,
+  migrateLedgerDbIfNeeded,
+  saveDeckSettings,
+} from '../core/settings.js';
+import {
   deriveStageFromControlAction,
   deriveStageFromReportKind,
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
+  MemoryConsentStatus,
   MemoryKind,
   MemoryStatus,
   MemoryVerificationTier,
@@ -143,15 +149,18 @@ export function createSuperAgentServer(
 ): SuperAgentServerInstance {
   const env = options.env ?? process.env;
   const paths = resolvePaths({ ...options, env });
-  const store = openLedgerDb(paths.superagentDbPath);
+  const initialSettings = loadDeckSettings(paths);
+  let store: LedgerStore = openLedgerDb(initialSettings.activeDbPath);
 
-  // 启动即冷启动扫描本机全部项目、顶级会话目录与只读 Codex memories_v2（fail-open 不阻塞启动）
-  try {
-    syncAllLocalMemoriesAndSessions(store, paths);
-  } catch (err) {
-    process.stderr.write(
-      `[superagent-deck] memory startup sync skipped: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
+  // 仅当用户明确同意开启记忆库后，才在启动时执行全机扫描与落库；未授权前尊重隐私且保持轻量启动
+  if (initialSettings.memoryConsent === 'granted') {
+    try {
+      syncAllLocalMemoriesAndSessions(store, paths);
+    } catch (err) {
+      process.stderr.write(
+        `[superagent-deck] memory startup sync skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
   }
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -228,10 +237,14 @@ export function createSuperAgentServer(
         daemonDir: paths.daemonDir,
         fetchImpl: options.fetchImpl,
       });
+      const currentSettings = loadDeckSettings(paths);
+      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
       const live = buildLiveState(store, paths, {
         ...(args.viewHint ? { viewHint: args.viewHint } : {}),
         env,
         lsEndpoint,
+        settings: currentSettings,
+        availableModels,
       });
       const text = clampToolText(
         [
@@ -280,7 +293,15 @@ export function createSuperAgentServer(
         daemonDir: paths.daemonDir,
         fetchImpl: options.fetchImpl,
       });
-      const live = buildLiveState(store, paths, { viewHint: 'inline', env, lsEndpoint });
+      const currentSettings = loadDeckSettings(paths);
+      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
+      const live = buildLiveState(store, paths, {
+        viewHint: 'inline',
+        env,
+        lsEndpoint,
+        settings: currentSettings,
+        availableModels,
+      });
       const limit = args.limit ?? 5;
       const filter = args.filter ?? 'all';
       const filteredProjects = live.projects.filter((card) => {
@@ -426,6 +447,7 @@ export function createSuperAgentServer(
         const result = await dispatchTicket(store, paths, args, {
           env,
           fetchImpl: options.fetchImpl,
+          defaultModels: loadDeckSettings(paths).models,
         });
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(result, null, 2)) }],
@@ -727,11 +749,15 @@ export function createSuperAgentServer(
         daemonDir: paths.daemonDir,
         fetchImpl: options.fetchImpl,
       });
+      const currentSettings = loadDeckSettings(paths);
+      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
       const live = buildLiveState(store, paths, {
         viewHint: args.viewHint,
         stallThresholdSec: args.stallThresholdSec,
         env,
         lsEndpoint,
+        settings: currentSettings,
+        availableModels,
       });
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -782,6 +808,7 @@ export function createSuperAgentServer(
           'unpin',
           'delete',
           'reaudit',
+          'ack',
         ]),
         ticketId: z.string().optional(),
         conversationId: z.string().optional(),
@@ -837,6 +864,30 @@ export function createSuperAgentServer(
         };
       }
 
+      if (action === 'ack') {
+        const convId =
+          args.conversationId?.trim() ||
+          (ticket ? store.listAssignmentsByTicket(ticket.id)[0]?.conversationId : undefined);
+        if (!convId) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'ack 操作必须提供 conversationId 或已绑定对话的 ticketId' }],
+          };
+        }
+        const conv = getConversationSummary(paths.summariesDbPath, convId);
+        const ackTs = Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
+        store.setMetaValue(`ack_conv:${convId}`, String(ackTs));
+        store.insertActivityEvent(convId, conv?.projectId ?? ticket?.projectId ?? null, 'report', {
+          controlAction: 'ack',
+          conversationId: convId,
+          note: args.note ?? null,
+        });
+        return {
+          content: [{ type: 'text', text: 'acknowledged' }],
+          structuredContent: { acknowledged: true, conversationId: convId, ackTs },
+        };
+      }
+
       if (!ticket) {
         return {
           isError: true,
@@ -888,7 +939,11 @@ export function createSuperAgentServer(
         message: z.string().describe('用户消息内容'),
         conversationId: z.string().optional().describe('可选既有对话 ID；省略时新建 SuperAgent 对话'),
         projectId: z.string().optional().describe('可选关联背景项目 ID'),
-        model: z.string().optional().describe('可选模型档位'),
+        model: z.string().optional().describe('可选模型档位或目录 ID'),
+        role: z
+          .enum(['superagent', 'auditor'])
+          .optional()
+          .describe('对话角色：superagent（默认总控）或 auditor（独立深度审核）'),
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -896,10 +951,20 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
+        const currentSettings = loadDeckSettings(paths);
         const result = await sendSuperAgentMessage(store, paths, args, {
           env,
           fetchImpl: options.fetchImpl,
+          defaultModels: currentSettings.models,
         });
+        const targetConvId = args.conversationId?.trim();
+        if (targetConvId && result.delivered) {
+          const conv = getConversationSummary(paths.summariesDbPath, targetConvId);
+          store.setMetaValue(
+            `ack_conv:${targetConvId}`,
+            String(Math.max(Date.now(), conv?.lastModifiedMs ?? 0)),
+          );
+        }
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           structuredContent: result as unknown as Record<string, unknown>,
@@ -1206,9 +1271,120 @@ export function createSuperAgentServer(
     },
   );
 
+  // 18. ui_settings_control — 纯前端记忆授权、存储目录迁移与三角色模型选择设置（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_settings_control',
+    {
+      title: 'Deck 记忆授权与模型配置',
+      description: 'App-only 设置接口：管理记忆扫描授权、自定义存储目录（自动迁库热切换）与三角色模型偏好',
+      inputSchema: {
+        action: z.enum(['get', 'update', 'grant_memory_consent', 'decline_memory_consent']),
+        memoryStorageDir: z.string().nullable().optional().describe('自定义记忆库目录绝对路径，传空字符串还原默认路径'),
+        models: z
+          .object({
+            superagent: z.string().optional(),
+            worker: z.string().optional(),
+            auditor: z.string().optional(),
+          })
+          .optional()
+          .describe('SuperAgent 大脑 / 默认 Worker / 独立 Auditor 模型选择'),
+        includeCodex: z.boolean().optional().describe('授权并开始扫描时是否一并读取 ~/.codex/memories_v2'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const prevSettings = loadDeckSettings(paths);
+        if (args.action === 'get') {
+          const lsEndpoint = await resolveLanguageServerEndpoint({
+            env,
+            daemonDir: paths.daemonDir,
+            fetchImpl: options.fetchImpl,
+          });
+          const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
+          const payload = {
+            settings: prevSettings,
+            availableModels,
+            stats: store.getMemoryStats(),
+          };
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            structuredContent: payload as unknown as Record<string, unknown>,
+          };
+        }
+
+        const consentPatch: {
+          memoryConsent?: MemoryConsentStatus;
+          memoryStorageDir?: string | null;
+          models?: { superagent?: string; worker?: string; auditor?: string };
+        } = {};
+        if (args.action === 'grant_memory_consent') {
+          consentPatch.memoryConsent = 'granted';
+        } else if (args.action === 'decline_memory_consent') {
+          consentPatch.memoryConsent = 'declined';
+        }
+        if (args.memoryStorageDir !== undefined) {
+          consentPatch.memoryStorageDir = args.memoryStorageDir;
+        }
+        if (args.models) {
+          consentPatch.models = args.models;
+        }
+
+        const nextSettings = saveDeckSettings(paths, consentPatch);
+        const migration = migrateLedgerDbIfNeeded(
+          prevSettings.activeDbPath,
+          nextSettings.activeDbPath,
+          () => store.close(),
+        );
+        if (
+          migration.migrated ||
+          path.resolve(prevSettings.activeDbPath).toLowerCase() !==
+            path.resolve(nextSettings.activeDbPath).toLowerCase()
+        ) {
+          store = openLedgerDb(nextSettings.activeDbPath);
+        }
+
+        let syncReport = null;
+        if (args.action === 'grant_memory_consent') {
+          syncReport = syncAllLocalMemoriesAndSessions(store, paths, {
+            includeCodex: args.includeCodex ?? true,
+          });
+        }
+
+        const lsEndpoint = await resolveLanguageServerEndpoint({
+          env,
+          daemonDir: paths.daemonDir,
+          fetchImpl: options.fetchImpl,
+        });
+        const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
+        const payload = {
+          settings: nextSettings,
+          availableModels,
+          migratedDb: migration.migrated,
+          syncReport,
+          stats: store.getMemoryStats(),
+        };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_settings_control 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
   return {
     mcpServer,
-    store,
+    get store() {
+      return store;
+    },
     paths,
     async close(): Promise<void> {
       try {

@@ -7,11 +7,14 @@ import {
 import { z } from 'zod/v4';
 import type {
   DeckLiveState,
+  DeckUserSettings,
   MemoryKind,
   MemoryStats,
   MemorySyncReport,
+  ModelOption,
   ProjectInfo,
   ProjectMemoryRecord,
+  RoleModelSettings,
   TicketControlAction,
   TicketDetailPayload,
   TicketRecord,
@@ -50,6 +53,7 @@ export interface UiSendChatInput {
   readonly conversationId?: string;
   readonly projectId?: string;
   readonly model?: string;
+  readonly role?: 'superagent' | 'auditor';
 }
 
 export interface UiSendChatResult {
@@ -76,6 +80,21 @@ export interface UiMemoryControlResult {
   readonly stats?: MemoryStats;
   readonly memory?: ProjectMemoryRecord;
   readonly report?: MemorySyncReport;
+}
+
+export interface UiSettingsControlInput {
+  readonly action: 'get' | 'update' | 'grant_memory_consent' | 'decline_memory_consent';
+  readonly memoryStorageDir?: string | null;
+  readonly models?: Partial<RoleModelSettings>;
+  readonly includeCodex?: boolean;
+}
+
+export interface UiSettingsControlResult {
+  readonly settings: DeckUserSettings;
+  readonly availableModels?: readonly ModelOption[];
+  readonly migratedDb?: boolean;
+  readonly syncReport?: MemorySyncReport | null;
+  readonly stats?: MemoryStats;
 }
 
 export interface HostCapabilitiesSummary {
@@ -113,6 +132,7 @@ export interface DeckBridge {
   dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult>;
   sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult>;
   controlMemory(params: UiMemoryControlInput): Promise<UiMemoryControlResult>;
+  controlSettings(params: UiSettingsControlInput): Promise<UiSettingsControlResult>;
   sendMessageToAgent(text: string): Promise<boolean>;
   attachContextToAgent(label: string, text: string): Promise<boolean>;
   openWorkspaceFolder(localPath: string): Promise<boolean>;
@@ -282,6 +302,21 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ui_memory_control 操作失败');
       }
       return (res.structuredContent ?? {}) as unknown as UiMemoryControlResult;
+    },
+
+    async controlSettings(params: UiSettingsControlInput): Promise<UiSettingsControlResult> {
+      const res = await app.callServerTool({
+        name: 'ui_settings_control',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_settings_control 操作失败');
+      }
+      return res.structuredContent as unknown as UiSettingsControlResult;
     },
 
     async sendMessageToAgent(text: string): Promise<boolean> {

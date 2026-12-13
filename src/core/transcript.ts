@@ -572,8 +572,79 @@ function isCommandTool(name: string): boolean {
 
 const STRONG_CLAIM_RE =
   /(已完成|已通过|全部通过|测试通过|验证通过|已修复|全部完成|构建通过|all tests pass|tests passed|verified|completed|passed all)/i;
+const CODE_CLAIM_RE =
+  /(全部通过|测试通过|验证通过|构建通过|已修复|all tests pass|tests passed|passed all|verified)/i;
 const PENDING_EXTERNAL_RE =
   /(待(?:.{0,12}?(?:实机|真机|硬件|验收|测试|验证|目视))|真机未测|实机未验|需要真机|手动验证|人工目视|GPU|hardware|on-device|pending external|manual verification)/i;
+const ACTION_LINE_RE =
+  /([？?]|拍板|待.{0,6}确认|请.{0,6}选择|你更倾向|选项\s*[123ABC]|方案\s*[123ABC]|是否需要|请回复|下一步.{0,8}确认)/;
+
+function cleanMarkdownLine(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^#+\s*/, '')
+    .replace(/^[-*•]\s+/, '')
+    .replace(/[*`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// 从对话末轮文本轻量提炼「生成了什么」与「需要你做什么/拍板的问题」，免去逐条点进原对话
+export function extractTurnDigestFromReply(
+  reply: string,
+  opts: {
+    readonly title?: string;
+    readonly modifiedFiles?: readonly string[];
+    readonly commands?: readonly CommandEvidence[];
+    readonly errors?: readonly ErrorEvidence[];
+  } = {},
+): {
+  readonly whatGenerated: string;
+  readonly actionNeeded: string;
+  readonly needsUserAction: boolean;
+} {
+  const lines = reply
+    .split(/\r?\n/)
+    .map(cleanMarkdownLine)
+    .filter((l) => l.length >= 4 && !/^[-=_*]{3,}$/.test(l));
+
+  const actionLines: string[] = [];
+  const summaryLines: string[] = [];
+  for (const line of lines) {
+    if (ACTION_LINE_RE.test(line)) {
+      if (actionLines.length < 3 && !actionLines.includes(line)) {
+        actionLines.push(line);
+      }
+    } else if (summaryLines.length < 3 && !summaryLines.includes(line)) {
+      summaryLines.push(line);
+    }
+  }
+
+  const modCount = opts.modifiedFiles?.length ?? 0;
+  const cmdCount = opts.commands?.length ?? 0;
+  const errCount = opts.errors?.length ?? 0;
+  const prefixParts: string[] = [];
+  if (modCount > 0) prefixParts.push(`修改 ${modCount} 文件`);
+  if (cmdCount > 0) prefixParts.push(`执行 ${cmdCount} 命令`);
+  const prefix = prefixParts.length > 0 ? `${prefixParts.join(' · ')} · ` : '';
+
+  const coreText = (summaryLines.join('；') || lines[0] || opts.title || '本轮已完成响应').slice(
+    0,
+    170,
+  );
+  const whatGenerated = `${prefix}${coreText}`.slice(0, 200);
+
+  let actionNeeded = actionLines.join('；').slice(0, 200);
+  if (!actionNeeded && errCount > 0) {
+    actionNeeded = `检测到 ${errCount} 处执行报错，需要你查看并决定下一步处理`;
+  }
+
+  return {
+    whatGenerated,
+    actionNeeded,
+    needsUserAction: Boolean(actionNeeded || errCount > 0),
+  };
+}
 
 // 从完整 transcript.jsonl 抽取客观证据（命令、退出码、文件修改、报错与口头宣称风险）
 export function extractAuditEvidence(
@@ -703,8 +774,14 @@ export function extractAuditEvidence(
   const claimRisks: string[] = [];
   const hasStrongClaim = STRONG_CLAIM_RE.test(lastAssistantReply);
   const lastCmd = commands[commands.length - 1];
+  const isReadOnlyAdvisory =
+    modifiedSet.size === 0 &&
+    commands.length === 0 &&
+    errors.length === 0 &&
+    lastAssistantReply.trim().length > 0 &&
+    !CODE_CLAIM_RE.test(lastAssistantReply);
 
-  if (hasStrongClaim && commands.length === 0) {
+  if (!isReadOnlyAdvisory && hasStrongClaim && commands.length === 0) {
     claimRisks.push(
       modifiedSet.size > 0
         ? '对话存在文件修改且口头宣称完成/通过，但轨迹中未发现任何命令或测试执行记录'
@@ -731,6 +808,8 @@ export function extractAuditEvidence(
   let suggestedVerdict: AuditVerdict;
   if (steps.length === 0) {
     suggestedVerdict = 'incomplete';
+  } else if (isReadOnlyAdvisory) {
+    suggestedVerdict = 'info_only';
   } else if (hasStrongClaim && ((lastCmd && lastCmd.isError) || modifiedAfterLastCmd)) {
     suggestedVerdict = 'contradiction';
   } else if (hasStrongClaim && commands.length === 0) {
@@ -761,7 +840,7 @@ export function extractAuditEvidence(
     errors: errors.slice(-20),
     truncatedStepsCount,
     lastUserInput: lastUserInput.slice(0, 400),
-    lastAssistantReply: lastAssistantReply.slice(0, 800),
+    lastAssistantReply: lastAssistantReply.slice(0, 1600),
     claimRisks,
     suggestedVerdict,
   };

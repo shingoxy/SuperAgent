@@ -30,6 +30,8 @@ import type {
   UiMemoryControlResult,
   UiSendChatInput,
   UiSendChatResult,
+  UiSettingsControlInput,
+  UiSettingsControlResult,
 } from '../../src/ui/bridge';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -255,6 +257,20 @@ function makeMockState(cards: ProjectDeckCard[], viewHint?: DeckSurface): DeckLi
       codexRolloutsCount: 1,
       lastSyncAt: '2026-12-13T02:05:00Z',
     },
+    settings: {
+      memoryConsent: 'granted',
+      memoryConsentAt: '2026-12-13T02:00:00Z',
+      memoryStorageDir: null,
+      activeDbPath: 'C:\\mock\\plugin_data\\superagent.db',
+      defaultDbPath: 'C:\\mock\\plugin_data\\superagent.db',
+      models: { superagent: 'pro', worker: 'flash', auditor: 'pro' },
+    },
+    availableModels: [
+      { id: 'pro', label: 'Pro 旗舰推理 (pro)', tier: 'alias', remainingPct: null },
+      { id: 'flash', label: 'Flash 快速均衡 (flash)', tier: 'alias', remainingPct: null },
+      { id: 'flash_lite', label: 'Flash Lite 轻量 (flash_lite)', tier: 'alias', remainingPct: null },
+      { id: 'MODEL_PLACEHOLDER_M532', label: 'Gemini 4 Neon (High)', tier: 'catalog', remainingPct: 33 },
+    ],
     attentionQueue: cards.flatMap((c) => (c.pendingAttention ? [c.pendingAttention] : [])),
     projects: cards,
     recentEvents: [],
@@ -296,6 +312,27 @@ function createMockBridge(opts: {
         codexRolloutsCount: 1,
         lastSyncAt: '2026-12-13T02:06:00Z',
       },
+    }),
+  );
+  const controlSettings = vi.fn(
+    async (params: UiSettingsControlInput): Promise<UiSettingsControlResult> => ({
+      settings: {
+        memoryConsent: params.action === 'grant_memory_consent' ? 'granted' : 'granted',
+        memoryConsentAt: '2026-12-13T02:06:00Z',
+        memoryStorageDir: params.memoryStorageDir ?? null,
+        activeDbPath: params.memoryStorageDir
+          ? `${params.memoryStorageDir}\\superagent.db`
+          : 'C:\\mock\\plugin_data\\superagent.db',
+        defaultDbPath: 'C:\\mock\\plugin_data\\superagent.db',
+        models: {
+          superagent: params.models?.superagent ?? 'pro',
+          worker: params.models?.worker ?? 'flash',
+          auditor: params.models?.auditor ?? 'pro',
+        },
+      },
+      availableModels: opts.state.availableModels,
+      migratedDb: Boolean(params.memoryStorageDir),
+      stats: opts.state.memoryStats,
     }),
   );
   const sendSuperAgentMessage = vi.fn(
@@ -433,6 +470,7 @@ function createMockBridge(opts: {
     dispatchTicket,
     sendSuperAgentMessage,
     controlMemory,
+    controlSettings,
     sendMessageToAgent,
     attachContextToAgent,
     openWorkspaceFolder: async () => true,
@@ -446,6 +484,7 @@ function createMockBridge(opts: {
     dispatchTicket,
     sendSuperAgentMessage,
     controlMemory,
+    controlSettings,
     getTicketDetail,
   };
 }
@@ -1215,6 +1254,139 @@ describe('SuperAgent Deck UI', () => {
     // 独立审核列中的已出裁决也显示本机时区时间
     expect(container.querySelector('[data-testid="auditor-column"]')?.textContent).toContain(
       toExpectedLocal(isoAudit),
+    );
+  });
+
+  it('prompts for first-open memory consent & custom dir, configures 3 role models, and renders in-place card quick reply', async () => {
+    const finishedCard: ProjectDeckCard = {
+      ...makeCard('p_plan', 'ProjPlan', 'review', { withAudit: false }),
+      activeTicket: null,
+      latestAudit: {
+        id: 'aud_plan_1',
+        ticketId: null,
+        conversationId: 'conv-plan-ui',
+        verdict: 'info_only',
+        evidence: {
+          conversationId: 'conv-plan-ui',
+          fileExists: true,
+          totalSteps: 8,
+          lastStepIndex: 7,
+          commands: [],
+          modifiedFiles: [],
+          errors: [],
+          truncatedStepsCount: 0,
+          lastUserInput: '制定 Phase 2 计划',
+          lastAssistantReply: '已产出方案。请确认选方案 1 还是方案 2？',
+          claimRisks: [],
+          suggestedVerdict: 'info_only',
+        },
+        notes: '[自动对拍·普通会话] 只读方案/调研产出（0 文件改动），含待你确认/拍板项',
+        auditedAt: '2026-12-13T04:40:00Z',
+      },
+      turnDigest: {
+        conversationId: 'conv-plan-ui',
+        title: '制定 Phase 2 计划',
+        whatGenerated: '已产出 Phase 2 三套草案对比',
+        actionNeeded: '请确认选方案 1 还是方案 2？',
+        needsUserAction: true,
+        modifiedFilesCount: 0,
+        commandsCount: 0,
+        finishedAt: '2026-12-13T04:40:00Z',
+        acknowledged: false,
+      },
+    };
+
+    const baseState = makeMockState([finishedCard], 'global');
+    const state: DeckLiveState = {
+      ...baseState,
+      settings: {
+        ...baseState.settings!,
+        memoryConsent: 'pending',
+      },
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    // 1) 首次进入出现授权与存储目录引导条
+    expect(container.querySelector('[data-testid="memory-consent-banner"]')).not.toBeNull();
+    const consentDirInput = container.querySelector('[data-testid="consent-storage-dir-input"]') as HTMLInputElement;
+    const consentGrantBtn = container.querySelector('[data-testid="consent-grant-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(consentDirInput, 'D:\\SuperAgentMemory');
+    });
+    await act(async () => {
+      consentGrantBtn.click();
+    });
+    expect(mock.controlSettings).toHaveBeenCalledWith({
+      action: 'grant_memory_consent',
+      memoryStorageDir: 'D:\\SuperAgentMemory',
+      includeCodex: true,
+    });
+
+    // 2) 打开设置弹窗修改三角色默认模型与存储目录
+    const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      openSettingsBtn.click();
+    });
+    expect(container.querySelector('[data-testid="settings-panel"]')).not.toBeNull();
+    const workerSelect = container.querySelector('[data-testid="model-select-worker"]') as HTMLSelectElement;
+    const auditorSelect = container.querySelector('[data-testid="model-select-auditor"]') as HTMLSelectElement;
+    const saveSettingsBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(workerSelect, 'flash_lite');
+      setNativeValue(auditorSelect, 'MODEL_PLACEHOLDER_M532');
+    });
+    await act(async () => {
+      saveSettingsBtn.click();
+    });
+    expect(mock.controlSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'update',
+        models: { superagent: 'pro', worker: 'flash_lite', auditor: 'MODEL_PLACEHOLDER_M532' },
+      }),
+    );
+
+    // 3) 卡片内直接展示「生成了什么 / 需你确认」并支持原地回复原会话与已阅确认
+    expect(container.querySelector('[data-testid="turn-digest-box"]')?.textContent).toContain(
+      '已产出 Phase 2 三套草案对比',
+    );
+    const quickInput = container.querySelector('[data-testid="quick-reply-input"]') as HTMLInputElement;
+    const quickSendBtn = container.querySelector('[data-testid="quick-reply-send-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(quickInput, '我选方案 1，请直接展开细节');
+    });
+    await act(async () => {
+      quickSendBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith({
+      conversationId: 'conv-plan-ui',
+      projectId: 'p_plan',
+      message: '我选方案 1，请直接展开细节',
+    });
+
+    const ackBtn = container.querySelector('[data-testid="ack-turn-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      ackBtn.click();
+    });
+    expect(mock.controlTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'ack',
+        conversationId: 'conv-plan-ui',
+      }),
     );
   });
 });

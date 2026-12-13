@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type {
   AuditVerdict,
   PipelineStepState,
@@ -17,6 +17,11 @@ export interface ProjectCardProps {
   readonly compact?: boolean;
   readonly branchColor?: string;
   readonly onQuickAssign?: (projectId: string) => void;
+  readonly onQuickReply?: (
+    conversationId: string,
+    text: string,
+    projectId: string,
+  ) => Promise<void>;
   readonly onSelect: (card: ProjectDeckCard) => void;
   readonly onControl: (
     action: TicketControlAction,
@@ -52,6 +57,7 @@ const STATUS_LABELS: Readonly<Record<ProjectStatus, string>> = {
 const VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
   pass_offline: '离线验证 ✓',
   pass_with_pending: '真机待验 ⚠',
+  info_only: '方案/调研 ✓',
   incomplete: '待补证',
   contradiction: '证据矛盾 !',
   failed: '验证失败 ✕',
@@ -232,12 +238,16 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   compact = false,
   branchColor,
   onQuickAssign,
+  onQuickReply,
   onSelect,
   onControl,
   onSendMessage,
   onAttachContext,
   onOpenWorkspace,
 }) => {
+  const [replyText, setReplyText] = useState('');
+  const [replyBusy, setReplyBusy] = useState(false);
+
   const {
     project,
     status,
@@ -247,10 +257,23 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
     pipelineSteps,
     attentionAssessment,
     summaryPacket,
+    turnDigest,
     heartbeatOverdue,
     secondsSinceWorkerReport,
     progressPct,
   } = card;
+
+  const submitQuickReply = async () => {
+    const trimmed = replyText.trim();
+    if (!trimmed || !turnDigest || !onQuickReply || replyBusy) return;
+    setReplyBusy(true);
+    try {
+      await onQuickReply(turnDigest.conversationId, trimmed, project.id);
+      setReplyText('');
+    } finally {
+      setReplyBusy(false);
+    }
+  };
 
   const primaryConv = card.activeConversations[0] ?? card.recentConversations[0] ?? null;
   const fxClass = `fx-${status}`;
@@ -420,6 +443,58 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                           拍板：{opt}
                         </button>
                       ))}
+                    </div>
+                  )}
+
+                  {turnDigest && !turnDigest.acknowledged && (
+                    <div className="digest-box" data-testid="turn-digest-box">
+                      <div>
+                        <strong>生成了什么：</strong>
+                        <span>{turnDigest.whatGenerated}</span>
+                      </div>
+                      {turnDigest.actionNeeded && (
+                        <div className="digest-action">
+                          <strong>需你确认：</strong>
+                          <span>{turnDigest.actionNeeded}</span>
+                        </div>
+                      )}
+                      {onQuickReply && (
+                        <div className="digest-reply-row">
+                          <input
+                            type="text"
+                            className="composer-input"
+                            data-testid="quick-reply-input"
+                            placeholder="直接在此回复该会话（免切原窗口）..."
+                            value={replyText}
+                            disabled={replyBusy}
+                            onChange={(e) => setReplyText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void submitQuickReply();
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-compact"
+                            data-testid="quick-reply-send-btn"
+                            disabled={replyBusy || !replyText.trim()}
+                            onClick={() => void submitQuickReply()}
+                          >
+                            回复原会话
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            data-testid="ack-turn-btn"
+                            disabled={replyBusy}
+                            onClick={() => onControl('ack', card, '看板已阅确认')}
+                          >
+                            已阅确认
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 

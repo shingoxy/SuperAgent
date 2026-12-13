@@ -3,7 +3,11 @@ import {
   listConversationSummaries,
 } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
-import { runAutoEvidenceAudit, shouldAutoAuditReadyTicket } from '../core/auto-audit.js';
+import {
+  runAutoEvidenceAudit,
+  shouldAutoAuditFinishedConversation,
+  shouldAutoAuditReadyTicket,
+} from '../core/auto-audit.js';
 import type { ResolvedLsEndpoint } from '../core/ls-discovery.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
@@ -20,6 +24,7 @@ import {
 import {
   extractAuditEvidence,
   extractLiveActionSnapshot,
+  extractTurnDigestFromReply,
   readTranscriptIncremental,
 } from '../core/transcript.js';
 import type {
@@ -29,12 +34,15 @@ import type {
   AuditRecord,
   ConversationSummary,
   DeckLiveState,
+  DeckUserSettings,
   LiveActionSnapshot,
+  ModelOption,
   ProjectDeckCard,
   ProjectInfo,
   ResolvedPaths,
   TicketDetailPayload,
   TicketRecord,
+  TurnDigest,
 } from '../core/types.js';
 
 export interface LiveStateOptions {
@@ -43,6 +51,8 @@ export interface LiveStateOptions {
   readonly nowMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly lsEndpoint?: ResolvedLsEndpoint | null;
+  readonly settings?: DeckUserSettings;
+  readonly availableModels?: readonly ModelOption[];
 }
 
 export interface TicketDetailQuery {
@@ -236,7 +246,7 @@ export function buildLiveState(
       }
     }
 
-    const status = computeProjectStatus(projTickets, projActive, snapshots);
+    let status = computeProjectStatus(projTickets, projActive, snapshots);
     const activeTicket =
       projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
 
@@ -249,27 +259,104 @@ export function buildLiveState(
       }
     }
 
+    const primaryConversation = projActive[0] ?? projRecent[0] ?? null;
+    const finishedCandidate =
+      !project.isSystem && !project.isOutsideProject
+        ? (projRecent.find(
+            (c) =>
+              !c.notFullyIdle &&
+              c.status !== 'CASCADE_RUN_STATUS_RUNNING' &&
+              c.stepCount >= 2 &&
+              nowMs - c.lastModifiedMs <= RECENT_TAIL_WINDOW_MS &&
+              c.lastModifiedMs >
+                (Number(store.getMetaValue(`ack_conv:${c.conversationId}`) ?? 0) || 0),
+          ) ?? null)
+        : null;
+    const targetDigestConv = finishedCandidate ?? primaryConversation;
+    const primarySnapshot = snapshots[0] ?? null;
+    const ackMs = targetDigestConv
+      ? Number(store.getMetaValue(`ack_conv:${targetDigestConv.conversationId}`) ?? 0) || 0
+      : 0;
+
     const reports = activeTicket
       ? store.listReportsByTicket(activeTicket.id, 30)
-      : projRecent[0]
-        ? store.listReportsByConversation(projRecent[0].conversationId, 10)
+      : targetDigestConv
+        ? store.listReportsByConversation(targetDigestConv.conversationId, 10)
         : [];
     const latestReport = reports[0] ?? null;
     const latestWorkerReport = reports.find((r) => r.source === 'worker_tool') ?? null;
     let latestAudit = activeTicket
       ? (store.listAuditsByTicket(activeTicket.id, 1)[0] ?? null)
-      : projRecent[0]
-        ? (store.listAuditsByConversation(projRecent[0].conversationId, 1)[0] ?? null)
+      : targetDigestConv
+        ? (store.listAuditsByConversation(targetDigestConv.conversationId, 1)[0] ?? null)
         : null;
 
-    if (shouldAutoAuditReadyTicket(activeTicket, latestReport, latestAudit)) {
+    if (activeTicket && shouldAutoAuditReadyTicket(activeTicket, latestReport, latestAudit)) {
       latestAudit = runAutoEvidenceAudit(store, paths, {
-        ticketId: activeTicket!.id,
-        projectId: activeTicket!.projectId,
+        ticketId: activeTicket.id,
+        projectId: activeTicket.projectId,
         conversationId: latestReport!.conversationId,
         trigger: latestReport!.source === 'stop_hook' ? 'stop_hook_ready' : 'worker_ready',
         pendingExternal: latestReport!.pendingExternal,
       }).audit;
+    } else if (
+      (!activeTicket || !isOpenStage(activeTicket.stage)) &&
+      !project.isSystem &&
+      !project.isOutsideProject &&
+      shouldAutoAuditFinishedConversation(targetDigestConv, latestAudit, ackMs, nowMs)
+    ) {
+      latestAudit = runAutoEvidenceAudit(store, paths, {
+        ticketId: null,
+        projectId: project.id,
+        conversationId: targetDigestConv!.conversationId,
+        trigger: 'conv_turn_finished',
+      }).audit;
+    }
+
+    let turnDigest: TurnDigest | null = null;
+    if (targetDigestConv && !project.isSystem && !project.isOutsideProject) {
+      const isRecentFinished =
+        !targetDigestConv.notFullyIdle &&
+        nowMs - targetDigestConv.lastModifiedMs <= RECENT_TAIL_WINDOW_MS;
+      const hasMatchingAudit =
+        latestAudit !== null && latestAudit.conversationId === targetDigestConv.conversationId;
+      if (isRecentFinished || hasMatchingAudit) {
+        const replySource = hasMatchingAudit ? latestAudit!.evidence.lastAssistantReply : '';
+        if (replySource || latestReport?.summary) {
+          const parsed = extractTurnDigestFromReply(
+            replySource || latestReport?.summary || targetDigestConv.preview || targetDigestConv.title,
+            hasMatchingAudit
+              ? {
+                  title: targetDigestConv.title,
+                  modifiedFiles: latestAudit!.evidence.modifiedFiles,
+                  commands: latestAudit!.evidence.commands,
+                  errors: latestAudit!.evidence.errors,
+                }
+              : { title: targetDigestConv.title },
+          );
+          turnDigest = {
+            conversationId: targetDigestConv.conversationId,
+            title: targetDigestConv.title || '未命名会话',
+            whatGenerated: parsed.whatGenerated,
+            actionNeeded: parsed.actionNeeded,
+            needsUserAction: parsed.needsUserAction,
+            modifiedFilesCount: hasMatchingAudit ? latestAudit!.evidence.modifiedFiles.length : 0,
+            commandsCount: hasMatchingAudit ? latestAudit!.evidence.commands.length : 0,
+            finishedAt: targetDigestConv.lastModifiedTime,
+            acknowledged: ackMs >= targetDigestConv.lastModifiedMs,
+          };
+        }
+      }
+    }
+
+    if (
+      status === 'idle' &&
+      turnDigest &&
+      !turnDigest.acknowledged &&
+      targetDigestConv &&
+      nowMs - targetDigestConv.lastModifiedMs <= RECENT_TAIL_WINDOW_MS
+    ) {
+      status = 'review';
     }
 
     const lastWorkerReportAt = latestWorkerReport?.createdAt ?? null;
@@ -291,9 +378,6 @@ export function buildLiveState(
         : activeTicket?.stage === 'completed'
           ? 100
           : null;
-
-    const primaryConversation = projActive[0] ?? projRecent[0] ?? null;
-    const primarySnapshot = snapshots[0] ?? null;
 
     const summaryPacket = evaluateSummaryPacket({
       ticket: activeTicket,
@@ -317,6 +401,7 @@ export function buildLiveState(
       liveSnapshot: primarySnapshot,
       heartbeatOverdue,
       secondsSinceWorkerReport,
+      turnDigest,
     });
 
     const activityTimes = [
@@ -344,6 +429,7 @@ export function buildLiveState(
       summaryPacket,
       pipelineSteps,
       attentionAssessment,
+      turnDigest,
       lastWorkerReportAt,
       secondsSinceWorkerReport,
       heartbeatOverdue,
@@ -388,6 +474,8 @@ export function buildLiveState(
     kpis,
     superAgentBrief,
     memoryStats: store.getMemoryStats(),
+    ...(opts.settings ? { settings: opts.settings } : {}),
+    ...(opts.availableModels ? { availableModels: opts.availableModels } : {}),
     attentionQueue: pendingAttentions,
     projects: cards,
     recentEvents: store.listActivityEvents({ limit: 30 }),
@@ -510,6 +598,33 @@ export function buildTicketDetail(
     ? store.listSessionCatalog({ projectId: memoryProjectId, limit: 15 })
     : [];
 
+  const turnDigest: TurnDigest | null =
+    primaryConvId && evidence && (evidence.lastAssistantReply || reports[0]?.summary)
+      ? (() => {
+          const parsed = extractTurnDigestFromReply(
+            evidence.lastAssistantReply || reports[0]?.summary || convSummary?.preview || '',
+            {
+              title: convSummary?.title,
+              modifiedFiles: evidence.modifiedFiles,
+              commands: evidence.commands,
+              errors: evidence.errors,
+            },
+          );
+          const ackMs = Number(store.getMetaValue(`ack_conv:${primaryConvId}`) ?? 0) || 0;
+          return {
+            conversationId: primaryConvId,
+            title: convSummary?.title || ticket?.title || '对话详情',
+            whatGenerated: parsed.whatGenerated,
+            actionNeeded: parsed.actionNeeded,
+            needsUserAction: parsed.needsUserAction,
+            modifiedFilesCount: evidence.modifiedFiles.length,
+            commandsCount: evidence.commands.length,
+            finishedAt: convSummary?.lastModifiedTime ?? new Date(nowMs).toISOString(),
+            acknowledged: Boolean(convSummary && ackMs >= convSummary.lastModifiedMs),
+          };
+        })()
+      : null;
+
   return {
     ticket,
     project,
@@ -522,6 +637,7 @@ export function buildTicketDetail(
     evidence,
     conversations,
     summaryPacket,
+    turnDigest,
     memories,
     catalogSessions,
   };

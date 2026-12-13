@@ -1,5 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ModelOption } from './types.js';
+
+export const DEFAULT_MODEL_OPTIONS: readonly ModelOption[] = [
+  { id: 'pro', label: 'Pro 旗舰推理 (pro)', tier: 'alias', remainingPct: null },
+  { id: 'flash', label: 'Flash 快速均衡 (flash)', tier: 'alias', remainingPct: null },
+  { id: 'flash_lite', label: 'Flash Lite 轻量极速 (flash_lite)', tier: 'alias', remainingPct: null },
+];
 
 export interface ResolvedLsEndpoint {
   readonly address: string;
@@ -31,14 +38,20 @@ interface HubMetadata {
 }
 
 const CACHE_TTL_MS = 30_000;
+const MODEL_CACHE_TTL_MS = 60_000;
 const MAX_HUB_CANDIDATES = 15;
 const HUB_FILE_PATTERN = /^hub_\d+\.json$/;
 
 const endpointCache = new Map<string, CachedEndpoint>();
+const modelCatalogCache = new Map<
+  string,
+  { readonly options: readonly ModelOption[]; readonly expiresAt: number }
+>();
 
-// 清除进程内 Language Server 端点缓存（测试或热重载时使用）
+// 清除进程内 Language Server 端点与模型目录缓存（测试或热重载时使用）
 export function clearLsEndpointCache(): void {
   endpointCache.clear();
+  modelCatalogCache.clear();
 }
 
 // 检查进程 PID 是否存活；Windows/POSIX 下无权限发信号（EPERM）同样视为存活
@@ -179,4 +192,82 @@ export async function resolveLanguageServerEndpoint(
 
   endpointCache.delete(daemonDir);
   return null;
+}
+
+// 探测当前 Antigravity 可用模型列表（带 60s 缓存，失败时安全降级到三档默认别名）
+export async function fetchAvailableModels(
+  ls: ResolvedLsEndpoint | null,
+  fetchImpl: typeof fetch = fetch,
+): Promise<readonly ModelOption[]> {
+  if (!ls) return DEFAULT_MODEL_OPTIONS;
+
+  const cached = modelCatalogCache.get(ls.address);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.options;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  try {
+    const res = await fetchImpl(
+      `http://${ls.address}/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': ls.csrfToken,
+        },
+        body: '{}',
+        signal: controller.signal,
+      },
+    );
+    if (!res.ok) {
+      return DEFAULT_MODEL_OPTIONS;
+    }
+    const raw = (await res.json()) as { clientModelConfigs?: unknown[] };
+    const configs = Array.isArray(raw.clientModelConfigs) ? raw.clientModelConfigs : [];
+
+    const options: ModelOption[] = [...DEFAULT_MODEL_OPTIONS];
+    const seen = new Set(options.map((o) => o.id));
+
+    for (const item of configs) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as {
+        label?: unknown;
+        modelOrAlias?: { model?: unknown; alias?: unknown };
+        quotaInfo?: { remainingFraction?: unknown };
+      };
+      const rawModel =
+        typeof obj.modelOrAlias?.model === 'string' && obj.modelOrAlias.model.trim()
+          ? obj.modelOrAlias.model.trim()
+          : typeof obj.modelOrAlias?.alias === 'string'
+            ? obj.modelOrAlias.alias.trim()
+            : '';
+      if (!rawModel || seen.has(rawModel)) continue;
+      seen.add(rawModel);
+
+      const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : rawModel;
+      const frac =
+        typeof obj.quotaInfo?.remainingFraction === 'number'
+          ? Math.round(obj.quotaInfo.remainingFraction * 100)
+          : null;
+      options.push({
+        id: rawModel,
+        label,
+        tier: 'catalog',
+        remainingPct: frac,
+      });
+    }
+
+    modelCatalogCache.set(ls.address, {
+      options,
+      expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+    });
+    return options;
+  } catch {
+    return DEFAULT_MODEL_OPTIONS;
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -10,6 +10,7 @@ import type {
   AssignmentRecord,
   ProjectInfo,
   ResolvedPaths,
+  RoleModelSettings,
   TicketRecord,
 } from '../core/types.js';
 
@@ -233,6 +234,7 @@ export async function dispatchTicket(
   opts: {
     readonly env?: NodeJS.ProcessEnv;
     readonly fetchImpl?: typeof fetch;
+    readonly defaultModels?: RoleModelSettings;
   } = {},
 ): Promise<TicketDispatchResult> {
   const env = opts.env ?? process.env;
@@ -427,12 +429,16 @@ export async function dispatchTicket(
   }
 
   // 分支 C：新建对话并发送初始任务（优先 env，缺失时自动探测 daemon/hub_*.json）
+  const selectedModel =
+    input.model?.trim() ||
+    (isSuperAgentRole ? opts.defaultModels?.superagent : opts.defaultModels?.worker) ||
+    (isSuperAgentRole ? 'pro' : 'flash');
   const requestBody: Record<string, unknown> = {
     ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
     ...(input.environmentId ? { environmentId: input.environmentId } : {}),
     title,
     tags,
-    model: input.model?.trim() || 'flash',
+    model: selectedModel,
     prompt: [{ text: fullPrompt }],
   };
   const endpointPath = '/product.v1.ConversationService/CreateConversation';
@@ -553,6 +559,7 @@ export interface SendSuperAgentMessageInput {
   readonly conversationId?: string;
   readonly projectId?: string;
   readonly model?: string;
+  readonly role?: 'superagent' | 'auditor';
 }
 
 export interface SendSuperAgentMessageResult {
@@ -569,6 +576,7 @@ export function buildSuperAgentChatFirstTurnPrompt(
   message: string,
   contextProject?: ProjectInfo | null,
   memoryContextBlock?: string,
+  defaultModels?: RoleModelSettings,
 ): string {
   const headerLines = [
     '[SuperAgent 自由沟通模式 · 请自主判断用户意图]',
@@ -578,6 +586,11 @@ export function buildSuperAgentChatFirstTurnPrompt(
     '- 若明确需要调查、修改代码或执行任务：结合项目记忆与会话索引先定位目标项目；仅当命中唯一高置信历史会话时才复用 `targetConversationId`，否则新开 Worker 对话或简短向用户确认后调用 `ticket_dispatch`；',
     '- 若意图介于两者之间：先回应或分析，再简短询问用户是否需要正式拆单派发。',
   ];
+  if (defaultModels) {
+    headerLines.push(
+      `默认模型配置：SuperAgent大脑=${defaultModels.superagent} · 派活Worker=${defaultModels.worker} · 独立审核=${defaultModels.auditor}（调用 ticket_dispatch 时可按任务需要显式传 model 覆盖）。`,
+    );
+  }
   if (contextProject) {
     headerLines.push(`关联背景项目：${contextProject.name} (projectId=${contextProject.id})`);
   }
@@ -603,6 +616,7 @@ export async function sendSuperAgentMessage(
   opts: {
     readonly env?: NodeJS.ProcessEnv;
     readonly fetchImpl?: typeof fetch;
+    readonly defaultModels?: RoleModelSettings;
   } = {},
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
@@ -649,24 +663,36 @@ export async function sendSuperAgentMessage(
     };
   }
 
-  const memoryContextBlock = buildMemoryContextBlock(store, {
-    query: message,
-    projectId: contextProject?.id,
-    budgetChars: 1600,
-  });
+  const isAuditorRole = input.role === 'auditor';
+  const chosenModel =
+    input.model?.trim() ||
+    (isAuditorRole ? opts.defaultModels?.auditor : opts.defaultModels?.superagent) ||
+    'pro';
+  const memoryContextBlock = isAuditorRole
+    ? ''
+    : buildMemoryContextBlock(store, {
+        query: message,
+        projectId: contextProject?.id,
+        budgetChars: 1600,
+      });
   const title = deriveChatTitle(message);
   const requestBody: Record<string, unknown> = {
     ...(contextProject ? { projectId: contextProject.id } : {}),
     title,
-    tags: ['superagent-deck', 'superagent-chat'],
-    model: input.model?.trim() || 'flash',
+    tags: isAuditorRole ? ['superagent-deck', 'superagent-audit'] : ['superagent-deck', 'superagent-chat'],
+    model: chosenModel,
     prompt: [
       {
-        text: buildSuperAgentChatFirstTurnPrompt(
-          message,
-          contextProject,
-          memoryContextBlock,
-        ),
+        text: isAuditorRole
+          ? `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
+              contextProject ? `目标项目：${contextProject.name} (projectId=${contextProject.id})\n` : ''
+            }\n${message}`
+          : buildSuperAgentChatFirstTurnPrompt(
+              message,
+              contextProject,
+              memoryContextBlock,
+              opts.defaultModels,
+            ),
       },
     ],
   };

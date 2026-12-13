@@ -11,6 +11,7 @@ export interface AuditorColumnProps {
   readonly cards: readonly ProjectDeckCard[];
   readonly blockedProjectNames: readonly string[];
   readonly capabilities: HostCapabilitiesSummary;
+  readonly auditorModelLabel?: string;
   readonly onSelect: (card: ProjectDeckCard) => void;
   readonly onControl: (
     action: TicketControlAction,
@@ -18,11 +19,13 @@ export interface AuditorColumnProps {
     note?: string,
   ) => void;
   readonly onSendMessage: (text: string) => void;
+  readonly onDeepAudit?: (card: ProjectDeckCard) => void;
 }
 
 const VERDICT_META: Readonly<Record<AuditVerdict, { readonly label: string; readonly cls: string }>> = {
   pass_offline: { label: '离线验证 ✓', cls: 'st-green' },
   pass_with_pending: { label: '真机待验 ⚠', cls: 'st-amber' },
+  info_only: { label: '方案/调研 ✓', cls: 'st-blue' },
   incomplete: { label: '证据不足', cls: 'st-amber' },
   contradiction: { label: '证据矛盾 !', cls: 'st-red' },
   failed: { label: '验证失败 ✕', cls: 'st-red' },
@@ -33,9 +36,11 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   cards,
   blockedProjectNames,
   capabilities,
+  auditorModelLabel,
   onSelect,
   onControl,
   onSendMessage,
+  onDeepAudit,
 }) => {
   const trackedCards = cards.filter((c) => c.status !== 'idle' || Boolean(c.latestAudit));
   const inboxCards = cards.filter(
@@ -57,7 +62,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
       >
         <div className="branch-title-row">
           <strong className="branch-name">◇ 独立审核 Agent</strong>
-          <small className="card-meta">AUDITOR</small>
+          <small className="card-meta">AUDITOR · {auditorModelLabel ?? 'pro'}</small>
         </div>
         <div className="branch-meta">跨项目核验证据 · 先汇总后审核 · 直报主控</div>
         <div className="branch-verdict">
@@ -133,6 +138,16 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     委派 auditor 深度审核
                   </button>
                 )}
+                {onDeepAudit && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    data-testid={`deep-audit-${project.id}`}
+                    onClick={() => onDeepAudit(card)}
+                  >
+                    用审核模型深度复核
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -157,6 +172,17 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
                 </div>
               </button>
+              {onDeepAudit && (
+                <div className="card-actions" style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => onDeepAudit(card)}
+                  >
+                    用审核模型深度复核
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}

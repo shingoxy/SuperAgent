@@ -18,6 +18,7 @@ import type {
   TicketControlAction,
   TicketRecord,
   TicketStage,
+  TurnDigest,
 } from './types.js';
 
 export const TICKET_STAGES: readonly TicketStage[] = [
@@ -111,6 +112,7 @@ export function deriveStageFromControlAction(action: TicketControlAction): Ticke
     case 'unpin':
     case 'delete':
     case 'reaudit':
+    case 'ack':
       return null;
   }
 }
@@ -314,6 +316,7 @@ export function assessProjectForSuperAgent(input: {
   readonly liveSnapshot: LiveActionSnapshot | null;
   readonly heartbeatOverdue: boolean;
   readonly secondsSinceWorkerReport: number | null;
+  readonly turnDigest?: TurnDigest | null;
 }): ProjectAttentionAssessment {
   const {
     status,
@@ -324,6 +327,7 @@ export function assessProjectForSuperAgent(input: {
     liveSnapshot,
     heartbeatOverdue,
     secondsSinceWorkerReport,
+    turnDigest,
   } = input;
 
   if (pendingAttention || status === 'attention') {
@@ -383,15 +387,28 @@ export function assessProjectForSuperAgent(input: {
     };
   }
 
+  if (turnDigest && !turnDigest.acknowledged && turnDigest.needsUserAction) {
+    return {
+      highlighted: true,
+      urgency: 'high',
+      reasonCode: 'attention_pending',
+      reasonLabel: '待你确认',
+      actionPrompt: turnDigest.actionNeeded || '本轮已输出结论，等待你拍板或回复',
+    };
+  }
+
   if (status === 'review' || ticket?.stage === 'person/review') {
     return {
       highlighted: true,
       urgency: 'normal',
       reasonCode: 'ready_for_acceptance',
       reasonLabel: '待你验收',
-      actionPrompt: latestAudit
-        ? `独立审核已完成（${latestAudit.verdict}），请确认外部待验项并批准收口`
-        : '已递交阶段汇总，待触发对拍审核并最终验收',
+      actionPrompt:
+        turnDigest && !turnDigest.acknowledged && turnDigest.whatGenerated
+          ? `${turnDigest.whatGenerated}（${latestAudit?.verdict ?? '已汇总'}）`
+          : latestAudit
+            ? `独立审核已完成（${latestAudit.verdict}），请确认外部待验项并批准收口`
+            : '已递交阶段汇总，待触发对拍审核并最终验收',
     };
   }
 

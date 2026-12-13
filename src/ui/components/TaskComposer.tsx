@@ -1,5 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { DeckLiveState, ProjectDeckCard } from '../../core/types.js';
+import type {
+  DeckLiveState,
+  ModelOption,
+  ProjectDeckCard,
+  RoleModelSettings,
+} from '../../core/types.js';
 import type {
   HostCapabilitiesSummary,
   UiDispatchTicketInput,
@@ -17,6 +22,8 @@ export interface TaskComposerProps {
   readonly selectedProjectId: string;
   readonly onSelectedProjectIdChange: (id: string) => void;
   readonly runtimeEnv: DeckLiveState['runtimeEnv'];
+  readonly availableModels?: readonly ModelOption[];
+  readonly defaultModels?: RoleModelSettings;
   readonly capabilities: HostCapabilitiesSummary;
   readonly open: boolean;
   readonly onToggleOpen: () => void;
@@ -53,6 +60,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   selectedProjectId,
   onSelectedProjectIdChange,
   runtimeEnv,
+  availableModels,
+  defaultModels,
   capabilities,
   open,
   onToggleOpen,
@@ -68,7 +77,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [customConvId, setCustomConvId] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [heartbeatIntervalMin, setHeartbeatIntervalMin] = useState(5);
-  const [model, setModel] = useState('flash');
+  const [model, setModel] = useState(() => defaultModels?.superagent ?? 'pro');
+  const [modelTouched, setModelTouched] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [lastDispatchResult, setLastDispatchResult] = useState<UiDispatchTicketResult | null>(null);
@@ -140,6 +150,25 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       setSelectedSessionId(NEW_SESSION_VALUE);
     }
   }, [availableSessions, lastChatSession, mode, selectedSessionId]);
+
+  useEffect(() => {
+    if (modelTouched) return;
+    const isSuperRole = mode === 'chat' || selectedProjectId === SUPERAGENT_TARGET_ID;
+    setModel(isSuperRole ? defaultModels?.superagent ?? 'pro' : defaultModels?.worker ?? 'flash');
+  }, [defaultModels, mode, modelTouched, selectedProjectId]);
+
+  const modelOptions = useMemo<readonly ModelOption[]>(() => {
+    const base: readonly ModelOption[] =
+      availableModels && availableModels.length > 0
+        ? availableModels
+        : [
+            { id: 'pro', label: 'Pro 旗舰推理 (pro)', tier: 'alias', remainingPct: null },
+            { id: 'flash', label: 'Flash 快速均衡 (flash)', tier: 'alias', remainingPct: null },
+            { id: 'flash_lite', label: 'Flash Lite 轻量 (flash_lite)', tier: 'alias', remainingPct: null },
+          ];
+    if (base.some((m) => m.id === model)) return base;
+    return [{ id: model, label: `${model} (当前)`, tier: 'catalog', remainingPct: null }, ...base];
+  }, [availableModels, model]);
 
   const directReady = runtimeEnv.hasLsAddress && runtimeEnv.hasCsrfToken;
 
@@ -470,6 +499,25 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               <option value={CUSTOM_SESSION_VALUE}>✎ 手动输入已有会话 ID...</option>
             </select>
 
+            <select
+              className="tree-select composer-select"
+              aria-label="指定执行模型"
+              data-testid="composer-model-select"
+              value={model}
+              onChange={(e) => {
+                setModelTouched(true);
+                setModel(e.target.value);
+              }}
+            >
+              {modelOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {typeof opt.remainingPct === 'number'
+                    ? `${opt.label} (${opt.remainingPct}%)`
+                    : opt.label}
+                </option>
+              ))}
+            </select>
+
             {mode === 'dispatch' && (
               <button
                 type="button"
@@ -513,16 +561,6 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 <option value={5}>每 5 分钟汇报</option>
                 <option value={10}>每 10 分钟汇报</option>
                 <option value={15}>每 15 分钟汇报</option>
-              </select>
-              <select
-                className="tree-select"
-                aria-label="模型"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-              >
-                <option value="flash">flash</option>
-                <option value="pro">pro</option>
-                <option value="flash_lite">flash_lite</option>
               </select>
               <label className="composer-check">
                 <input

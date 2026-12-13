@@ -8,7 +8,8 @@ import {
   type PathOverrides,
 } from '../core/paths.js';
 import { loadProjects, matchProjectByWorkspacePaths } from '../core/projects.js';
-import { readTailSummary } from '../core/transcript.js';
+import { loadDeckSettings } from '../core/settings.js';
+import { extractTurnDigestFromReply, readTailSummary } from '../core/transcript.js';
 import type { ReportKind, ResolvedPaths, TicketStage } from '../core/types.js';
 
 export interface HookPayload {
@@ -98,7 +99,8 @@ export function handleHookEvent(
 
   let store: LedgerStore | null = null;
   try {
-    store = openLedgerDb(paths.superagentDbPath, {
+    const settings = loadDeckSettings(paths);
+    store = openLedgerDb(settings.activeDbPath, {
       busyTimeoutMs: opts.busyTimeoutMs ?? 800,
     });
     const assignment = store.getAssignmentByConversation(conversationId);
@@ -123,12 +125,27 @@ export function handleHookEvent(
     }
 
     if (eventName === 'Stop') {
+      const txPath =
+        payload.transcriptPath?.trim() || getTranscriptPath(paths.brainDir, conversationId);
+      const tail = payload.fullyIdle !== false ? readTailSummary(txPath, 32_768) : null;
+      const digest =
+        tail?.lastAssistantReply
+          ? extractTurnDigestFromReply(tail.lastAssistantReply)
+          : null;
+
       store.insertActivityEvent(conversationId, projectId, 'stop', {
         terminationReason: payload.terminationReason ?? '',
         error: payload.error ?? '',
         fullyIdle: payload.fullyIdle ?? true,
         executionNum: payload.executionNum ?? 0,
         continuationActive: payload.continuationActive ?? false,
+        ...(digest
+          ? {
+              summary: digest.whatGenerated,
+              actionNeeded: digest.actionNeeded,
+              needsUserAction: digest.needsUserAction,
+            }
+          : {}),
       });
 
       if (!assignment) {
@@ -153,9 +170,7 @@ export function handleHookEvent(
       const sinceIso = recentStarts[0]?.createdAt ?? assignment.startedAt;
 
       if (!store.hasWorkerToolReportAfter(conversationId, sinceIso)) {
-        const txPath =
-          payload.transcriptPath?.trim() || getTranscriptPath(paths.brainDir, conversationId);
-        const tail = readTailSummary(txPath, 65_536);
+        const safeTail = tail ?? readTailSummary(txPath, 65_536);
         const reasonLabel = payload.terminationReason?.trim() || 'NO_TOOL_CALL';
 
         let summary: string;
@@ -163,10 +178,10 @@ export function handleHookEvent(
           summary = `[Stop Hook] 执行异常 (${reasonLabel}): ${payload.error.trim().slice(0, 160)}`;
         } else if (payload.fullyIdle === false) {
           summary = `[Stop Hook] 轮次暂停但后台任务仍在运行 (${reasonLabel})`;
-        } else if (tail.lastError) {
-          summary = `[Stop Hook] 尾部步骤报错 (${reasonLabel}): ${tail.lastError.slice(0, 160)}`;
-        } else if (tail.lastAssistantReply) {
-          summary = `[Stop Hook] 轮次结束 (${reasonLabel})：${tail.lastAssistantReply.slice(0, 180)}`;
+        } else if (safeTail.lastError) {
+          summary = `[Stop Hook] 尾部步骤报错 (${reasonLabel}): ${safeTail.lastError.slice(0, 160)}`;
+        } else if (safeTail.lastAssistantReply) {
+          summary = `[Stop Hook] 轮次结束 (${reasonLabel})：${safeTail.lastAssistantReply.slice(0, 180)}`;
         } else {
           summary = `[Stop Hook] 轮次结束 (${reasonLabel})`;
         }

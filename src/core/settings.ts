@@ -1,0 +1,167 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  DeckUserSettings,
+  MemoryConsentStatus,
+  ResolvedPaths,
+  RoleModelSettings,
+} from './types.js';
+
+export const DEFAULT_ROLE_MODELS: RoleModelSettings = {
+  superagent: 'pro',
+  worker: 'flash',
+  auditor: 'pro',
+};
+
+interface PersistedSettingsFile {
+  memoryConsent?: MemoryConsentStatus;
+  memoryConsentAt?: string | null;
+  memoryStorageDir?: string | null;
+  models?: Partial<RoleModelSettings>;
+}
+
+export interface SaveDeckSettingsPatch {
+  readonly memoryConsent?: MemoryConsentStatus;
+  readonly memoryConsentAt?: string | null;
+  readonly memoryStorageDir?: string | null;
+  readonly models?: Partial<RoleModelSettings>;
+}
+
+export function getSettingsFilePath(dataDir: string): string {
+  return path.join(dataDir, 'settings.json');
+}
+
+function normalizeModelId(raw: unknown, fallback: string): string {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : fallback;
+}
+
+function computeActiveDbPath(defaultDbPath: string, storageDir: string | null): string {
+  if (!storageDir) return defaultDbPath;
+  return path.join(storageDir, 'superagent.db');
+}
+
+// 读取用户授权状态、自定义 Memory 存储目录及三角色默认模型配置（缺省 fail-open）
+export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
+  const settingsPath = getSettingsFilePath(paths.dataDir);
+  let raw: PersistedSettingsFile = {};
+  try {
+    if (fs.existsSync(settingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        raw = parsed as PersistedSettingsFile;
+      }
+    }
+  } catch {
+    raw = {};
+  }
+
+  const consent: MemoryConsentStatus =
+    raw.memoryConsent === 'granted' || raw.memoryConsent === 'declined'
+      ? raw.memoryConsent
+      : 'pending';
+  const consentAt =
+    typeof raw.memoryConsentAt === 'string' && raw.memoryConsentAt.trim()
+      ? raw.memoryConsentAt.trim()
+      : null;
+  const storageDir =
+    typeof raw.memoryStorageDir === 'string' && raw.memoryStorageDir.trim()
+      ? path.resolve(raw.memoryStorageDir.trim())
+      : null;
+  const models: RoleModelSettings = {
+    superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
+    worker: normalizeModelId(raw.models?.worker, DEFAULT_ROLE_MODELS.worker),
+    auditor: normalizeModelId(raw.models?.auditor, DEFAULT_ROLE_MODELS.auditor),
+  };
+
+  return {
+    memoryConsent: consent,
+    memoryConsentAt: consentAt,
+    memoryStorageDir: storageDir,
+    activeDbPath: computeActiveDbPath(paths.superagentDbPath, storageDir),
+    defaultDbPath: paths.superagentDbPath,
+    models,
+  };
+}
+
+// 校验并持久化 settings.json（空字符串存储目录表示还原默认插件数据目录）
+export function saveDeckSettings(
+  paths: ResolvedPaths,
+  patch: SaveDeckSettingsPatch,
+): DeckUserSettings {
+  const current = loadDeckSettings(paths);
+
+  let nextStorageDir = current.memoryStorageDir;
+  if (patch.memoryStorageDir !== undefined) {
+    if (patch.memoryStorageDir === null || !patch.memoryStorageDir.trim()) {
+      nextStorageDir = null;
+    } else {
+      const trimmed = patch.memoryStorageDir.trim();
+      if (!path.isAbsolute(trimmed)) {
+        throw new Error(`记忆存储目录必须是绝对路径: ${trimmed}`);
+      }
+      const resolved = path.resolve(trimmed);
+      fs.mkdirSync(resolved, { recursive: true });
+      nextStorageDir = resolved;
+    }
+  }
+
+  const nextConsent = patch.memoryConsent ?? current.memoryConsent;
+  const nextConsentAt =
+    patch.memoryConsentAt !== undefined
+      ? patch.memoryConsentAt
+      : patch.memoryConsent && patch.memoryConsent !== current.memoryConsent
+        ? new Date().toISOString()
+        : current.memoryConsentAt;
+
+  const nextModels: RoleModelSettings = {
+    superagent: normalizeModelId(patch.models?.superagent, current.models.superagent),
+    worker: normalizeModelId(patch.models?.worker, current.models.worker),
+    auditor: normalizeModelId(patch.models?.auditor, current.models.auditor),
+  };
+
+  const toPersist: PersistedSettingsFile = {
+    memoryConsent: nextConsent,
+    memoryConsentAt: nextConsentAt,
+    memoryStorageDir: nextStorageDir,
+    models: nextModels,
+  };
+
+  fs.mkdirSync(paths.dataDir, { recursive: true });
+  fs.writeFileSync(getSettingsFilePath(paths.dataDir), JSON.stringify(toPersist, null, 2), 'utf8');
+
+  return {
+    memoryConsent: nextConsent,
+    memoryConsentAt: nextConsentAt,
+    memoryStorageDir: nextStorageDir,
+    activeDbPath: computeActiveDbPath(paths.superagentDbPath, nextStorageDir),
+    defaultDbPath: paths.superagentDbPath,
+    models: nextModels,
+  };
+}
+
+function isSameFsPath(a: string, b: string): boolean {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+// 切换存储目录时先刷盘并关闭当前库句柄，再平滑迁移既有 superagent.db
+export function migrateLedgerDbIfNeeded(
+  fromDbPath: string,
+  toDbPath: string,
+  closeCurrent?: () => void,
+): { readonly migrated: boolean; readonly targetPath: string } {
+  if (isSameFsPath(fromDbPath, toDbPath)) {
+    return { migrated: false, targetPath: toDbPath };
+  }
+
+  fs.mkdirSync(path.dirname(toDbPath), { recursive: true });
+  closeCurrent?.();
+
+  if (fs.existsSync(fromDbPath) && !fs.existsSync(toDbPath)) {
+    fs.copyFileSync(fromDbPath, toDbPath);
+    return { migrated: true, targetPath: toDbPath };
+  }
+
+  return { migrated: false, targetPath: toDbPath };
+}

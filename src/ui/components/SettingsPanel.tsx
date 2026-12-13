@@ -1,0 +1,285 @@
+import React, { useEffect, useState } from 'react';
+import type { DeckUserSettings, ModelOption, RoleModelSettings } from '../../core/types.js';
+import type { UiSettingsControlInput } from '../bridge.js';
+
+export interface MemoryConsentBannerProps {
+  readonly settings: DeckUserSettings;
+  readonly busy: boolean;
+  readonly onSubmit: (params: UiSettingsControlInput) => Promise<void>;
+}
+
+// 首次打开 Deck 时的记忆授权引导卡：先征得同意并允许自选存储盘符（避开 C 盘空间限制），再扫描全部项目与历史会话
+export const MemoryConsentBanner: React.FC<MemoryConsentBannerProps> = ({
+  settings,
+  busy,
+  onSubmit,
+}) => {
+  const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
+  const [includeCodex, setIncludeCodex] = useState(true);
+
+  useEffect(() => {
+    setStorageDir(settings.memoryStorageDir ?? '');
+  }, [settings.memoryStorageDir]);
+
+  return (
+    <section
+      className="consent-banner"
+      data-testid="memory-consent-banner"
+      aria-label="首次开启长期记忆授权"
+    >
+      <div className="consent-head">
+        <strong>🧠 授权 SuperAgent 扫描全部项目与对话生成长期记忆？</strong>
+        <span className="stamp st-amber">首次初始化</span>
+      </div>
+      <p className="card-meta" style={{ margin: '4px 0 8px' }}>
+        同意后 SuperAgent 将只读扫描本机所有项目文件夹、历史会话标题/摘要及 Codex 历史档案，用于精准识别跨项目指令与历史记忆。默认落在用户目录（C 盘），建议下方指定到 D/E 盘目录：
+      </p>
+      <div className="consent-row">
+        <input
+          type="text"
+          className="composer-input"
+          data-testid="consent-storage-dir-input"
+          aria-label="记忆存储目录"
+          placeholder={`留空默认：${settings.defaultDbPath}`}
+          value={storageDir}
+          disabled={busy}
+          onChange={(e) => setStorageDir(e.target.value)}
+        />
+        <label className="composer-check">
+          <input
+            type="checkbox"
+            checked={includeCodex}
+            disabled={busy}
+            onChange={(e) => setIncludeCodex(e.target.checked)}
+          />
+          包含 Codex memories_v2
+        </label>
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-testid="consent-grant-btn"
+          disabled={busy}
+          onClick={() =>
+            void onSubmit({
+              action: 'grant_memory_consent',
+              ...(storageDir.trim() ? { memoryStorageDir: storageDir.trim() } : {}),
+              includeCodex,
+            })
+          }
+        >
+          {busy ? '扫描并建库中...' : '同意并扫描生成 Memory'}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          data-testid="consent-decline-btn"
+          disabled={busy}
+          onClick={() => void onSubmit({ action: 'decline_memory_consent' })}
+        >
+          暂不开启
+        </button>
+      </div>
+    </section>
+  );
+};
+
+export interface SettingsModalProps {
+  readonly open: boolean;
+  readonly settings: DeckUserSettings;
+  readonly availableModels: readonly ModelOption[];
+  readonly busy: boolean;
+  readonly onClose: () => void;
+  readonly onSave: (params: UiSettingsControlInput) => Promise<void>;
+}
+
+function formatModelOptionLabel(opt: ModelOption): string {
+  return typeof opt.remainingPct === 'number'
+    ? `${opt.label} · 余量 ${opt.remainingPct}%`
+    : opt.label;
+}
+
+function buildOptionsWithCurrent(
+  availableModels: readonly ModelOption[],
+  currentId: string,
+): readonly ModelOption[] {
+  if (availableModels.some((m) => m.id === currentId)) {
+    return availableModels;
+  }
+  return [
+    { id: currentId, label: `${currentId} (当前自定义)`, tier: 'catalog', remainingPct: null },
+    ...availableModels,
+  ];
+}
+
+// 顶层设置抽屉：管理记忆库存储路径迁移、授权恢复，以及 SuperAgent / Worker / Auditor 三角色默认模型
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  settings,
+  availableModels,
+  busy,
+  onClose,
+  onSave,
+}) => {
+  const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
+  const [models, setModels] = useState<RoleModelSettings>(settings.models);
+
+  useEffect(() => {
+    if (!open) return;
+    setStorageDir(settings.memoryStorageDir ?? '');
+    setModels(settings.models);
+  }, [open, settings]);
+
+  if (!open) return null;
+
+  const superOptions = buildOptionsWithCurrent(availableModels, models.superagent);
+  const workerOptions = buildOptionsWithCurrent(availableModels, models.worker);
+  const auditorOptions = buildOptionsWithCurrent(availableModels, models.auditor);
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <aside
+        className="detail-drawer settings-drawer"
+        data-testid="settings-panel"
+        aria-label="模型与记忆设置"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="card-head" style={{ paddingBottom: 10, borderBottom: '1px solid var(--rule)' }}>
+          <div>
+            <div className="card-meta" style={{ fontWeight: 700 }}>
+              SuperAgent Deck 运行配置
+            </div>
+            <h2 className="card-title" style={{ fontSize: 16, marginTop: 2 }}>
+              三角色模型选择 & 长期记忆存储位置
+            </h2>
+          </div>
+          <button type="button" className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+
+        <section className="drawer-section" style={{ marginTop: 12 }}>
+          <strong style={{ fontSize: 13 }}>🎭 三角色默认模型分配</strong>
+          <p className="card-meta" style={{ margin: '4px 0 10px' }}>
+            为不同职责指定独立大脑模型；SuperAgent 统筹派活时仍可在单张工单里显式覆盖，也可在此设定全局默认。
+          </p>
+
+          <div className="settings-field">
+            <label htmlFor="model-select-superagent">SuperAgent 总控大脑模型</label>
+            <select
+              id="model-select-superagent"
+              className="tree-select"
+              data-testid="model-select-superagent"
+              value={models.superagent}
+              disabled={busy}
+              onChange={(e) => setModels((m) => ({ ...m, superagent: e.target.value }))}
+            >
+              {superOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {formatModelOptionLabel(opt)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="settings-field">
+            <label htmlFor="model-select-worker">默认派活 Worker 执行模型</label>
+            <select
+              id="model-select-worker"
+              className="tree-select"
+              data-testid="model-select-worker"
+              value={models.worker}
+              disabled={busy}
+              onChange={(e) => setModels((m) => ({ ...m, worker: e.target.value }))}
+            >
+              {workerOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {formatModelOptionLabel(opt)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="settings-field">
+            <label htmlFor="model-select-auditor">独立审核 Auditor 复核模型</label>
+            <select
+              id="model-select-auditor"
+              className="tree-select"
+              data-testid="model-select-auditor"
+              value={models.auditor}
+              disabled={busy}
+              onChange={(e) => setModels((m) => ({ ...m, auditor: e.target.value }))}
+            >
+              {auditorOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {formatModelOptionLabel(opt)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </section>
+
+        <section className="drawer-section" style={{ marginTop: 10 }}>
+          <strong style={{ fontSize: 13 }}>💾 Memory 数据库存储位置与授权</strong>
+          <div className="card-meta" style={{ marginTop: 4 }}>
+            当前授权状态：<strong>{settings.memoryConsent}</strong>
+          </div>
+          <div className="card-meta mono" style={{ marginTop: 2, wordBreak: 'break-all' }}>
+            当前活跃库：{settings.activeDbPath}
+          </div>
+
+          <div className="settings-field" style={{ marginTop: 10 }}>
+            <label htmlFor="settings-storage-dir-input">
+              自定义存储目录（建议 D:\ / E:\ 等非系统盘，切换时自动迁移旧库；留空恢复默认）
+            </label>
+            <input
+              id="settings-storage-dir-input"
+              type="text"
+              className="composer-input"
+              data-testid="settings-storage-dir-input"
+              placeholder={`默认目录：${settings.defaultDbPath}`}
+              value={storageDir}
+              disabled={busy}
+              onChange={(e) => setStorageDir(e.target.value)}
+            />
+          </div>
+
+          <div className="card-actions" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="settings-save-btn"
+              disabled={busy}
+              onClick={() =>
+                void onSave({
+                  action: 'update',
+                  memoryStorageDir: storageDir.trim(),
+                  models,
+                })
+              }
+            >
+              {busy ? '应用中...' : '保存配置并应用'}
+            </button>
+            {settings.memoryConsent !== 'granted' && (
+              <button
+                type="button"
+                className="btn btn-emerald"
+                data-testid="settings-grant-consent-btn"
+                disabled={busy}
+                onClick={() =>
+                  void onSave({
+                    action: 'grant_memory_consent',
+                    memoryStorageDir: storageDir.trim(),
+                    models,
+                    includeCodex: true,
+                  })
+                }
+              >
+                授权并立即扫描建库
+              </button>
+            )}
+          </div>
+        </section>
+      </aside>
+    </div>
+  );
+};

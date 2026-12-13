@@ -571,6 +571,11 @@ export function openLedgerDb(
     dbPath,
     raw: db,
     close(): void {
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // 忽略只读或关闭过程中的 checkpoint 异常
+      }
       db.close();
     },
 

@@ -228,6 +228,7 @@ describe('SuperAgent MCP Server', () => {
           'ui_ticket_control',
           'ui_send_message',
           'ui_memory_control',
+          'ui_settings_control',
         ].sort(),
       );
 
@@ -247,6 +248,7 @@ describe('SuperAgent MCP Server', () => {
         'ui_ticket_control',
         'ui_send_message',
         'ui_memory_control',
+        'ui_settings_control',
       ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
@@ -272,7 +274,13 @@ describe('SuperAgent MCP Server', () => {
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
       },
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('GetCascadeModelConfigData')) {
+          return new Response(JSON.stringify({ clientModelConfigs: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (typeof init?.body === 'string') {
           const parsed = JSON.parse(init.body) as { prompt?: Array<{ text?: string }> };
           const text = parsed.prompt?.[0]?.text;
@@ -831,20 +839,49 @@ describe('SuperAgent MCP Server', () => {
     await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
 
     try {
-      // 1) 启动冷启动同步应已将项目、session_catalog 与 codex_v2 落库
-      const liveRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
-      const liveSc = liveRes.structuredContent as {
+      // 1) 首次打开未授权前：memoryConsent === 'pending'，不擅自扫描本地项目与 Codex 记忆库
+      const beforeConsent = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const beforeSc = beforeConsent.structuredContent as {
+        settings?: { memoryConsent: string; models: { superagent: string; worker: string; auditor: string } };
         memoryStats?: {
           totalActiveMemories: number;
           indexedSessionsCount: number;
           codexRolloutsCount: number;
         };
       };
-      expect(liveSc.memoryStats?.indexedSessionsCount).toBe(1);
-      expect(liveSc.memoryStats?.codexRolloutsCount).toBe(1);
-      expect((liveSc.memoryStats?.totalActiveMemories ?? 0) >= 2).toBe(true);
+      expect(beforeSc.settings?.memoryConsent).toBe('pending');
+      expect(beforeSc.memoryStats?.indexedSessionsCount).toBe(0);
+      expect(beforeSc.memoryStats?.codexRolloutsCount).toBe(0);
 
-      // 2) memory_save 保存约束并以 factKey 自动取代
+      // 2) 用户点击同意并指定自定义存储目录（如非 C 盘目录）+ 设定三角色模型 -> 自动迁库、热重开并开始扫描建库
+      const customStorageDir = path.join(fx.root, 'CustomMemoryDrive', 'SuperAgentMem');
+      const grantRes = await client.callTool({
+        name: 'ui_settings_control',
+        arguments: {
+          action: 'grant_memory_consent',
+          memoryStorageDir: customStorageDir,
+          models: {
+            superagent: 'MODEL_PLACEHOLDER_M532',
+            worker: 'flash_lite',
+            auditor: 'MODEL_PLACEHOLDER_M402',
+          },
+          includeCodex: true,
+        },
+      });
+      const grantSc = grantRes.structuredContent as {
+        settings: { memoryConsent: string; activeDbPath: string; models: { worker: string; auditor: string } };
+        migratedDb: boolean;
+        stats: { totalActiveMemories: number; indexedSessionsCount: number; codexRolloutsCount: number };
+      };
+      expect(grantSc.settings.memoryConsent).toBe('granted');
+      expect(grantSc.migratedDb).toBe(true);
+      expect(grantSc.settings.activeDbPath).toBe(path.join(customStorageDir, 'superagent.db'));
+      expect(fs.existsSync(grantSc.settings.activeDbPath)).toBe(true);
+      expect(grantSc.stats.indexedSessionsCount).toBe(1);
+      expect(grantSc.stats.codexRolloutsCount).toBe(1);
+      expect(grantSc.stats.totalActiveMemories >= 2).toBe(true);
+
+      // 3) memory_save 保存约束并以 factKey 自动取代
       await client.callTool({
         name: 'memory_save',
         arguments: {
@@ -879,16 +916,40 @@ describe('SuperAgent MCP Server', () => {
       expect(recallSc.sessions.some((s) => s.conversationId === 'conv-rpc-1')).toBe(true);
       expect(recallSc.contextBlock).toContain('DemoProject');
 
-      // 3) 自由对话新建会话时自动注入记忆上下文
+      // 4) 自由对话使用配置好的 SuperAgent 模型并注入记忆上下文；role='auditor' 走独立审核模型
       await client.callTool({
         name: 'ui_send_message',
         arguments: { message: '帮我看下 DemoProject 下一步怎么测' },
       });
+      expect(createBodies[0]?.model).toBe('MODEL_PLACEHOLDER_M532');
       const firstPrompt = ((createBodies[0]?.prompt as Array<{ text: string }>)?.[0]?.text ?? '');
       expect(firstPrompt).toContain('SuperAgent 长期记忆上下文');
       expect(firstPrompt).toContain('DemoProject');
 
-      // 4) ui_memory_control 支持前端保存、作废与同步，且 ui_get_ticket_detail 返回项目记忆与会话索引
+      await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          role: 'auditor',
+          projectId: 'proj-1',
+          message: '请深度核对 DemoProject 证据',
+        },
+      });
+      expect(createBodies[1]?.model).toBe('MODEL_PLACEHOLDER_M402');
+      expect(createBodies[1]?.tags).toEqual(['superagent-deck', 'superagent-audit']);
+
+      const dispatched = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '验证默认 Worker 模型继承',
+          prompt: '运行离线测试',
+        },
+      });
+      expect((dispatched.structuredContent as { requestBody?: { model?: string } }).requestBody?.model).toBe(
+        'flash_lite',
+      );
+
+      // 5) ui_memory_control 支持前端保存、作废与同步，且 ui_get_ticket_detail 返回项目记忆与会话索引
       const uiSaveRes = await client.callTool({
         name: 'ui_memory_control',
         arguments: {
@@ -1063,6 +1124,122 @@ describe('SuperAgent MCP Server', () => {
       // 二次轮询严格幂等：不重复插入审计记录
       await client.callTool({ name: 'ui_get_live_state', arguments: {} });
       expect(srv.store.listAuditsByTicket(ticketId)).toHaveLength(1);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('auto-audits unmanaged finished conversations as info_only, builds turnDigest, and clears on ack', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-phase2-plan-1';
+
+    // 将 summariesDb 中的会话切换为一个刚刚结束的普通规划对话（非建单模式）
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    const nowIso = new Date().toISOString();
+    sumDb.prepare('DELETE FROM conversation_summaries').run();
+    sumDb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      convId,
+      '制定 Phase 2 实施计划',
+      '制定 Phase 2 实施计划',
+      18,
+      nowIso,
+      '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+      'CASCADE_RUN_STATUS_IDLE',
+      'proj-1',
+      '',
+      0,
+      0,
+      nowIso,
+    );
+    sumDb.close();
+
+    const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<USER_REQUEST>\n制定 Phase 2 实施计划\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: nowIso,
+        content: [
+          '已完成 Phase 1 文档与源码核对，并给出 Phase 2 三步演进路线。',
+          '- 请确认：接下来先推进 Sidecar 自动唤醒还是方案 B 深度二审？',
+        ].join('\n'),
+      },
+    ];
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      steps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const live1 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const live1Sc = live1.structuredContent as {
+        projects: Array<{
+          project: { id: string };
+          status: string;
+          latestAudit: { verdict: string; notes: string } | null;
+          turnDigest?: { whatGenerated: string; actionNeeded: string; needsUserAction: boolean; acknowledged: boolean } | null;
+          attentionAssessment: { highlighted: boolean; reasonLabel: string };
+        }>;
+      };
+      const proj = live1Sc.projects.find((p) => p.project.id === 'proj-1')!;
+      expect(proj.status).toBe('review');
+      expect(proj.latestAudit?.verdict).toBe('info_only');
+      expect(proj.latestAudit?.notes).toContain('[自动对拍·普通会话]');
+      expect(proj.turnDigest?.whatGenerated).toContain('Phase 2 三步演进路线');
+      expect(proj.turnDigest?.actionNeeded).toContain('Sidecar');
+      expect(proj.turnDigest?.needsUserAction).toBe(true);
+      expect(proj.turnDigest?.acknowledged).toBe(false);
+      expect(proj.attentionAssessment.highlighted).toBe(true);
+      expect(proj.attentionAssessment.reasonLabel).toBe('待你确认');
+
+      // 用户点击「已阅确认」(ack) 后，卡片回到 idle 且 digest 标为已确认
+      await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'ack', conversationId: convId },
+      });
+      const live2 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const live2Sc = live2.structuredContent as {
+        projects: Array<{
+          project: { id: string };
+          status: string;
+          turnDigest?: { acknowledged: boolean } | null;
+        }>;
+      };
+      const proj2 = live2Sc.projects.find((p) => p.project.id === 'proj-1')!;
+      expect(proj2.status).toBe('idle');
+      expect(proj2.turnDigest?.acknowledged).toBe(true);
     } finally {
       await client.close();
       await srv.close();

@@ -18,10 +18,13 @@ import {
   type UiMemoryControlResult,
   type UiSendChatInput,
   type UiSendChatResult,
+  type UiSettingsControlInput,
+  type UiSettingsControlResult,
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
 import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
+import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { TaskComposer, type ComposerMode } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 import { formatLocalClockTime } from './time';
@@ -53,6 +56,7 @@ function isDeckLiveState(
 const AUDIT_VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
   pass_offline: '离线验证通过',
   pass_with_pending: '真机待验',
+  info_only: '方案/调研产出',
   incomplete: '证据不足',
   contradiction: '证据矛盾',
   failed: '验证失败',
@@ -97,6 +101,8 @@ export const App: React.FC<AppProps> = ({
   const [composerMode, setComposerMode] = useState<ComposerMode>('chat');
   const [composerTargetId, setComposerTargetId] = useState('__superagent__');
   const [syncingMemory, setSyncingMemory] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
@@ -244,8 +250,13 @@ export const App: React.FC<AppProps> = ({
       if (!bridge) return;
       const convId =
         overrideIds?.conversationId ??
+        (action === 'ack'
+          ? card?.turnDigest?.conversationId ?? detail?.turnDigest?.conversationId
+          : undefined) ??
         card?.activeConversations[0]?.conversationId ??
         card?.recentConversations[0]?.conversationId ??
+        card?.turnDigest?.conversationId ??
+        detail?.turnDigest?.conversationId ??
         detail?.conversations[0]?.conversationId;
       const ticketId = overrideIds?.ticketId ?? card?.activeTicket?.id ?? detail?.ticket?.id;
       const attentionId = overrideIds?.attentionId ?? card?.pendingAttention?.id;
@@ -328,6 +339,100 @@ export const App: React.FC<AppProps> = ({
       }
     },
     [detail, refreshLiveState],
+  );
+
+  const handleSettingsControl = useCallback(
+    async (params: UiSettingsControlInput): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      setSettingsBusy(true);
+      try {
+        const res: UiSettingsControlResult = await bridge.controlSettings(params);
+        if (detail && (detail.project || detail.ticket)) {
+          const refreshedDetail = await bridge.getTicketDetail({
+            ticketId: detail.ticket?.id,
+            projectId: detail.project?.id ?? detail.ticket?.projectId,
+          });
+          setDetail(refreshedDetail);
+        }
+        await refreshLiveState();
+        if (params.action === 'grant_memory_consent') {
+          const syncedText = res.stats
+            ? `（已建档 ${res.stats.totalActiveMemories} 条记忆 · 索引 ${res.stats.indexedSessionsCount} 个会话）`
+            : '';
+          setNoticeMsg(`已授权并完成全机记忆初始化${syncedText}`);
+        } else if (params.action === 'decline_memory_consent') {
+          setNoticeMsg('已暂缓自动全机记忆扫描；需要时可在「⚙ 模型与记忆」中随时开启');
+        } else {
+          setNoticeMsg(
+            res.migratedDb
+              ? `已迁移记忆库并保存设置（${res.settings.activeDbPath}）`
+              : '已保存模型与记忆配置',
+          );
+          setSettingsOpen(false);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSettingsBusy(false);
+      }
+    },
+    [detail, refreshLiveState],
+  );
+
+  const handleQuickReply = useCallback(
+    async (conversationId: string, text: string, projectId: string): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      const res = await bridge.sendSuperAgentMessage({
+        conversationId,
+        projectId,
+        message: text,
+      });
+      if (!res.delivered) {
+        throw new Error(res.error || '发送回复失败，请检查 Antigravity LS 连接');
+      }
+      if (detail && (detail.project || detail.ticket)) {
+        const refreshedDetail = await bridge.getTicketDetail({
+          ticketId: detail.ticket?.id,
+          conversationId,
+          projectId,
+        });
+        setDetail(refreshedDetail);
+      }
+      await refreshLiveState();
+      setNoticeMsg(`已直接回复会话 (${conversationId.slice(0, 8)})`);
+    },
+    [detail, refreshLiveState],
+  );
+
+  const handleDeepAudit = useCallback(
+    async (card: ProjectDeckCard): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      const convId =
+        card.activeConversations[0]?.conversationId ?? card.recentConversations[0]?.conversationId;
+      const auditorModel = liveState?.settings?.models.auditor ?? 'pro';
+      try {
+        const res = await bridge.sendSuperAgentMessage({
+          role: 'auditor',
+          projectId: card.project.id,
+          model: auditorModel,
+          message: `请作为独立只读审核员（Auditor）对项目「${card.project.name}」${
+            card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
+          } 调用 ticket_audit_evidence 核对 transcript 轨迹证据、命令退出码、修改文件与矛盾风险，并给出清晰复核裁决。`,
+        });
+        await refreshLiveState();
+        setNoticeMsg(
+          res.delivered
+            ? `已按模型 ${auditorModel} 拉起独立审核会话 (${res.conversationId?.slice(0, 8) ?? ''})`
+            : `拉起审核失败：${res.error ?? 'LS 未连接'}`,
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [liveState?.settings?.models.auditor, refreshLiveState],
   );
 
   const handleDispatch = useCallback(
@@ -613,6 +718,14 @@ export const App: React.FC<AppProps> = ({
         </select>
         <button
           type="button"
+          className="btn"
+          data-testid="open-settings-btn"
+          onClick={() => setSettingsOpen(true)}
+        >
+          ⚙ 模型与记忆
+        </button>
+        <button
+          type="button"
           className="btn btn-primary"
           onClick={() => handleOpenComposer()}
         >
@@ -664,14 +777,32 @@ export const App: React.FC<AppProps> = ({
               type="button"
               className="btn btn-compact"
               data-testid="sync-memory-btn"
-              disabled={syncingMemory}
-              onClick={() => void handleMemoryControl({ action: 'sync', includeCodex: true })}
+              disabled={syncingMemory || settingsBusy}
+              onClick={() => {
+                if (liveState?.settings?.memoryConsent !== 'granted') {
+                  void handleSettingsControl({ action: 'grant_memory_consent', includeCodex: true });
+                } else {
+                  void handleMemoryControl({ action: 'sync', includeCodex: true });
+                }
+              }}
             >
-              {syncingMemory ? '同步中...' : '同步记忆'}
+              {syncingMemory
+                ? '同步中...'
+                : liveState?.settings?.memoryConsent !== 'granted'
+                  ? '授权扫描'
+                  : '同步记忆'}
             </button>
           )}
         </div>
       </div>
+
+      {surface !== 'inline' && liveState?.settings?.memoryConsent === 'pending' && (
+        <MemoryConsentBanner
+          settings={liveState.settings}
+          busy={settingsBusy}
+          onSubmit={handleSettingsControl}
+        />
+      )}
 
       <p className="hub-stats">
         {brief?.headline ?? '正在连接控制面汇聚各项目进度...'}
@@ -725,6 +856,8 @@ export const App: React.FC<AppProps> = ({
           selectedProjectId={composerTargetId}
           onSelectedProjectIdChange={setComposerTargetId}
           runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
+          availableModels={liveState?.availableModels}
+          defaultModels={liveState?.settings?.models}
           capabilities={capabilities}
           open={composerOpen}
           onToggleOpen={() => setComposerOpen((prev) => !prev)}
@@ -831,6 +964,7 @@ export const App: React.FC<AppProps> = ({
                 selected={selectedCardKey === card.project.id}
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
                 onQuickAssign={handleQuickAssign}
+                onQuickReply={handleQuickReply}
                 onSelect={(c) => void handleSelectCard(c)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
@@ -882,6 +1016,7 @@ export const App: React.FC<AppProps> = ({
             selected={selectedCardKey === card.project.id}
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
             onQuickAssign={handleQuickAssign}
+            onQuickReply={handleQuickReply}
             onSelect={(c) => void handleSelectCard(c)}
             onControl={(action, c, note) => void handleControl(action, c, note)}
             onSendMessage={(t) => void handleSendMessage(t)}
@@ -897,9 +1032,11 @@ export const App: React.FC<AppProps> = ({
       cards={liveState?.projects ?? []}
       blockedProjectNames={brief?.auditBlockedProjects ?? []}
       capabilities={capabilities}
+      auditorModelLabel={liveState?.settings?.models.auditor}
       onSelect={(c) => void handleSelectCard(c)}
       onControl={(action, c, note) => void handleControl(action, c, note)}
       onSendMessage={(t) => void handleSendMessage(t)}
+      onDeepAudit={(c) => void handleDeepAudit(c)}
     />
   );
 
@@ -1030,6 +1167,18 @@ export const App: React.FC<AppProps> = ({
           }}
           onControl={(action, note) => void handleControl(action, null, note)}
           onMemoryControl={handleMemoryControl}
+          onQuickReply={handleQuickReply}
+        />
+      )}
+
+      {liveState?.settings && (
+        <SettingsModal
+          open={settingsOpen}
+          settings={liveState.settings}
+          availableModels={liveState.availableModels ?? []}
+          busy={settingsBusy}
+          onClose={() => setSettingsOpen(false)}
+          onSave={handleSettingsControl}
         />
       )}
     </div>

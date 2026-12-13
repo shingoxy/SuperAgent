@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   extractAuditEvidence,
   extractLiveActionSnapshot,
+  extractTurnDigestFromReply,
   readTailSummary,
   readTranscriptIncremental,
   unwrapTranscriptArg,
@@ -218,5 +219,61 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(ev.commands).toHaveLength(1);
     expect(ev.claimRisks.some((r) => r.includes('最后一次修改文件后未再执行验证命令'))).toBe(true);
     expect(ev.suggestedVerdict).toBe('contradiction');
+  });
+
+  it('extracts info_only audit and turn digest with actionNeeded for read-only planning conversations', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T04:30:00Z',
+        content: '<USER_REQUEST>\n制定 Phase 2 实施计划\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T04:30:05Z',
+        tool_calls: [{ name: 'read_file', args: { Path: '"README.md"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T04:30:06Z',
+        content: 'Read README.md',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T04:30:10Z',
+        content: [
+          '已完整阅读文档并整理出 Phase 2 三条候选路线草案。',
+          '- 产出：docs 路线对比与风险清单。',
+          '- 你更倾向选项 1 还是选项 2？请确认是否立即开工。',
+        ].join('\n'),
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const ev = extractAuditEvidence('conv-plan-only', file);
+    expect(ev.modifiedFiles).toEqual([]);
+    expect(ev.commands).toEqual([]);
+    expect(ev.claimRisks).toEqual([]);
+    expect(ev.suggestedVerdict).toBe('info_only');
+
+    const digest = extractTurnDigestFromReply(ev.lastAssistantReply, {
+      title: '制定 Phase 2 实施计划',
+    });
+    expect(digest.whatGenerated).toContain('Phase 2 三条候选路线草案');
+    expect(digest.actionNeeded).toContain('选项 1 还是选项 2');
+    expect(digest.needsUserAction).toBe(true);
   });
 });

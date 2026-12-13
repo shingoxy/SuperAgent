@@ -1147,6 +1147,77 @@ select {
   gap: 3px;
 }
 
+.consent-banner {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--c-amber-bg);
+  border: 1px solid var(--c-amber);
+}
+
+.consent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.consent-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.consent-row .composer-input {
+  flex: 1 1 260px;
+}
+
+.settings-drawer {
+  width: min(560px, 96vw);
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.settings-field label {
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.digest-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--c-blue-bg);
+  border: 1px solid color-mix(in srgb, var(--c-blue) 45%, var(--line));
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.digest-action {
+  color: var(--c-amber);
+}
+
+.digest-reply-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  align-items: center;
+}
+
+.digest-reply-row .composer-input {
+  flex: 1 1 180px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fx-working::before,
   .link-flow {

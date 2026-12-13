@@ -22,6 +22,7 @@ export type AttentionStatus = 'pending' | 'resolved' | 'dismissed';
 export type AuditVerdict =
   | 'pass_offline'
   | 'pass_with_pending'
+  | 'info_only'
   | 'incomplete'
   | 'contradiction'
   | 'failed';
@@ -79,7 +80,44 @@ export type TicketControlAction =
   | 'pin'
   | 'unpin'
   | 'delete'
-  | 'reaudit';
+  | 'reaudit'
+  | 'ack';
+
+export type MemoryConsentStatus = 'pending' | 'granted' | 'declined';
+
+export interface ModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly tier: 'alias' | 'catalog';
+  readonly remainingPct?: number | null;
+}
+
+export interface RoleModelSettings {
+  readonly superagent: string;
+  readonly worker: string;
+  readonly auditor: string;
+}
+
+export interface DeckUserSettings {
+  readonly memoryConsent: MemoryConsentStatus;
+  readonly memoryConsentAt: string | null;
+  readonly memoryStorageDir: string | null;
+  readonly activeDbPath: string;
+  readonly defaultDbPath: string;
+  readonly models: RoleModelSettings;
+}
+
+export interface TurnDigest {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly whatGenerated: string;
+  readonly actionNeeded: string;
+  readonly needsUserAction: boolean;
+  readonly modifiedFilesCount: number;
+  readonly commandsCount: number;
+  readonly finishedAt: string;
+  readonly acknowledged: boolean;
+}
 
 export interface ResolvedPaths {
   readonly dataDir: string;
@@ -377,6 +415,7 @@ export interface ProjectDeckCard {
   readonly summaryPacket: ProjectSummaryPacket;
   readonly pipelineSteps: ProjectPipelineSteps;
   readonly attentionAssessment: ProjectAttentionAssessment;
+  readonly turnDigest?: TurnDigest | null;
   readonly lastWorkerReportAt: string | null;
   readonly secondsSinceWorkerReport: number | null;
   readonly heartbeatOverdue: boolean;
@@ -406,6 +445,8 @@ export interface DeckLiveState {
   readonly kpis: DeckKpis;
   readonly superAgentBrief: SuperAgentBrief;
   readonly memoryStats?: MemoryStats;
+  readonly settings?: DeckUserSettings;
+  readonly availableModels?: readonly ModelOption[];
   readonly attentionQueue: readonly AttentionRecord[];
   readonly projects: readonly ProjectDeckCard[];
   readonly recentEvents: readonly ActivityEventRecord[];
@@ -474,6 +515,7 @@ export interface TicketDetailPayload {
   readonly evidence: AuditEvidence | null;
   readonly conversations: readonly ConversationSummary[];
   readonly summaryPacket: ProjectSummaryPacket | null;
+  readonly turnDigest?: TurnDigest | null;
   readonly memories?: readonly ProjectMemoryRecord[];
   readonly catalogSessions?: readonly SessionCatalogRecord[];
 }
