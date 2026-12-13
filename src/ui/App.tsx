@@ -312,8 +312,12 @@ export const App: React.FC<AppProps> = ({
       const bridge = bridgeRef.current;
       if (!bridge) return;
       if (params.action === 'sync') setSyncingMemory(true);
+      setErrorMsg(null);
       try {
         const res: UiMemoryControlResult = await bridge.controlMemory(params);
+        if (res.stats) {
+          setLiveState((prev) => (prev ? { ...prev, memoryStats: res.stats } : prev));
+        }
         if (detail && (detail.project || detail.ticket)) {
           const refreshedDetail = await bridge.getTicketDetail({
             ticketId: detail.ticket?.id,
@@ -323,14 +327,20 @@ export const App: React.FC<AppProps> = ({
         }
         await refreshLiveState();
         if (params.action === 'sync') {
-          const countText = res.stats
-            ? `（记忆 ${res.stats.totalActiveMemories} 条 · 会话 ${res.stats.indexedSessionsCount} 个）`
+          const reportText = res.report
+            ? `扫描 ${res.report.projectsScanned} 个项目（更新 ${res.report.briefsUpdated + res.report.codexRolloutsSaved} 条），`
             : '';
-          setNoticeMsg(`全机记忆与会话索引同步完成${countText}`);
+          const countText = res.stats
+            ? `共 ${res.stats.totalActiveMemories} 条记忆 · ${res.stats.indexedSessionsCount} 个会话`
+            : '已完成同步';
+          const pathText = liveState?.settings?.activeDbPath
+            ? ` · 存储于 ${liveState.settings.activeDbPath}`
+            : '';
+          setNoticeMsg(`✓ 全机记忆与会话索引同步完成：${reportText}${countText}${pathText}`);
         } else if (params.action === 'archive') {
-          setNoticeMsg('已将过时记忆标为作废');
+          setNoticeMsg('✓ 已将过时记忆标为作废');
         } else {
-          setNoticeMsg('已记录项目长期记忆');
+          setNoticeMsg('✓ 已记录项目长期记忆');
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -338,7 +348,7 @@ export const App: React.FC<AppProps> = ({
         if (params.action === 'sync') setSyncingMemory(false);
       }
     },
-    [detail, refreshLiveState],
+    [detail, liveState?.settings?.activeDbPath, refreshLiveState],
   );
 
   const handleSettingsControl = useCallback(
@@ -346,8 +356,19 @@ export const App: React.FC<AppProps> = ({
       const bridge = bridgeRef.current;
       if (!bridge) return;
       setSettingsBusy(true);
+      setErrorMsg(null);
       try {
         const res: UiSettingsControlResult = await bridge.controlSettings(params);
+        setLiveState((prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: res.settings,
+                memoryStats: res.stats ?? prev.memoryStats,
+                availableModels: res.availableModels ?? prev.availableModels,
+              }
+            : prev,
+        );
         if (detail && (detail.project || detail.ticket)) {
           const refreshedDetail = await bridge.getTicketDetail({
             ticketId: detail.ticket?.id,
@@ -357,17 +378,24 @@ export const App: React.FC<AppProps> = ({
         }
         await refreshLiveState();
         if (params.action === 'grant_memory_consent') {
-          const syncedText = res.stats
-            ? `（已建档 ${res.stats.totalActiveMemories} 条记忆 · 索引 ${res.stats.indexedSessionsCount} 个会话）`
+          const scannedText = res.syncReport
+            ? `扫描 ${res.syncReport.projectsScanned} 个项目（新增/更新 ${res.syncReport.briefsUpdated + res.syncReport.codexRolloutsSaved} 条），`
             : '';
-          setNoticeMsg(`已授权并完成全机记忆初始化${syncedText}`);
+          const countText = res.stats
+            ? `共 ${res.stats.totalActiveMemories} 条有效记忆 · ${res.stats.indexedSessionsCount} 个会话`
+            : '已完成扫描';
+          const locText = res.migratedDb
+            ? `已迁移并存储于 ${res.settings.activeDbPath}`
+            : `存储于 ${res.settings.activeDbPath}`;
+          setNoticeMsg(`✓ Memory 已完成建立：${scannedText}${countText} · ${locText}`);
+          setSettingsOpen(false);
         } else if (params.action === 'decline_memory_consent') {
           setNoticeMsg('已暂缓自动全机记忆扫描；需要时可在「⚙ 模型与记忆」中随时开启');
         } else {
           setNoticeMsg(
             res.migratedDb
-              ? `已迁移记忆库并保存设置（${res.settings.activeDbPath}）`
-              : '已保存模型与记忆配置',
+              ? `✓ 已迁移记忆库并保存设置：${res.settings.activeDbPath}`
+              : `✓ 已保存模型与记忆配置（当前库：${res.settings.activeDbPath}）`,
           );
           setSettingsOpen(false);
         }
@@ -771,6 +799,15 @@ export const App: React.FC<AppProps> = ({
             {liveState?.memoryStats
               ? ` · 🧠 记忆 ${liveState.memoryStats.totalActiveMemories} · 会话 ${liveState.memoryStats.indexedSessionsCount}`
               : ''}
+            {liveState?.settings?.memoryConsent === 'granted' && (
+              <span
+                className="hub-storage-pill"
+                data-testid="hub-storage-pill"
+                title={liveState.settings.activeDbPath}
+              >
+                {` · 💾 ${liveState.settings.memoryStorageDir ?? '默认目录'}`}
+              </span>
+            )}
           </small>
           {surface !== 'inline' && (
             <button
@@ -795,6 +832,15 @@ export const App: React.FC<AppProps> = ({
           )}
         </div>
       </div>
+
+      {noticeMsg && (
+        <div className="notice-banner" data-testid="deck-notice-banner" role="status">
+          <span>{noticeMsg}</span>
+          <button type="button" className="btn btn-compact" onClick={() => setNoticeMsg(null)}>
+            知道了
+          </button>
+        </div>
+      )}
 
       {surface !== 'inline' && liveState?.settings?.memoryConsent === 'pending' && (
         <MemoryConsentBanner
@@ -1080,11 +1126,6 @@ export const App: React.FC<AppProps> = ({
           {errorMsg}
         </div>
       )}
-      {noticeMsg && (
-        <div className="card-meta" style={{ margin: '6px 18px 0' }}>
-          {noticeMsg}
-        </div>
-      )}
 
       <main className="tree-canvas">
         <div className="tree-stage" ref={treeRef}>
@@ -1175,6 +1216,7 @@ export const App: React.FC<AppProps> = ({
         <SettingsModal
           open={settingsOpen}
           settings={liveState.settings}
+          memoryStats={liveState.memoryStats}
           availableModels={liveState.availableModels ?? []}
           busy={settingsBusy}
           onClose={() => setSettingsOpen(false)}

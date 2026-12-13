@@ -314,26 +314,51 @@ function createMockBridge(opts: {
       },
     }),
   );
+  let currentSettings = opts.state.settings;
   const controlSettings = vi.fn(
-    async (params: UiSettingsControlInput): Promise<UiSettingsControlResult> => ({
-      settings: {
-        memoryConsent: params.action === 'grant_memory_consent' ? 'granted' : 'granted',
+    async (params: UiSettingsControlInput): Promise<UiSettingsControlResult> => {
+      const nextSettings = {
+        memoryConsent: (
+          params.action === 'grant_memory_consent'
+            ? 'granted'
+            : params.action === 'decline_memory_consent'
+              ? 'declined'
+              : (currentSettings?.memoryConsent ?? 'granted')
+        ) as 'pending' | 'granted' | 'declined',
         memoryConsentAt: '2026-12-13T02:06:00Z',
-        memoryStorageDir: params.memoryStorageDir ?? null,
-        activeDbPath: params.memoryStorageDir
-          ? `${params.memoryStorageDir}\\superagent.db`
-          : 'C:\\mock\\plugin_data\\superagent.db',
+        memoryStorageDir:
+          params.memoryStorageDir !== undefined
+            ? params.memoryStorageDir || null
+            : (currentSettings?.memoryStorageDir ?? null),
+        activeDbPath:
+          (params.memoryStorageDir !== undefined
+            ? params.memoryStorageDir || null
+            : (currentSettings?.memoryStorageDir ?? null))
+            ? `${params.memoryStorageDir ?? currentSettings?.memoryStorageDir}\\superagent.db`
+            : 'C:\\mock\\plugin_data\\superagent.db',
         defaultDbPath: 'C:\\mock\\plugin_data\\superagent.db',
         models: {
-          superagent: params.models?.superagent ?? 'pro',
-          worker: params.models?.worker ?? 'flash',
-          auditor: params.models?.auditor ?? 'pro',
+          superagent: params.models?.superagent ?? currentSettings?.models.superagent ?? 'pro',
+          worker: params.models?.worker ?? currentSettings?.models.worker ?? 'flash',
+          auditor: params.models?.auditor ?? currentSettings?.models.auditor ?? 'pro',
         },
-      },
-      availableModels: opts.state.availableModels,
-      migratedDb: Boolean(params.memoryStorageDir),
-      stats: opts.state.memoryStats,
-    }),
+      };
+      currentSettings = nextSettings;
+      return {
+        settings: nextSettings,
+        availableModels: opts.state.availableModels,
+        migratedDb: Boolean(params.memoryStorageDir),
+        syncReport: {
+          syncedAt: '2026-12-13T02:06:00Z',
+          projectsScanned: 24,
+          sessionsIndexed: 78,
+          briefsUpdated: 21,
+          codexFilesScanned: 46,
+          codexRolloutsSaved: 46,
+        },
+        stats: opts.state.memoryStats,
+      };
+    },
   );
   const sendSuperAgentMessage = vi.fn(
     opts.sendSuperAgentMessageImpl ??
@@ -464,7 +489,7 @@ function createMockBridge(opts: {
   const bridge: DeckBridge = {
     connect: async () => ({ capabilities: opts.capabilities, surfaceHint: opts.surfaceHint }),
     disconnect: () => {},
-    getLiveState: async () => opts.state,
+    getLiveState: async () => ({ ...opts.state, settings: currentSettings }),
     getTicketDetail,
     controlTicket,
     dispatchTicket,
@@ -1336,6 +1361,12 @@ describe('SuperAgent Deck UI', () => {
       memoryStorageDir: 'D:\\SuperAgentMemory',
       includeCodex: true,
     });
+    const noticeBanner = container.querySelector('[data-testid="deck-notice-banner"]');
+    expect(noticeBanner?.textContent).toContain('Memory 已完成建立');
+    expect(noticeBanner?.textContent).toContain('D:\\SuperAgentMemory\\superagent.db');
+    expect(container.querySelector('[data-testid="hub-storage-pill"]')?.textContent).toContain(
+      'D:\\SuperAgentMemory',
+    );
 
     // 2) 打开设置弹窗修改三角色默认模型与存储目录
     const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;
@@ -1343,6 +1374,12 @@ describe('SuperAgent Deck UI', () => {
       openSettingsBtn.click();
     });
     expect(container.querySelector('[data-testid="settings-panel"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="settings-consent-status"]')?.textContent).toContain(
+      '已授权并启用',
+    );
+    expect(container.querySelector('[data-testid="settings-memory-stats"]')?.textContent).toContain(
+      '4 条有效记忆',
+    );
     const workerSelect = container.querySelector('[data-testid="model-select-worker"]') as HTMLSelectElement;
     const auditorSelect = container.querySelector('[data-testid="model-select-auditor"]') as HTMLSelectElement;
     const saveSettingsBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;

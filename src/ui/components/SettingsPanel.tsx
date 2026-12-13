@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import type { DeckUserSettings, ModelOption, RoleModelSettings } from '../../core/types.js';
+import type {
+  DeckUserSettings,
+  MemoryConsentStatus,
+  MemoryStats,
+  ModelOption,
+  RoleModelSettings,
+} from '../../core/types.js';
 import type { UiSettingsControlInput } from '../bridge.js';
 
 export interface MemoryConsentBannerProps {
@@ -86,11 +92,18 @@ export const MemoryConsentBanner: React.FC<MemoryConsentBannerProps> = ({
 export interface SettingsModalProps {
   readonly open: boolean;
   readonly settings: DeckUserSettings;
+  readonly memoryStats?: MemoryStats | null;
   readonly availableModels: readonly ModelOption[];
   readonly busy: boolean;
   readonly onClose: () => void;
   readonly onSave: (params: UiSettingsControlInput) => Promise<void>;
 }
+
+const CONSENT_LABELS: Record<MemoryConsentStatus, string> = {
+  granted: '已授权并启用（已完成建库）',
+  pending: '待授权（尚未开启全机自动扫描）',
+  declined: '已暂缓开启',
+};
 
 function formatModelOptionLabel(opt: ModelOption): string {
   return typeof opt.remainingPct === 'number'
@@ -115,6 +128,7 @@ function buildOptionsWithCurrent(
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
+  memoryStats,
   availableModels,
   busy,
   onClose,
@@ -220,12 +234,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <section className="drawer-section" style={{ marginTop: 10 }}>
           <strong style={{ fontSize: 13 }}>💾 Memory 数据库存储位置与授权</strong>
-          <div className="card-meta" style={{ marginTop: 4 }}>
-            当前授权状态：<strong>{settings.memoryConsent}</strong>
+          <div className="card-meta" style={{ marginTop: 4 }} data-testid="settings-consent-status">
+            当前授权状态：<strong>{CONSENT_LABELS[settings.memoryConsent]}</strong>
           </div>
           <div className="card-meta mono" style={{ marginTop: 2, wordBreak: 'break-all' }}>
             当前活跃库：{settings.activeDbPath}
           </div>
+          {memoryStats && (
+            <div className="card-meta" style={{ marginTop: 2 }} data-testid="settings-memory-stats">
+              当前库规模：已建档 <strong>{memoryStats.totalActiveMemories}</strong> 条有效记忆 · 索引{' '}
+              <strong>{memoryStats.indexedSessionsCount}</strong> 个历史会话
+            </div>
+          )}
 
           <div className="settings-field" style={{ marginTop: 10 }}>
             <label htmlFor="settings-storage-dir-input">
