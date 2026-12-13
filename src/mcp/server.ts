@@ -16,6 +16,8 @@ import {
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import { resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
+import { buildMemoryContextBlock } from '../core/memory-context.js';
+import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
 import {
   getTranscriptPath,
   isDirectEntryModule,
@@ -29,6 +31,9 @@ import {
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
+  MemoryKind,
+  MemoryStatus,
+  MemoryVerificationTier,
   ResolvedPaths,
   TicketControlAction,
   TicketRecord,
@@ -138,6 +143,15 @@ export function createSuperAgentServer(
   const env = options.env ?? process.env;
   const paths = resolvePaths({ ...options, env });
   const store = openLedgerDb(paths.superagentDbPath);
+
+  // 启动即冷启动扫描本机全部项目、顶级会话目录与只读 Codex memories_v2（fail-open 不阻塞启动）
+  try {
+    syncAllLocalMemoriesAndSessions(store, paths);
+  } catch (err) {
+    process.stderr.write(
+      `[superagent-deck] memory startup sync skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const bundledHtmlPath =
@@ -873,6 +887,298 @@ export function createSuperAgentServer(
         return {
           isError: true,
           content: [{ type: 'text', text: `ui_send_message 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
+  // 14. memory_recall — 召回项目长期记忆、会话索引与受控上下文
+  mcpServer.registerTool(
+    'memory_recall',
+    {
+      title: '召回项目长期记忆',
+      description:
+        '按关键词或项目 ID 检索 SuperAgent 长期工程记忆（FTS5 + 中文 2-gram）与全机历史会话目录。',
+      inputSchema: {
+        query: z.string().optional().describe('检索关键词（可选）'),
+        projectId: z.string().optional().describe('限定项目 UUID 或 global'),
+        kind: z
+          .enum([
+            'project_brief',
+            'decision',
+            'constraint',
+            'pitfall',
+            'milestone',
+            'user_note',
+            'session_summary',
+            'codex_rollout',
+          ])
+          .optional()
+          .describe('可选记忆类别过滤'),
+        limit: z.number().int().min(1).max(50).optional().describe('最多返回条数，默认 12'),
+        budgetChars: z
+          .number()
+          .int()
+          .min(300)
+          .max(8000)
+          .optional()
+          .describe('拼装上下文块字符预算，默认 1800'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const limit = args.limit ?? 12;
+      const memories = args.query?.trim()
+        ? store.searchMemories({
+            query: args.query,
+            projectId: args.projectId,
+            kind: args.kind as MemoryKind | undefined,
+            limit,
+          })
+        : store.listMemories({
+            projectId: args.projectId,
+            kind: args.kind as MemoryKind | undefined,
+            status: 'active',
+            limit,
+          });
+      const queriedSessions = store.listSessionCatalog({
+        projectId: args.projectId,
+        query: args.query,
+        limit: Math.min(limit, 15),
+      });
+      const sessions =
+        queriedSessions.length === 0 && args.projectId
+          ? store.listSessionCatalog({
+              projectId: args.projectId,
+              limit: Math.min(limit, 10),
+            })
+          : queriedSessions;
+      const contextBlock = buildMemoryContextBlock(store, {
+        query: args.query,
+        projectId: args.projectId,
+        budgetChars: args.budgetChars ?? 1800,
+      });
+      const stats = store.getMemoryStats();
+      const payload = { stats, memories, sessions, contextBlock };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 15. memory_save — 沉淀项目决策、背景约束、踩坑与里程碑（同 factKey 自动取代旧版本）
+  mcpServer.registerTool(
+    'memory_save',
+    {
+      title: '沉淀项目长期记忆',
+      description:
+        '记录项目技术决策、背景约束、踩坑结论、里程碑或用户补充情况；指定 factKey 时自动取代旧版本，严禁夸大验证等级。',
+      inputSchema: {
+        projectId: z.string().describe('目标项目 UUID 或 global'),
+        kind: z
+          .enum([
+            'project_brief',
+            'decision',
+            'constraint',
+            'pitfall',
+            'milestone',
+            'user_note',
+            'session_summary',
+          ])
+          .describe('记忆类别'),
+        content: z.string().describe('精炼、准确且包含边界条件的事实内容'),
+        title: z.string().optional().describe('可选简短标题'),
+        factKey: z.string().optional().describe('可选稳定事实键，同项目同 key 写入时取代旧条目'),
+        verificationTier: z
+          .enum([
+            'user_stated',
+            'verified_offline',
+            'verified_real_device',
+            'inferred',
+            'system_indexed',
+          ])
+          .optional()
+          .describe('事实证据等级，默认 user_stated'),
+        sourceConversationId: z.string().optional().describe('来源对话 ID'),
+        evidence: z.string().optional().describe('支撑依据（命令/日志/对话说明）'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const projects = [...loadProjects(paths.projectsDir), createOutsideProject()];
+        const matched = projects.find((p) => p.id === args.projectId);
+        const projectName =
+          matched?.name ?? (args.projectId === 'global' ? '跨项目全局' : args.projectId);
+
+        const memory = store.saveMemory({
+          projectId: args.projectId,
+          projectName,
+          kind: args.kind as MemoryKind,
+          title: args.title,
+          content: args.content,
+          factKey: args.factKey,
+          verificationTier: (args.verificationTier ?? 'user_stated') as MemoryVerificationTier,
+          sourceType: 'superagent',
+          sourceConversationId: args.sourceConversationId,
+          evidence: args.evidence,
+        });
+
+        store.insertActivityEvent(
+          args.sourceConversationId?.trim() || memory.id,
+          args.projectId === 'global' ? null : args.projectId,
+          'report',
+          { memorySaved: memory.id, kind: memory.kind, factKey: memory.factKey },
+        );
+
+        const payload = { memory, stats: store.getMemoryStats() };
+        return {
+          content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `memory_save 失败: ${message}` }],
+        };
+      }
+    },
+  );
+
+  // 16. memory_sync — 重新扫描全机项目、会话索引与 Codex memories_v2
+  mcpServer.registerTool(
+    'memory_sync',
+    {
+      title: '同步全机项目记忆与会话目录',
+      description:
+        '扫描全部本地 Antigravity 项目、顶级会话目录并只读导入 ~/.codex/memories_v2/rollout_summaries，刷新 project_brief。',
+      inputSchema: {
+        includeCodex: z
+          .boolean()
+          .optional()
+          .describe('是否只读导入 ~/.codex/memories_v2/rollout_summaries，默认 true'),
+      },
+      _meta: {
+        ui: { visibility: ['model', 'app'] },
+      },
+    },
+    async (args) => {
+      const report = syncAllLocalMemoriesAndSessions(store, paths, {
+        includeCodex: args.includeCodex ?? true,
+      });
+      const payload = { report, stats: store.getMemoryStats() };
+      return {
+        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 17. ui_memory_control — 纯前端记忆管理接口（visibility: ["app"]）
+  mcpServer.registerTool(
+    'ui_memory_control',
+    {
+      title: 'Deck 前端记忆管理',
+      description: 'App-only 记忆保存、作废与全机同步控制接口',
+      inputSchema: {
+        action: z.enum(['save', 'archive', 'sync']).describe('记忆操作：save / archive / sync'),
+        projectId: z.string().optional().describe('项目 ID（save 时必填）'),
+        memoryId: z.string().optional().describe('记忆 ID（archive 时必填）'),
+        kind: z
+          .enum([
+            'project_brief',
+            'decision',
+            'constraint',
+            'pitfall',
+            'milestone',
+            'user_note',
+            'session_summary',
+          ])
+          .optional()
+          .describe('记忆类别，默认 user_note'),
+        title: z.string().optional().describe('可选标题'),
+        content: z.string().optional().describe('记忆内容（save 时必填）'),
+        factKey: z.string().optional().describe('可选稳定事实键'),
+        includeCodex: z.boolean().optional().describe('sync 时是否扫描 Codex 历史记忆'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'sync') {
+          const report = syncAllLocalMemoriesAndSessions(store, paths, {
+            includeCodex: args.includeCodex ?? true,
+          });
+          const payload = { report, stats: store.getMemoryStats() };
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            structuredContent: payload as unknown as Record<string, unknown>,
+          };
+        }
+
+        if (args.action === 'archive') {
+          const memoryId = args.memoryId?.trim();
+          if (!memoryId) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: 'archive 操作必须提供 memoryId' }],
+            };
+          }
+          const updated = store.updateMemoryStatus(memoryId, 'archived' as MemoryStatus);
+          if (!updated) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: `未找到记忆条目: ${memoryId}` }],
+            };
+          }
+          const payload = { memory: updated, stats: store.getMemoryStats() };
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            structuredContent: payload as unknown as Record<string, unknown>,
+          };
+        }
+
+        const projectId = args.projectId?.trim();
+        const content = args.content?.trim();
+        if (!projectId || !content) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'save 操作必须提供 projectId 与 content' }],
+          };
+        }
+        const projects = [...loadProjects(paths.projectsDir), createOutsideProject()];
+        const matched = projects.find((p) => p.id === projectId);
+        const projectName =
+          matched?.name ?? (projectId === 'global' ? '跨项目全局' : projectId);
+
+        const memory = store.saveMemory({
+          projectId,
+          projectName,
+          kind: (args.kind ?? 'user_note') as MemoryKind,
+          title: args.title,
+          content,
+          factKey: args.factKey,
+          verificationTier: 'user_stated',
+          sourceType: 'user_deck',
+        });
+        const payload = { memory, stats: store.getMemoryStats() };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_memory_control 失败: ${message}` }],
         };
       }
     },

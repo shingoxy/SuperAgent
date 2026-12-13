@@ -13,6 +13,8 @@ import {
   type HostCapabilitiesSummary,
   type UiDispatchTicketInput,
   type UiDispatchTicketResult,
+  type UiMemoryControlInput,
+  type UiMemoryControlResult,
   type UiSendChatInput,
   type UiSendChatResult,
 } from './bridge';
@@ -91,6 +93,7 @@ export const App: React.FC<AppProps> = ({
   const [composerOpen, setComposerOpen] = useState(true);
   const [composerMode, setComposerMode] = useState<ComposerMode>('chat');
   const [composerTargetId, setComposerTargetId] = useState('__superagent__');
+  const [syncingMemory, setSyncingMemory] = useState(false);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
@@ -288,6 +291,40 @@ export const App: React.FC<AppProps> = ({
       return result;
     },
     [refreshLiveState],
+  );
+
+  const handleMemoryControl = useCallback(
+    async (params: UiMemoryControlInput): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      if (params.action === 'sync') setSyncingMemory(true);
+      try {
+        const res: UiMemoryControlResult = await bridge.controlMemory(params);
+        if (detail && (detail.project || detail.ticket)) {
+          const refreshedDetail = await bridge.getTicketDetail({
+            ticketId: detail.ticket?.id,
+            projectId: detail.project?.id ?? detail.ticket?.projectId,
+          });
+          setDetail(refreshedDetail);
+        }
+        await refreshLiveState();
+        if (params.action === 'sync') {
+          const countText = res.stats
+            ? `（记忆 ${res.stats.totalActiveMemories} 条 · 会话 ${res.stats.indexedSessionsCount} 个）`
+            : '';
+          setNoticeMsg(`全机记忆与会话索引同步完成${countText}`);
+        } else if (params.action === 'archive') {
+          setNoticeMsg('已将过时记忆标为作废');
+        } else {
+          setNoticeMsg('已记录项目长期记忆');
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (params.action === 'sync') setSyncingMemory(false);
+      }
+    },
+    [detail, refreshLiveState],
   );
 
   const handleDispatch = useCallback(
@@ -555,9 +592,25 @@ export const App: React.FC<AppProps> = ({
     >
       <div className="hub-title-row">
         <strong className="hub-title">SuperAgent Deck</strong>
-        <small className="card-meta">
-          {kpis ? `${kpis.totalProjects} 项目 · 活跃对话 ${kpis.activeConversations}` : '连接中...'}
-        </small>
+        <div className="hub-meta-actions">
+          <small className="card-meta" data-testid="hub-memory-stats">
+            {kpis ? `${kpis.totalProjects} 项目 · 活跃对话 ${kpis.activeConversations}` : '连接中...'}
+            {liveState?.memoryStats
+              ? ` · 🧠 记忆 ${liveState.memoryStats.totalActiveMemories} · 会话 ${liveState.memoryStats.indexedSessionsCount}`
+              : ''}
+          </small>
+          {surface !== 'inline' && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="sync-memory-btn"
+              disabled={syncingMemory}
+              onClick={() => void handleMemoryControl({ action: 'sync', includeCodex: true })}
+            >
+              {syncingMemory ? '同步中...' : '同步记忆'}
+            </button>
+          )}
+        </div>
       </div>
 
       <p className="hub-stats">
@@ -916,6 +969,7 @@ export const App: React.FC<AppProps> = ({
             setSelectedCardKey(null);
           }}
           onControl={(action, note) => void handleControl(action, null, note)}
+          onMemoryControl={handleMemoryControl}
         />
       )}
     </div>

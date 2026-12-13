@@ -7,7 +7,11 @@ import {
 import { z } from 'zod/v4';
 import type {
   DeckLiveState,
+  MemoryKind,
+  MemoryStats,
+  MemorySyncReport,
   ProjectInfo,
+  ProjectMemoryRecord,
   TicketControlAction,
   TicketDetailPayload,
   TicketRecord,
@@ -57,6 +61,23 @@ export interface UiSendChatResult {
   readonly lsSource: 'env' | 'daemon_hub' | 'none';
 }
 
+export interface UiMemoryControlInput {
+  readonly action: 'save' | 'archive' | 'sync';
+  readonly projectId?: string;
+  readonly memoryId?: string;
+  readonly kind?: MemoryKind;
+  readonly title?: string;
+  readonly content?: string;
+  readonly factKey?: string;
+  readonly includeCodex?: boolean;
+}
+
+export interface UiMemoryControlResult {
+  readonly stats?: MemoryStats;
+  readonly memory?: ProjectMemoryRecord;
+  readonly report?: MemorySyncReport;
+}
+
 export interface HostCapabilitiesSummary {
   readonly canCallTools: boolean;
   readonly canMessage: boolean;
@@ -91,6 +112,7 @@ export interface DeckBridge {
   }): Promise<Record<string, unknown>>;
   dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult>;
   sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult>;
+  controlMemory(params: UiMemoryControlInput): Promise<UiMemoryControlResult>;
   sendMessageToAgent(text: string): Promise<boolean>;
   attachContextToAgent(label: string, text: string): Promise<boolean>;
   openWorkspaceFolder(localPath: string): Promise<boolean>;
@@ -245,6 +267,21 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ui_send_message 发送失败');
       }
       return res.structuredContent as unknown as UiSendChatResult;
+    },
+
+    async controlMemory(params: UiMemoryControlInput): Promise<UiMemoryControlResult> {
+      const res = await app.callServerTool({
+        name: 'ui_memory_control',
+        arguments: { ...params },
+      });
+      if (res.isError) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_memory_control 操作失败');
+      }
+      return (res.structuredContent ?? {}) as unknown as UiMemoryControlResult;
     },
 
     async sendMessageToAgent(text: string): Promise<boolean> {

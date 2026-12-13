@@ -1,11 +1,13 @@
-import React from 'react';
-import type { TicketControlAction, TicketDetailPayload } from '../../core/types.js';
+import React, { useState } from 'react';
+import type { MemoryKind, TicketControlAction, TicketDetailPayload } from '../../core/types.js';
+import type { UiMemoryControlInput } from '../bridge.js';
 
 export interface DetailDrawerProps {
   readonly detail: TicketDetailPayload | null;
   readonly loading: boolean;
   readonly onClose: () => void;
   readonly onControl: (action: TicketControlAction, note?: string) => void;
+  readonly onMemoryControl?: (params: UiMemoryControlInput) => Promise<void> | void;
 }
 
 export const DetailDrawer: React.FC<DetailDrawerProps> = ({
@@ -13,7 +15,12 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   loading,
   onClose,
   onControl,
+  onMemoryControl,
 }) => {
+  const [memKind, setMemKind] = useState<MemoryKind>('user_note');
+  const [memText, setMemText] = useState('');
+  const [memBusy, setMemBusy] = useState(false);
+
   if (loading) {
     return (
       <div className="drawer-backdrop" onClick={onClose}>
@@ -35,7 +42,45 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 
   if (!detail) return null;
 
-  const { ticket, project, evidence, reports, attentions, events, summaryPacket } = detail;
+  const {
+    ticket,
+    project,
+    evidence,
+    reports,
+    attentions,
+    events,
+    summaryPacket,
+    memories = [],
+    catalogSessions = [],
+  } = detail;
+  const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
+
+  const handleSaveMemory = async () => {
+    const trimmed = memText.trim();
+    if (!trimmed || !memoryProjectId || !onMemoryControl || memBusy) return;
+    setMemBusy(true);
+    try {
+      await onMemoryControl({
+        action: 'save',
+        projectId: memoryProjectId,
+        kind: memKind,
+        content: trimmed,
+      });
+      setMemText('');
+    } finally {
+      setMemBusy(false);
+    }
+  };
+
+  const handleArchiveMemory = async (memoryId: string) => {
+    if (!onMemoryControl || memBusy) return;
+    setMemBusy(true);
+    try {
+      await onMemoryControl({ action: 'archive', memoryId });
+    } finally {
+      setMemBusy(false);
+    }
+  };
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -210,6 +255,106 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
             )}
           </section>
         </div>
+
+        <section className="drawer-section" style={{ marginTop: 10 }} data-testid="drawer-memories">
+          <div className="card-head">
+            <strong style={{ fontSize: 12.5 }}>
+              🧠 项目长期记忆 ({memories.length})
+            </strong>
+            <span className="card-meta">
+              已索引历史会话 {catalogSessions.length} 个
+            </span>
+          </div>
+
+          {memoryProjectId && onMemoryControl && (
+            <div className="memory-add-row">
+              <select
+                className="composer-select"
+                aria-label="记忆类型"
+                value={memKind}
+                disabled={memBusy}
+                onChange={(e) => setMemKind(e.target.value as MemoryKind)}
+              >
+                <option value="user_note">情况说明</option>
+                <option value="constraint">红线约束</option>
+                <option value="decision">技术拍板</option>
+                <option value="pitfall">踩坑教训</option>
+                <option value="milestone">阶段里程碑</option>
+              </select>
+              <input
+                type="text"
+                className="composer-input"
+                data-testid="drawer-memory-input"
+                placeholder="补充该项目长期事实或约束（如：暂不上板，只跑离线检查）..."
+                value={memText}
+                disabled={memBusy}
+                onChange={(e) => setMemText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSaveMemory();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                data-testid="drawer-memory-save-btn"
+                disabled={memBusy || !memText.trim()}
+                onClick={() => void handleSaveMemory()}
+              >
+                记住此条
+              </button>
+            </div>
+          )}
+
+          {memories.length === 0 ? (
+            <div className="card-meta" style={{ marginTop: 8 }}>
+              暂无已沉淀的项目长期记忆；可通过上方补充或让 SuperAgent 在对话中自动记录。
+            </div>
+          ) : (
+            <div className="memory-list">
+              {memories.map((mem) => (
+                <div key={mem.id} className="memory-item" data-testid={`memory-item-${mem.id}`}>
+                  <div className="memory-item-head">
+                    <div className="memory-badges">
+                      <span className="stamp st-blue">{mem.kind}</span>
+                      <span className="stamp">{mem.verificationTier}</span>
+                      {mem.factKey && <span className="card-meta mono">{mem.factKey}</span>}
+                    </div>
+                    {onMemoryControl && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid={`archive-memory-${mem.id}`}
+                        disabled={memBusy}
+                        onClick={() => void handleArchiveMemory(mem.id)}
+                      >
+                        作废
+                      </button>
+                    )}
+                  </div>
+                  <div className="memory-title">{mem.title}</div>
+                  <div className="card-meta" style={{ whiteSpace: 'pre-wrap' }}>
+                    {mem.content}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {catalogSessions.length > 0 && (
+            <div className="memory-session-list" data-testid="drawer-catalog-sessions">
+              <strong style={{ fontSize: 12 }}>目录内关联会话</strong>
+              {catalogSessions.slice(0, 6).map((sess) => (
+                <div key={sess.conversationId} className="card-meta">
+                  • {sess.title} <span className="mono">({sess.conversationId.slice(0, 8)})</span>
+                  {sess.notFullyIdle ? ' · [运行中]' : ''}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         {(attentions.length > 0 || events.length > 0) && (
           <div className="drawer-section" style={{ marginTop: 10 }}>

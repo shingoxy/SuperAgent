@@ -35,6 +35,32 @@ export type ActivityEventType =
   | 'audit'
   | 'chat';
 
+export type MemoryKind =
+  | 'project_brief'
+  | 'decision'
+  | 'constraint'
+  | 'pitfall'
+  | 'milestone'
+  | 'user_note'
+  | 'session_summary'
+  | 'codex_rollout';
+
+export type MemoryStatus = 'active' | 'superseded' | 'archived';
+
+export type MemoryVerificationTier =
+  | 'user_stated'
+  | 'verified_offline'
+  | 'verified_real_device'
+  | 'inferred'
+  | 'system_indexed';
+
+export type MemorySourceType =
+  | 'superagent'
+  | 'user_deck'
+  | 'antigravity_conv'
+  | 'codex_v2'
+  | 'audit';
+
 export type ProjectStatus =
   | 'attention'
   | 'blocked'
@@ -63,6 +89,7 @@ export interface ResolvedPaths {
   readonly summariesDbPath: string;
   readonly brainDir: string;
   readonly daemonDir: string;
+  readonly codexMemoriesV2Dir: string;
 }
 
 export interface ProjectInfo {
@@ -378,9 +405,61 @@ export interface DeckLiveState {
   };
   readonly kpis: DeckKpis;
   readonly superAgentBrief: SuperAgentBrief;
+  readonly memoryStats?: MemoryStats;
   readonly attentionQueue: readonly AttentionRecord[];
   readonly projects: readonly ProjectDeckCard[];
   readonly recentEvents: readonly ActivityEventRecord[];
+}
+
+export interface ProjectMemoryRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly kind: MemoryKind;
+  readonly factKey: string | null;
+  readonly title: string;
+  readonly content: string;
+  readonly verificationTier: MemoryVerificationTier;
+  readonly status: MemoryStatus;
+  readonly sourceType: MemorySourceType;
+  readonly sourceConversationId: string | null;
+  readonly sourceRef: string | null;
+  readonly evidence: string;
+  readonly supersedesId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface SessionCatalogRecord {
+  readonly conversationId: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly title: string;
+  readonly preview: string;
+  readonly status: string;
+  readonly stepCount: number;
+  readonly lastModifiedTime: string;
+  readonly lastModifiedMs: number;
+  readonly notFullyIdle: boolean;
+  readonly topics: readonly string[];
+  readonly indexedAt: string;
+}
+
+export interface MemoryStats {
+  readonly totalActiveMemories: number;
+  readonly projectBriefCount: number;
+  readonly indexedSessionsCount: number;
+  readonly codexRolloutsCount: number;
+  readonly lastSyncAt: string | null;
+}
+
+export interface MemorySyncReport {
+  readonly syncedAt: string;
+  readonly projectsScanned: number;
+  readonly sessionsIndexed: number;
+  readonly briefsUpdated: number;
+  readonly codexFilesScanned: number;
+  readonly codexRolloutsSaved: number;
 }
 
 export interface TicketDetailPayload {
@@ -395,4 +474,6 @@ export interface TicketDetailPayload {
   readonly evidence: AuditEvidence | null;
   readonly conversations: readonly ConversationSummary[];
   readonly summaryPacket: ProjectSummaryPacket | null;
+  readonly memories?: readonly ProjectMemoryRecord[];
+  readonly catalogSessions?: readonly SessionCatalogRecord[];
 }

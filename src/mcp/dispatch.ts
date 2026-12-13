@@ -4,6 +4,7 @@ import {
   resolveLanguageServerEndpoint,
   type ResolvedLsEndpoint,
 } from '../core/ls-discovery.js';
+import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import type {
   AssignmentRecord,
@@ -361,9 +362,15 @@ export async function dispatchTicket(
       ticket.id,
     ]),
   ];
+  const memoryBlock = buildMemoryContextBlock(store, {
+    query: `${title}\n${prompt}`,
+    projectId: project.id,
+    budgetChars: 1200,
+  });
+  const promptWithMemory = memoryBlock ? `${prompt}\n\n${memoryBlock}` : prompt;
   const fullPrompt = isSuperAgentRole
-    ? buildSuperAgentDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin)
-    : buildWorkerDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin);
+    ? buildSuperAgentDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin)
+    : buildWorkerDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin);
 
   // 分支 B：指定目标已有会话 ID（直接注入指令到该对话并激活工单）
   const targetConvId = input.targetConversationId?.trim();
@@ -561,16 +568,21 @@ export interface SendSuperAgentMessageResult {
 export function buildSuperAgentChatFirstTurnPrompt(
   message: string,
   contextProject?: ProjectInfo | null,
+  memoryContextBlock?: string,
 ): string {
   const headerLines = [
     '[SuperAgent 自由沟通模式 · 请自主判断用户意图]',
     '规则：用户的消息可能是普通聊天、项目背景/约束说明、进度询问或真正需要行动的任务。',
     '- 若为聊天、背景情况同步、状态询问或讨论：直接自然回应并记住背景，不要强行创建工单或向子项目派活；',
-    '- 若明确需要调查、修改代码或执行任务：自主调用 `project_inspect` / `ticket_dispatch` 规划并派单；',
+    '- 若用户同步了新的背景约束、关键拍板或纠正了旧状态：请调用 `memory_save` 沉淀到项目长期记忆；需要深查历史时先调 `memory_recall`；',
+    '- 若明确需要调查、修改代码或执行任务：结合项目记忆与会话索引先定位目标项目；仅当命中唯一高置信历史会话时才复用 `targetConversationId`，否则新开 Worker 对话或简短向用户确认后调用 `ticket_dispatch`；',
     '- 若意图介于两者之间：先回应或分析，再简短询问用户是否需要正式拆单派发。',
   ];
   if (contextProject) {
     headerLines.push(`关联背景项目：${contextProject.name} (projectId=${contextProject.id})`);
+  }
+  if (memoryContextBlock?.trim()) {
+    headerLines.push('', memoryContextBlock.trim());
   }
   return `${headerLines.join('\n')}\n\n---\n${message.trim()}`;
 }
@@ -637,13 +649,26 @@ export async function sendSuperAgentMessage(
     };
   }
 
+  const memoryContextBlock = buildMemoryContextBlock(store, {
+    query: message,
+    projectId: contextProject?.id,
+    budgetChars: 1600,
+  });
   const title = deriveChatTitle(message);
   const requestBody: Record<string, unknown> = {
     ...(contextProject ? { projectId: contextProject.id } : {}),
     title,
     tags: ['superagent-deck', 'superagent-chat'],
     model: input.model?.trim() || 'flash',
-    prompt: [{ text: buildSuperAgentChatFirstTurnPrompt(message, contextProject) }],
+    prompt: [
+      {
+        text: buildSuperAgentChatFirstTurnPrompt(
+          message,
+          contextProject,
+          memoryContextBlock,
+        ),
+      },
+    ],
   };
 
   const { ls, outcome } = await runWithLsEndpoint<{ readonly conversationId: string }>(

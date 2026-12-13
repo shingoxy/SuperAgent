@@ -19,9 +19,11 @@ function createTestFixtureEnv() {
   const summariesDbPath = path.join(root, 'conversation_summaries.db');
   const brainDir = path.join(root, 'brain');
   const daemonDir = path.join(root, 'daemon');
+  const codexMemoriesV2Dir = path.join(root, 'codex_v2');
   fs.mkdirSync(projectsDir, { recursive: true });
   fs.mkdirSync(brainDir, { recursive: true });
   fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(codexMemoriesV2Dir, { recursive: true });
 
   fs.writeFileSync(
     path.join(projectsDir, 'proj-1.json'),
@@ -168,7 +170,7 @@ function createTestFixtureEnv() {
     'utf8',
   );
 
-  return { root, dataDir, projectsDir, summariesDbPath, brainDir, daemonDir };
+  return { root, dataDir, projectsDir, summariesDbPath, brainDir, daemonDir, codexMemoriesV2Dir };
 }
 
 afterEach(() => {
@@ -190,6 +192,7 @@ describe('SuperAgent MCP Server', () => {
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
       daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
       env: { SUPERAGENT_DEV_HTML: devHtml },
     });
 
@@ -216,10 +219,14 @@ describe('SuperAgent MCP Server', () => {
           'attention_resolve',
           'worker_report',
           'worker_ask_attention',
+          'memory_recall',
+          'memory_save',
+          'memory_sync',
           'ui_get_live_state',
           'ui_get_ticket_detail',
           'ui_ticket_control',
           'ui_send_message',
+          'ui_memory_control',
         ].sort(),
       );
 
@@ -233,7 +240,13 @@ describe('SuperAgent MCP Server', () => {
       expect(overviewMeta['com.google.antigravity/ui']).toBeUndefined();
       expect((overviewMeta.ui as { resourceUri: string }).resourceUri).toBe(APP_RESOURCE_URI);
 
-      for (const appTool of ['ui_get_live_state', 'ui_get_ticket_detail', 'ui_ticket_control', 'ui_send_message']) {
+      for (const appTool of [
+        'ui_get_live_state',
+        'ui_get_ticket_detail',
+        'ui_ticket_control',
+        'ui_send_message',
+        'ui_memory_control',
+      ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
       }
@@ -253,6 +266,7 @@ describe('SuperAgent MCP Server', () => {
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
       daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
       env: {
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:59999',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
@@ -475,6 +489,7 @@ describe('SuperAgent MCP Server', () => {
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
       daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
       env: {},
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -539,6 +554,7 @@ describe('SuperAgent MCP Server', () => {
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
       daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
       env: {},
       fetchImpl: async (url, init) => {
         const u = String(url);
@@ -668,6 +684,7 @@ describe('SuperAgent MCP Server', () => {
       summariesDbPath: fx.summariesDbPath,
       brainDir: fx.brainDir,
       daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
       env: {},
       fetchImpl: async (url, init) => {
         const u = String(url);
@@ -735,6 +752,169 @@ describe('SuperAgent MCP Server', () => {
       const followUpText = ((cascadeBodies[0]?.items as Array<{ text: string }>)?.[0]?.text ?? '');
       expect(followUpText).toBe('顺便问下目前整体进展怎样');
       expect(followUpText).not.toContain('自由沟通模式');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('runs cold-start memory/session sync, supports memory_save/recall/sync/ui_memory_control, and injects memory context into chats', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(
+      path.join(fx.codexMemoriesV2Dir, '2026-12-13T01-00-00-demo1-hall_gain.md'),
+      [
+        'thread_id: th-demo-99',
+        'updated_at: 2026-12-13T01:00:00Z',
+        'cwd: D:\\Projects\\DemoGroup\\DemoProject',
+        'git_branch: main',
+        '',
+        '已完成 Gain 离线测试矩阵，待真机上电复核。',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(fx.daemonDir, 'hub_55557.json'),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: 55557,
+        csrfToken: 'mem-token',
+        lsVersion: '2.40.0',
+      }),
+    );
+
+    const createBodies: Array<Record<string, unknown>> = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+          return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
+        }
+        if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+          createBodies.push(body);
+          return new Response(JSON.stringify({ conversation: { id: 'conv-mem-chat-1' } }), { status: 200 });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) 启动冷启动同步应已将项目、session_catalog 与 codex_v2 落库
+      const liveRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const liveSc = liveRes.structuredContent as {
+        memoryStats?: {
+          totalActiveMemories: number;
+          indexedSessionsCount: number;
+          codexRolloutsCount: number;
+        };
+      };
+      expect(liveSc.memoryStats?.indexedSessionsCount).toBe(1);
+      expect(liveSc.memoryStats?.codexRolloutsCount).toBe(1);
+      expect((liveSc.memoryStats?.totalActiveMemories ?? 0) >= 2).toBe(true);
+
+      // 2) memory_save 保存约束并以 factKey 自动取代
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          projectId: 'proj-1',
+          kind: 'constraint',
+          factKey: 'hw:flash',
+          content: '板卡暂缺夹具，本周禁止上电烧录',
+          verificationTier: 'user_stated',
+        },
+      });
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          projectId: 'proj-1',
+          kind: 'constraint',
+          factKey: 'hw:flash',
+          content: '夹具已到位，可执行 Hall 闭环测试',
+          verificationTier: 'user_stated',
+        },
+      });
+
+      const recallRes = await client.callTool({
+        name: 'memory_recall',
+        arguments: { query: '夹具闭环', projectId: 'proj-1' },
+      });
+      const recallSc = recallRes.structuredContent as {
+        memories: Array<{ id: string; content: string }>;
+        sessions: Array<{ conversationId: string }>;
+        contextBlock: string;
+      };
+      expect(recallSc.memories.some((m) => m.content.includes('夹具已到位'))).toBe(true);
+      expect(recallSc.sessions.some((s) => s.conversationId === 'conv-rpc-1')).toBe(true);
+      expect(recallSc.contextBlock).toContain('DemoProject');
+
+      // 3) 自由对话新建会话时自动注入记忆上下文
+      await client.callTool({
+        name: 'ui_send_message',
+        arguments: { message: '帮我看下 DemoProject 下一步怎么测' },
+      });
+      const firstPrompt = ((createBodies[0]?.prompt as Array<{ text: string }>)?.[0]?.text ?? '');
+      expect(firstPrompt).toContain('SuperAgent 长期记忆上下文');
+      expect(firstPrompt).toContain('DemoProject');
+
+      // 4) ui_memory_control 支持前端保存、作废与同步，且 ui_get_ticket_detail 返回项目记忆与会话索引
+      const uiSaveRes = await client.callTool({
+        name: 'ui_memory_control',
+        arguments: {
+          action: 'save',
+          projectId: 'proj-1',
+          kind: 'user_note',
+          content: '前端补充：保持 Release 产物留档',
+        },
+      });
+      const savedId = (uiSaveRes.structuredContent as { memory: { id: string } }).memory.id;
+
+      const detailRes = await client.callTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { projectId: 'proj-1' },
+      });
+      const detailSc = detailRes.structuredContent as {
+        memories: Array<{ id: string }>;
+        catalogSessions: Array<{ conversationId: string }>;
+      };
+      expect(detailSc.memories.some((m) => m.id === savedId)).toBe(true);
+      expect(detailSc.catalogSessions.some((s) => s.conversationId === 'conv-rpc-1')).toBe(true);
+
+      await client.callTool({
+        name: 'ui_memory_control',
+        arguments: { action: 'archive', memoryId: savedId },
+      });
+      const detailAfter = await client.callTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { projectId: 'proj-1' },
+      });
+      const detailAfterSc = detailAfter.structuredContent as {
+        memories: Array<{ id: string }>;
+      };
+      expect(detailAfterSc.memories.some((m) => m.id === savedId)).toBe(false);
+
+      const syncRes = await client.callTool({
+        name: 'memory_sync',
+        arguments: { includeCodex: true },
+      });
+      const syncSc = syncRes.structuredContent as {
+        report: { codexRolloutsSaved: number; briefsUpdated: number };
+      };
+      expect(syncSc.report.codexRolloutsSaved).toBe(1);
+      expect(syncSc.report.briefsUpdated).toBe(1);
     } finally {
       await client.close();
       await srv.close();

@@ -25,6 +25,8 @@ import type {
   HostCapabilitiesSummary,
   UiDispatchTicketInput,
   UiDispatchTicketResult,
+  UiMemoryControlInput,
+  UiMemoryControlResult,
   UiSendChatInput,
   UiSendChatResult,
 } from '../../src/ui/bridge';
@@ -245,6 +247,13 @@ function makeMockState(cards: ProjectDeckCard[], viewHint?: DeckSurface): DeckLi
       reportOverdue: superAgentBrief.overdueCount,
     },
     superAgentBrief,
+    memoryStats: {
+      totalActiveMemories: 4,
+      projectBriefCount: 2,
+      indexedSessionsCount: 3,
+      codexRolloutsCount: 1,
+      lastSyncAt: '2026-12-13T02:05:00Z',
+    },
     attentionQueue: cards.flatMap((c) => (c.pendingAttention ? [c.pendingAttention] : [])),
     projects: cards,
     recentEvents: [],
@@ -277,6 +286,17 @@ function createMockBridge(opts: {
   const sendMessageToAgent = vi.fn(async () => true);
   const attachContextToAgent = vi.fn(async () => true);
   const controlTicket = vi.fn(async () => ({}));
+  const controlMemory = vi.fn(
+    async (_params: UiMemoryControlInput): Promise<UiMemoryControlResult> => ({
+      stats: {
+        totalActiveMemories: 5,
+        projectBriefCount: 2,
+        indexedSessionsCount: 3,
+        codexRolloutsCount: 1,
+        lastSyncAt: '2026-12-13T02:06:00Z',
+      },
+    }),
+  );
   const sendSuperAgentMessage = vi.fn(
     opts.sendSuperAgentMessageImpl ??
       (async (params: UiSendChatInput): Promise<UiSendChatResult> =>
@@ -364,6 +384,42 @@ function createMockBridge(opts: {
         },
         conversations: [],
         summaryPacket: opts.state.projects[0]?.summaryPacket ?? null,
+        memories: [
+          {
+            id: 'mem_demo_1',
+            projectId: opts.state.projects[0]?.project.id ?? 'p_wrk',
+            projectName: opts.state.projects[0]?.project.name ?? 'ProjWorking',
+            kind: 'constraint',
+            factKey: 'hw:policy',
+            title: '仅离线构建',
+            content: '板卡暂未接电，禁止运行实机硬件校准',
+            verificationTier: 'user_stated',
+            status: 'active',
+            sourceType: 'user_deck',
+            sourceConversationId: null,
+            sourceRef: null,
+            evidence: '',
+            supersedesId: null,
+            createdAt: '2026-12-13T02:00:00Z',
+            updatedAt: '2026-12-13T02:05:00Z',
+          },
+        ],
+        catalogSessions: [
+          {
+            conversationId: 'conv-cat-1',
+            projectId: opts.state.projects[0]?.project.id ?? 'p_wrk',
+            projectName: opts.state.projects[0]?.project.name ?? 'ProjWorking',
+            title: '修复 Hall PGA 灵敏度',
+            preview: '离线仿真与编译已验证',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            stepCount: 8,
+            lastModifiedTime: '2026-12-13T02:00:00Z',
+            lastModifiedMs: 1797127200000,
+            notFullyIdle: false,
+            topics: ['Hall', 'PGA'],
+            indexedAt: '2026-12-13T02:05:00Z',
+          },
+        ],
       },
   );
 
@@ -375,6 +431,7 @@ function createMockBridge(opts: {
     controlTicket,
     dispatchTicket,
     sendSuperAgentMessage,
+    controlMemory,
     sendMessageToAgent,
     attachContextToAgent,
     openWorkspaceFolder: async () => true,
@@ -387,6 +444,7 @@ function createMockBridge(opts: {
     controlTicket,
     dispatchTicket,
     sendSuperAgentMessage,
+    controlMemory,
     getTicketDetail,
   };
 }
@@ -974,5 +1032,74 @@ describe('SuperAgent Deck UI', () => {
     const warnBanner = container.querySelector('[data-testid="composer-feedback"]');
     expect(warnBanner?.classList.contains('is-warn')).toBe(true);
     expect(warnBanner?.textContent).toContain('但消息推送未送达');
+  });
+
+  it('displays Hub memory counters, triggers sync, and allows saving/archiving memories in DetailDrawer', async () => {
+    const cards = [makeCard('p_wrk', 'ProjWorking', 'working')];
+    const state = makeMockState(cards, 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const statsEl = container.querySelector('[data-testid="hub-memory-stats"]');
+    expect(statsEl?.textContent).toContain('记忆 4 · 会话 3');
+
+    const syncBtn = container.querySelector('[data-testid="sync-memory-btn"]') as HTMLButtonElement;
+    expect(syncBtn).not.toBeNull();
+    await act(async () => {
+      syncBtn.click();
+    });
+    expect(mock.controlMemory).toHaveBeenCalledWith({ action: 'sync', includeCodex: true });
+
+    const inspectBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('查看对照'),
+    )!;
+    expect(inspectBtn).toBeDefined();
+    await act(async () => {
+      inspectBtn.click();
+    });
+
+    expect(container.querySelector('[data-testid="drawer-memories"]')).not.toBeNull();
+    expect(container.textContent).toContain('仅离线构建');
+    expect(container.querySelector('[data-testid="drawer-catalog-sessions"]')?.textContent).toContain(
+      '修复 Hall PGA 灵敏度',
+    );
+
+    const memInput = container.querySelector('[data-testid="drawer-memory-input"]') as HTMLInputElement;
+    const memSaveBtn = container.querySelector('[data-testid="drawer-memory-save-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(memInput, '下周到达新测试治具后再上电验证');
+    });
+    await act(async () => {
+      memSaveBtn.click();
+    });
+    expect(mock.controlMemory).toHaveBeenCalledWith({
+      action: 'save',
+      projectId: 'p_wrk',
+      kind: 'user_note',
+      content: '下周到达新测试治具后再上电验证',
+    });
+
+    const archiveBtn = container.querySelector('[data-testid="archive-memory-mem_demo_1"]') as HTMLButtonElement;
+    expect(archiveBtn).not.toBeNull();
+    await act(async () => {
+      archiveBtn.click();
+    });
+    expect(mock.controlMemory).toHaveBeenCalledWith({
+      action: 'archive',
+      memoryId: 'mem_demo_1',
+    });
   });
 });

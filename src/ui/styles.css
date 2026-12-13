@@ -336,7 +336,15 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
+}
+
+.hub-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .hub-title {
@@ -1079,6 +1087,64 @@ select {
   font-family: var(--sa-font-mono);
   font-size: 11.5px;
   word-break: break-all;
+}
+
+.memory-add-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 6px;
+  margin-top: 8px;
+  align-items: center;
+}
+
+@media (max-width: 640px) {
+  .memory-add-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.memory-item {
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--node-bg);
+  border: 1px solid var(--line);
+}
+
+.memory-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.memory-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.memory-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+.memory-session-list {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

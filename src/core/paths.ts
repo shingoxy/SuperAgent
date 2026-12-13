@@ -11,6 +11,7 @@ export interface PathOverrides {
   readonly summariesDbPath?: string;
   readonly brainDir?: string;
   readonly daemonDir?: string;
+  readonly codexMemoriesV2Dir?: string;
   readonly argv?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -69,6 +70,10 @@ export function resolvePaths(overrides: PathOverrides = {}): ResolvedPaths {
     ),
     brainDir: path.resolve(overrides.brainDir ?? path.join(antigravityDir, 'brain')),
     daemonDir: path.resolve(overrides.daemonDir ?? path.join(antigravityDir, 'daemon')),
+    codexMemoriesV2Dir: path.resolve(
+      overrides.codexMemoriesV2Dir ??
+        path.join(homeDir, '.codex', 'memories_v2', 'rollout_summaries'),
+    ),
   };
 }
 

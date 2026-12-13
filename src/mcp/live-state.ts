@@ -376,6 +376,7 @@ export function buildLiveState(
     },
     kpis,
     superAgentBrief,
+    memoryStats: store.getMemoryStats(),
     attentionQueue: pendingAttentions,
     projects: cards,
     recentEvents: store.listActivityEvents({ limit: 30 }),
@@ -490,6 +491,14 @@ export function buildTicketDetail(
     recentConversation: convSummary ?? conversations[0] ?? null,
   });
 
+  const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
+  const memories = memoryProjectId
+    ? store.listMemories({ projectId: memoryProjectId, status: 'active', limit: 30 })
+    : [];
+  const catalogSessions = memoryProjectId
+    ? store.listSessionCatalog({ projectId: memoryProjectId, limit: 15 })
+    : [];
+
   return {
     ticket,
     project,
@@ -502,5 +511,7 @@ export function buildTicketDetail(
     evidence,
     conversations,
     summaryPacket,
+    memories,
+    catalogSessions,
   };
 }

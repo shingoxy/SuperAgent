@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { sanitizeFtsQuery } from './antigravity-read.js';
 import { createId, STAGE_PRIORITY } from './state-machine.js';
 import type {
   ActivityEventRecord,
@@ -13,9 +14,16 @@ import type {
   AuditRecord,
   AuditVerdict,
   LiveActionSnapshot,
+  MemoryKind,
+  MemorySourceType,
+  MemoryStats,
+  MemoryStatus,
+  MemoryVerificationTier,
+  ProjectMemoryRecord,
   ReportKind,
   ReportRecord,
   ReportSource,
+  SessionCatalogRecord,
   TicketRecord,
   TicketStage,
   TranscriptCursorRecord,
@@ -121,6 +129,53 @@ CREATE TABLE IF NOT EXISTS transcript_cursors (
   last_step_at TEXT,
   snapshot_json TEXT
 );
+
+CREATE TABLE IF NOT EXISTS project_memories (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  fact_key TEXT,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  verification_tier TEXT NOT NULL DEFAULT 'user_stated',
+  status TEXT NOT NULL DEFAULT 'active',
+  source_type TEXT NOT NULL DEFAULT 'superagent',
+  source_conversation_id TEXT,
+  source_ref TEXT,
+  evidence TEXT NOT NULL DEFAULT '',
+  supersedes_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_project_status ON project_memories(project_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_fact_key ON project_memories(project_id, fact_key, status);
+CREATE INDEX IF NOT EXISTS idx_memories_source_ref ON project_memories(source_type, source_ref);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS project_memories_fts USING fts5(
+  memory_id UNINDEXED,
+  project_id UNINDEXED,
+  project_name,
+  title,
+  content,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS session_catalog (
+  conversation_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  preview TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '',
+  step_count INTEGER NOT NULL DEFAULT 0,
+  last_modified_time TEXT NOT NULL,
+  last_modified_ms INTEGER NOT NULL DEFAULT 0,
+  not_fully_idle INTEGER NOT NULL DEFAULT 0,
+  topics_json TEXT NOT NULL DEFAULT '[]',
+  indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_catalog_project ON session_catalog(project_id, last_modified_ms DESC);
 `;
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -250,6 +305,68 @@ function mapCursorRow(row: Record<string, unknown>): TranscriptCursorRecord {
   };
 }
 
+function mapMemoryRow(row: Record<string, unknown>): ProjectMemoryRecord {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    projectName: String(row.project_name),
+    kind: String(row.kind) as MemoryKind,
+    factKey: row.fact_key ? String(row.fact_key) : null,
+    title: String(row.title),
+    content: String(row.content),
+    verificationTier: String(row.verification_tier ?? 'user_stated') as MemoryVerificationTier,
+    status: String(row.status ?? 'active') as MemoryStatus,
+    sourceType: String(row.source_type ?? 'superagent') as MemorySourceType,
+    sourceConversationId: row.source_conversation_id ? String(row.source_conversation_id) : null,
+    sourceRef: row.source_ref ? String(row.source_ref) : null,
+    evidence: String(row.evidence ?? ''),
+    supersedesId: row.supersedes_id ? String(row.supersedes_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapSessionCatalogRow(row: Record<string, unknown>): SessionCatalogRecord {
+  return {
+    conversationId: String(row.conversation_id),
+    projectId: String(row.project_id),
+    projectName: String(row.project_name),
+    title: String(row.title),
+    preview: String(row.preview ?? ''),
+    status: String(row.status ?? ''),
+    stepCount: Number(row.step_count ?? 0),
+    lastModifiedTime: String(row.last_modified_time),
+    lastModifiedMs: Number(row.last_modified_ms ?? 0),
+    notFullyIdle: Boolean(row.not_fully_idle),
+    topics: safeParseJson<string[]>(String(row.topics_json ?? '[]'), []),
+    indexedAt: String(row.indexed_at),
+  };
+}
+
+const CJK_STOP_WORDS = new Set([
+  '什么', '这个', '那个', '我们', '你们', '现在', '记得', '怎么', '可以', '一下',
+  '项目', '情况', '最近', '今天', '之前', '问题', '已经', '需要', '进行', '完成',
+]);
+
+// 抽取无停用词的中文 2-gram 与英文词元，供 FTS5 精确命中为空时的轻量语义/子串兜底检索
+function buildFallbackTokens(query: string): string[] {
+  const lower = query.toLowerCase().trim();
+  const terms = new Set<string>();
+  for (const word of lower.match(/[a-z0-9_.-]{2,}/g) ?? []) {
+    if (!CJK_STOP_WORDS.has(word)) terms.add(word);
+  }
+  for (const cjkSeg of lower.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
+    if (cjkSeg.length <= 4 && !CJK_STOP_WORDS.has(cjkSeg)) {
+      terms.add(cjkSeg);
+    }
+    for (let i = 0; i < cjkSeg.length - 1; i += 1) {
+      const bi = cjkSeg.slice(i, i + 2);
+      if (!CJK_STOP_WORDS.has(bi)) terms.add(bi);
+    }
+  }
+  return [...terms].slice(0, 24);
+}
+
 export interface CreateTicketInput {
   readonly id?: string;
   readonly projectId: string;
@@ -301,6 +418,29 @@ export interface InsertAuditInput {
   readonly notes: string;
 }
 
+export interface SaveMemoryInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly kind: MemoryKind;
+  readonly factKey?: string | null;
+  readonly title?: string;
+  readonly content: string;
+  readonly verificationTier?: MemoryVerificationTier;
+  readonly sourceType?: MemorySourceType;
+  readonly sourceConversationId?: string | null;
+  readonly sourceRef?: string | null;
+  readonly evidence?: string;
+}
+
+export interface SearchMemoriesOptions {
+  readonly query?: string;
+  readonly projectId?: string;
+  readonly kind?: MemoryKind;
+  readonly limit?: number;
+  readonly includeSuperseded?: boolean;
+}
+
 export interface LedgerStore {
   readonly dbPath: string;
   readonly raw: DatabaseSync;
@@ -349,6 +489,25 @@ export interface LedgerStore {
   }): ActivityEventRecord[];
   getTranscriptCursor(conversationId: string): TranscriptCursorRecord | null;
   upsertTranscriptCursor(cursor: TranscriptCursorRecord): void;
+  saveMemory(input: SaveMemoryInput): ProjectMemoryRecord;
+  getMemory(memoryId: string): ProjectMemoryRecord | null;
+  listMemories(filter?: {
+    projectId?: string;
+    status?: MemoryStatus;
+    kind?: MemoryKind;
+    limit?: number;
+  }): ProjectMemoryRecord[];
+  searchMemories(opts?: SearchMemoriesOptions): ProjectMemoryRecord[];
+  updateMemoryStatus(memoryId: string, status: MemoryStatus): ProjectMemoryRecord | null;
+  upsertSessionCatalogEntry(entry: SessionCatalogRecord): void;
+  listSessionCatalog(filter?: {
+    projectId?: string;
+    query?: string;
+    limit?: number;
+  }): SessionCatalogRecord[];
+  getMemoryStats(): MemoryStats;
+  setMetaValue(key: string, value: string): void;
+  getMetaValue(key: string): string | null;
 }
 
 // 幂等补齐已有数据库缺失列，保障旧版 superagent.db 平滑升级
@@ -385,7 +544,7 @@ export function openLedgerDb(
   ensureColumn(db, 'reports', 'next_step', 'TEXT');
   db.prepare(
     'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-  ).run('schema_version', '2');
+  ).run('schema_version', '3');
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db
@@ -815,6 +974,383 @@ export function openLedgerDb(
         cursor.lastStepAt,
         cursor.snapshot ? JSON.stringify(cursor.snapshot) : null,
       );
+    },
+
+    saveMemory(input: SaveMemoryInput): ProjectMemoryRecord {
+      const content = input.content.trim();
+      if (!content) {
+        throw new Error('记忆内容不能为空');
+      }
+      const title =
+        input.title?.trim() ||
+        content
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean)
+          ?.slice(0, 60) ||
+        input.kind;
+      const factKey = input.factKey?.trim() || null;
+      const verificationTier: MemoryVerificationTier = input.verificationTier ?? 'user_stated';
+      const sourceType: MemorySourceType = input.sourceType ?? 'superagent';
+      const sourceConversationId = input.sourceConversationId?.trim() || null;
+      const sourceRef = input.sourceRef?.trim() || null;
+      const evidence = input.evidence?.trim() ?? '';
+      const now = nowIso();
+
+      const getMemory = (memoryId: string): ProjectMemoryRecord | null => {
+        const row = db
+          .prepare('SELECT * FROM project_memories WHERE id = ?')
+          .get(memoryId) as Record<string, unknown> | undefined;
+        return row ? mapMemoryRow(row) : null;
+      };
+
+      if (factKey) {
+        const existingRow = db
+          .prepare(
+            `SELECT * FROM project_memories
+             WHERE project_id = ? AND fact_key = ? AND status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(input.projectId, factKey) as Record<string, unknown> | undefined;
+
+        if (existingRow) {
+          const existing = mapMemoryRow(existingRow);
+          if (
+            existing.content === content &&
+            existing.title === title &&
+            existing.kind === input.kind &&
+            existing.verificationTier === verificationTier &&
+            existing.projectName === input.projectName
+          ) {
+            // 内容与等级完全一致时幂等更新时间戳，避免产生无意义 superseded 历史
+            db.prepare('UPDATE project_memories SET updated_at = ? WHERE id = ?').run(now, existing.id);
+            return getMemory(existing.id)!;
+          }
+
+          const newId = input.id ?? createId('mem');
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare(
+              `UPDATE project_memories SET status = 'superseded', updated_at = ? WHERE id = ?`,
+            ).run(now, existing.id);
+            db.prepare('DELETE FROM project_memories_fts WHERE memory_id = ?').run(existing.id);
+            db.prepare(
+              `INSERT INTO project_memories (
+                id, project_id, project_name, kind, fact_key, title, content,
+                verification_tier, status, source_type, source_conversation_id, source_ref,
+                evidence, supersedes_id, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+            ).run(
+              newId,
+              input.projectId,
+              input.projectName,
+              input.kind,
+              factKey,
+              title,
+              content,
+              verificationTier,
+              sourceType,
+              sourceConversationId,
+              sourceRef,
+              evidence,
+              existing.id,
+              now,
+              now,
+            );
+            db.prepare(
+              `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
+               VALUES (?, ?, ?, ?, ?)`,
+            ).run(newId, input.projectId, input.projectName, title, content);
+            db.exec('COMMIT');
+            return getMemory(newId)!;
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+          }
+        }
+      }
+
+      const id = input.id ?? createId('mem');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `INSERT INTO project_memories (
+            id, project_id, project_name, kind, fact_key, title, content,
+            verification_tier, status, source_type, source_conversation_id, source_ref,
+            evidence, supersedes_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, ?, ?)`,
+        ).run(
+          id,
+          input.projectId,
+          input.projectName,
+          input.kind,
+          factKey,
+          title,
+          content,
+          verificationTier,
+          sourceType,
+          sourceConversationId,
+          sourceRef,
+          evidence,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(id, input.projectId, input.projectName, title, content);
+        db.exec('COMMIT');
+        return getMemory(id)!;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    getMemory(memoryId: string): ProjectMemoryRecord | null {
+      const row = db
+        .prepare('SELECT * FROM project_memories WHERE id = ?')
+        .get(memoryId) as Record<string, unknown> | undefined;
+      return row ? mapMemoryRow(row) : null;
+    },
+
+    listMemories(filter = {}): ProjectMemoryRecord[] {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.projectId) {
+        clauses.push('project_id = ?');
+        params.push(filter.projectId);
+      }
+      if (filter.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.kind) {
+        clauses.push('kind = ?');
+        params.push(filter.kind);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const limit = Math.max(1, Math.min(filter.limit ?? 50, 200));
+      const rows = db
+        .prepare(`SELECT * FROM project_memories ${where} ORDER BY updated_at DESC LIMIT ?`)
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map(mapMemoryRow);
+    },
+
+    searchMemories(opts = {}): ProjectMemoryRecord[] {
+      const query = opts.query?.trim() ?? '';
+      const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+      const statusFilter = opts.includeSuperseded ? undefined : 'active';
+
+      if (!query) {
+        return this.listMemories({
+          projectId: opts.projectId,
+          kind: opts.kind,
+          status: statusFilter,
+          limit,
+        });
+      }
+
+      // 1) FTS5 优先检索（仅含 active 记忆）
+      const ftsQuery = sanitizeFtsQuery(query);
+      if (ftsQuery && !opts.includeSuperseded) {
+        const clauses = ['project_memories_fts MATCH ?', "m.status = 'active'"];
+        const params: Array<string | number> = [ftsQuery];
+        if (opts.projectId) {
+          clauses.push('m.project_id = ?');
+          params.push(opts.projectId);
+        }
+        if (opts.kind) {
+          clauses.push('m.kind = ?');
+          params.push(opts.kind);
+        }
+        try {
+          const rows = db
+            .prepare(
+              `SELECT m.* FROM project_memories m
+               JOIN project_memories_fts f ON f.memory_id = m.id
+               WHERE ${clauses.join(' AND ')}
+               ORDER BY rank, m.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(...params, limit) as Record<string, unknown>[];
+          if (rows.length > 0) {
+            return rows.map(mapMemoryRow);
+          }
+        } catch {
+          // 忽略异常查询语法，回退到确定性 bigram 匹配
+        }
+      }
+
+      // 2) 中文 2-gram 与英文词元回退检索（零 LLM、零显存开销）
+      const tokens = buildFallbackTokens(query);
+      if (tokens.length === 0) return [];
+
+      const candClauses: string[] = [];
+      const candParams: Array<string | number> = [];
+      if (!opts.includeSuperseded) {
+        candClauses.push("status = 'active'");
+      }
+      if (opts.projectId) {
+        candClauses.push('project_id = ?');
+        candParams.push(opts.projectId);
+      }
+      if (opts.kind) {
+        candClauses.push('kind = ?');
+        candParams.push(opts.kind);
+      }
+      const candWhere = candClauses.length > 0 ? `WHERE ${candClauses.join(' AND ')}` : '';
+      const candidates = (
+        db
+          .prepare(`SELECT * FROM project_memories ${candWhere} ORDER BY updated_at DESC LIMIT 300`)
+          .all(...candParams) as Record<string, unknown>[]
+      ).map(mapMemoryRow);
+
+      const scored: Array<{ readonly mem: ProjectMemoryRecord; readonly score: number }> = [];
+      for (const mem of candidates) {
+        const headText = `${mem.projectName} ${mem.title}`.toLowerCase();
+        const bodyText = mem.content.toLowerCase();
+        let score = 0;
+        for (const tok of tokens) {
+          if (headText.includes(tok)) score += 3;
+          else if (bodyText.includes(tok)) score += 1;
+        }
+        if (score > 0) {
+          scored.push({ mem, score });
+        }
+      }
+
+      scored.sort((a, b) => {
+        if (a.score !== b.score) return b.score - a.score;
+        return b.mem.updatedAt.localeCompare(a.mem.updatedAt);
+      });
+      return scored.slice(0, limit).map((x) => x.mem);
+    },
+
+    updateMemoryStatus(memoryId: string, status: MemoryStatus): ProjectMemoryRecord | null {
+      const existing = this.getMemory(memoryId);
+      if (!existing) return null;
+
+      const now = nowIso();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE project_memories SET status = ?, updated_at = ? WHERE id = ?').run(
+          status,
+          now,
+          memoryId,
+        );
+        db.prepare('DELETE FROM project_memories_fts WHERE memory_id = ?').run(memoryId);
+        if (status === 'active') {
+          db.prepare(
+            `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
+             VALUES (?, ?, ?, ?, ?)`,
+          ).run(existing.id, existing.projectId, existing.projectName, existing.title, existing.content);
+        }
+        db.exec('COMMIT');
+        return this.getMemory(memoryId);
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    upsertSessionCatalogEntry(entry: SessionCatalogRecord): void {
+      db.prepare(
+        `INSERT INTO session_catalog (
+          conversation_id, project_id, project_name, title, preview, status,
+          step_count, last_modified_time, last_modified_ms, not_fully_idle, topics_json, indexed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+          project_id = excluded.project_id,
+          project_name = excluded.project_name,
+          title = excluded.title,
+          preview = excluded.preview,
+          status = excluded.status,
+          step_count = excluded.step_count,
+          last_modified_time = excluded.last_modified_time,
+          last_modified_ms = excluded.last_modified_ms,
+          not_fully_idle = excluded.not_fully_idle,
+          topics_json = excluded.topics_json,
+          indexed_at = excluded.indexed_at`,
+      ).run(
+        entry.conversationId,
+        entry.projectId,
+        entry.projectName,
+        entry.title,
+        entry.preview,
+        entry.status,
+        entry.stepCount,
+        entry.lastModifiedTime,
+        entry.lastModifiedMs,
+        entry.notFullyIdle ? 1 : 0,
+        JSON.stringify(entry.topics),
+        entry.indexedAt,
+      );
+    },
+
+    listSessionCatalog(filter = {}): SessionCatalogRecord[] {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.projectId) {
+        clauses.push('project_id = ?');
+        params.push(filter.projectId);
+      }
+      if (filter.query?.trim()) {
+        const pattern = `%${filter.query.trim().toLowerCase()}%`;
+        clauses.push(
+          '(LOWER(title) LIKE ? OR LOWER(preview) LIKE ? OR LOWER(project_name) LIKE ? OR LOWER(topics_json) LIKE ?)',
+        );
+        params.push(pattern, pattern, pattern, pattern);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const limit = Math.max(1, Math.min(filter.limit ?? 50, 500));
+      const rows = db
+        .prepare(
+          `SELECT * FROM session_catalog ${where} ORDER BY last_modified_ms DESC LIMIT ?`,
+        )
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map(mapSessionCatalogRow);
+    },
+
+    getMemoryStats(): MemoryStats {
+      const activeCountRow = db
+        .prepare(`SELECT COUNT(*) AS c FROM project_memories WHERE status = 'active'`)
+        .get() as { c: number };
+      const briefCountRow = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM project_memories WHERE status = 'active' AND kind = 'project_brief'`,
+        )
+        .get() as { c: number };
+      const codexCountRow = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM project_memories WHERE status = 'active' AND source_type = 'codex_v2'`,
+        )
+        .get() as { c: number };
+      const sessCountRow = db
+        .prepare('SELECT COUNT(*) AS c FROM session_catalog')
+        .get() as { c: number };
+      const syncRow = db
+        .prepare(`SELECT value FROM schema_meta WHERE key = 'last_memory_sync_at'`)
+        .get() as { value?: string } | undefined;
+
+      return {
+        totalActiveMemories: Number(activeCountRow?.c ?? 0),
+        projectBriefCount: Number(briefCountRow?.c ?? 0),
+        indexedSessionsCount: Number(sessCountRow?.c ?? 0),
+        codexRolloutsCount: Number(codexCountRow?.c ?? 0),
+        lastSyncAt: syncRow?.value ?? null,
+      };
+    },
+
+    setMetaValue(key: string, value: string): void {
+      db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(key, value);
+    },
+
+    getMetaValue(key: string): string | null {
+      const row = db
+        .prepare('SELECT value FROM schema_meta WHERE key = ?')
+        .get(key) as { value?: string } | undefined;
+      return row?.value ?? null;
     },
   };
 }

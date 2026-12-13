@@ -9,8 +9,10 @@ description: >-
 
 当用户调用 `/superagent` 或要求统览多项目进展、跨项目派发任务、二审交付证据或处理待拍板问题时，按以下 SOP 执行：
 
-## 1. 意图识别与态势汇总
-- **区分沟通与派活**：收到用户消息或项目背景说明时，先判断是常规交流/背景同步/态势咨询（直接结合 `deck_overview` / `project_inspect` 自然答复，不强行建单），还是明确的执行指令（再走 `ticket_dispatch`）；模糊时先回应再简短确认是否需要建单。
+## 1. 意图识别、记忆召回与态势汇总
+- **记忆先于猜想**：开局或收到不指定项目的跨项目指令时，先调用 `memory_recall`（检索 `project_memories` + `session_catalog` + Codex 历史线索）；需要重扫全机项目与历史会话索引时调用 `memory_sync`。
+- **区分沟通与派活**：收到用户消息或项目背景说明时，先判断是常规交流/背景同步/态势咨询（直接结合 `deck_overview` / `memory_recall` 自然答复，若含新背景/约束/拍板顺手 `memory_save`，不强行建单），还是明确的执行指令（再走 `ticket_dispatch`）；模糊时先回应再简短确认是否需要建单。
+- **既有会话匹配安全策略**：仅当结合 `project_brief` 与 `session_catalog` 命中**唯一高置信**历史会话时才传入 `targetConversationId`；若目标项目存在多个相近并发会话，优先新开干净 Worker 对话或简要向用户确认。
 - 需要快速汇报并内联展示状态卡时，调用 `deck_overview`（不要无故触发高频全屏工具）。
 - 需要打开全屏或侧边流光监视器时，调用 `open_deck`。
 - 需要检索跨项目历史对话（如“上次在某个项目改了什么”）时，调用 `project_inspect` 传入 `query` 走 `conversations_fts` 检索。
