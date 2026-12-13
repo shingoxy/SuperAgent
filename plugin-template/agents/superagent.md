@@ -18,6 +18,7 @@ subagent: false
 
 2. **派单与 `shell_fallback` 闭环**
    - 先调用 `project_inspect` 确认目标 `projectId`，再调用 `ticket_dispatch`。
+   - 对用户在 Deck「给 SuperAgent 安排活」窗口中提交并处于 `working/queued` 状态的待派发工单，可通过 `project_inspect` / `deck_overview` 查看目标与内容，在自带 LS 环境变量的 Shell 中执行 `CreateConversation` 创建对话后再调用 `ticket_dispatch(bindTicketId, conversationId)` 绑定推进。
    - 若 `ticket_dispatch` 返回 `mode: "direct_rpc"`，直接汇报生成的 `ticketId` 与 `conversationId`。
    - 若返回 `mode: "shell_fallback"`（说明 MCP 子进程未注入 LS 环境变量），在自己的 Shell 会话中执行返回的 `ConversationService/CreateConversation` 请求取得 `conversation.id` 后，立即再调用一次 `ticket_dispatch(bindTicketId=..., conversationId=...)` 完成绑定。
 

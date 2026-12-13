@@ -17,6 +17,7 @@ export interface TicketDispatchInput {
   readonly pinned?: boolean;
   readonly priority?: number;
   readonly heartbeatIntervalMin?: number;
+  readonly role?: 'worker' | 'superagent';
   readonly bindTicketId?: string;
   readonly conversationId?: string;
 }
@@ -48,6 +49,26 @@ export function buildWorkerDispatchPrompt(
     `1. 定时进度汇报：每完成一个关键子阶段或每隔约 ${heartbeatIntervalMin} 分钟，请主动调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 向 SuperAgent 上报阶段进展（逾期未报将被指挥台高亮告警）。`,
     '2. 人工拍板与交付汇总：遇到需人决断的分支时调用 `worker_ask_attention`（每次只问一个具体问题）；阶段完工/受阻时调用 `worker_report(kind="ready"|"blocked")` 提交完整交付汇总包，供平行独立审核官核验。',
     '3. 在 `worker_report` 与最终回复中，必须严格区分 `verifiedOffline`（已离线执行且看到通过的命令）与 `pendingExternal`（仍待真机/硬件/GPU/人工目视验收的项目），不得将离线构建或单测通过夸大为真机验收完成。',
+  ].join('\n');
+}
+
+// 为总控统筹任务构造 /superagent 编排提示词，负责跨项目拆解、派发与汇总二审
+export function buildSuperAgentDispatchPrompt(
+  title: string,
+  goal: string,
+  ticketId: string,
+  heartbeatIntervalMin = 5,
+): string {
+  return [
+    goal.trim(),
+    '',
+    '---',
+    `[SuperAgent 总控统筹工单 | ticketId=${ticketId} | title=${title} | heartbeat=${heartbeatIntervalMin}m]`,
+    '请以 SuperAgent 总控身份按 `/superagent` 工作流推进本任务：',
+    '1. 使用 `project_inspect` 与 `deck_overview` 核对涉及项目的精确 `projectId` 与现有进展（禁止编造 UUID）。',
+    `2. 按子目标拆解并通过 \`ticket_dispatch(projectId, title, prompt, heartbeatIntervalMin=${heartbeatIntervalMin})\` 派发给对应项目 Worker。`,
+    `3. 每隔约 ${heartbeatIntervalMin} 分钟及关键节点调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 汇报统筹进展；遇关键决策调用 \`worker_ask_attention\`。`,
+    '4. 下游项目产出汇总后，交由 `ticket_audit_evidence` / `auditor` 完成交叉对拍，最终用 `worker_report(kind="ready")` 汇出完整结论（严格区分 `verifiedOffline` 与 `pendingExternal`）。',
   ].join('\n');
 }
 
@@ -156,8 +177,18 @@ export async function dispatchTicket(
     heartbeatIntervalSec: heartbeatIntervalMin * 60,
   });
 
-  const tags = [...new Set([...(input.tags ?? []), 'superagent-deck', ticket.id])];
-  const fullPrompt = buildWorkerDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin);
+  const isSuperAgentRole = input.role === 'superagent';
+  const tags = [
+    ...new Set([
+      ...(input.tags ?? []),
+      'superagent-deck',
+      ...(isSuperAgentRole ? ['superagent-orchestrate'] : []),
+      ticket.id,
+    ]),
+  ];
+  const fullPrompt = isSuperAgentRole
+    ? buildSuperAgentDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin)
+    : buildWorkerDispatchPrompt(title, prompt, ticket.id, heartbeatIntervalMin);
   const requestBody: Record<string, unknown> = {
     ...(project.id !== 'outside-of-project' ? { projectId: project.id } : {}),
     ...(input.environmentId ? { environmentId: input.environmentId } : {}),

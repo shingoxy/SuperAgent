@@ -240,6 +240,7 @@ describe('SuperAgent MCP Server', () => {
   it('supports direct_rpc dispatch, shell_fallback + bind, worker reporting, audit, and ui controls', async () => {
     const fx = createTestFixtureEnv();
     const capturedPrompts: string[] = [];
+    let rpcSeq = 0;
     const srv = createSuperAgentServer({
       dataDir: fx.dataDir,
       projectsDir: fx.projectsDir,
@@ -255,7 +256,8 @@ describe('SuperAgent MCP Server', () => {
           const text = parsed.prompt?.[0]?.text;
           if (text) capturedPrompts.push(text);
         }
-        return new Response(JSON.stringify({ conversation: { id: 'conv-rpc-1' } }), {
+        rpcSeq += 1;
+        return new Response(JSON.stringify({ conversation: { id: `conv-rpc-${rpcSeq}` } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -434,6 +436,24 @@ describe('SuperAgent MCP Server', () => {
         arguments: { action: 'approve', ticketId: rpcSc.ticket.id },
       });
       expect(srv.store.getTicket(rpcSc.ticket.id)?.stage).toBe('completed');
+
+      // role='superagent' 统筹派单：注入 /superagent 编排契约与 superagent-orchestrate 标签
+      const saDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'outside-of-project',
+          title: '跨项目巡检编排',
+          prompt: '巡检失败用例并安排复核',
+          role: 'superagent',
+        },
+      });
+      const saSc = saDispatch.structuredContent as {
+        mode: string;
+        requestBody: { tags: string[]; prompt: Array<{ text: string }> };
+      };
+      expect(saSc.mode).toBe('direct_rpc');
+      expect(saSc.requestBody.tags).toContain('superagent-orchestrate');
+      expect(saSc.requestBody.prompt[0]?.text).toContain('SuperAgent 总控身份');
     } finally {
       await client.close();
       await srv.close();

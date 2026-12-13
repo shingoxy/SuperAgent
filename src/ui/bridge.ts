@@ -5,9 +5,36 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
-import type { DeckLiveState, TicketControlAction, TicketDetailPayload } from '../core/types.js';
+import type {
+  DeckLiveState,
+  ProjectInfo,
+  TicketControlAction,
+  TicketDetailPayload,
+  TicketRecord,
+} from '../core/types.js';
 
 export type DeckSurface = 'global' | 'aux_pane' | 'inline';
+
+export interface UiDispatchTicketInput {
+  readonly projectId?: string;
+  readonly title?: string;
+  readonly prompt?: string;
+  readonly model?: string;
+  readonly pinned?: boolean;
+  readonly heartbeatIntervalMin?: number;
+  readonly role?: 'worker' | 'superagent';
+  readonly bindTicketId?: string;
+  readonly conversationId?: string;
+}
+
+export interface UiDispatchTicketResult {
+  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound';
+  readonly ticket: TicketRecord;
+  readonly conversationId: string | null;
+  readonly project: ProjectInfo;
+  readonly pwshSnippet?: string;
+  readonly fallbackReason?: string;
+}
 
 export interface HostCapabilitiesSummary {
   readonly canCallTools: boolean;
@@ -41,6 +68,7 @@ export interface DeckBridge {
     readonly attentionId?: string;
     readonly note?: string;
   }): Promise<Record<string, unknown>>;
+  dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult>;
   sendMessageToAgent(text: string): Promise<boolean>;
   attachContextToAgent(label: string, text: string): Promise<boolean>;
   openWorkspaceFolder(localPath: string): Promise<boolean>;
@@ -165,6 +193,21 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error('ui_ticket_control 操作失败');
       }
       return (res.structuredContent ?? {}) as Record<string, unknown>;
+    },
+
+    async dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> {
+      const res = await app.callServerTool({
+        name: 'ticket_dispatch',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ticket_dispatch 派发失败');
+      }
+      return res.structuredContent as unknown as UiDispatchTicketResult;
     },
 
     async sendMessageToAgent(text: string): Promise<boolean> {

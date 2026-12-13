@@ -11,10 +11,13 @@ import {
   type DeckBridge,
   type DeckSurface,
   type HostCapabilitiesSummary,
+  type UiDispatchTicketInput,
+  type UiDispatchTicketResult,
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
 import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
+import { TaskComposer } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 
 export type FilterKey = 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
@@ -83,11 +86,14 @@ export const App: React.FC<AppProps> = ({
   const [detailLoading, setDetailLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [composerOpen, setComposerOpen] = useState(true);
+  const [composerTargetId, setComposerTargetId] = useState('__superagent__');
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
   surfaceRef.current = surface;
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const refreshLiveState = useCallback(async (hint?: DeckSurface) => {
     const bridge = bridgeRef.current;
@@ -262,11 +268,31 @@ export const App: React.FC<AppProps> = ({
     [detail, refreshLiveState, selectedCardKey],
   );
 
-  const handleSendMessage = useCallback(async (text: string) => {
+  const handleSendMessage = useCallback(async (text: string): Promise<boolean> => {
     const bridge = bridgeRef.current;
-    if (!bridge) return;
+    if (!bridge) return false;
     const ok = await bridge.sendMessageToAgent(text);
     setNoticeMsg(ok ? '已将指令发送至 SuperAgent 对话' : '发送对话失败或宿主拒绝');
+    return ok;
+  }, []);
+
+  const handleDispatch = useCallback(
+    async (params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) throw new Error('看板桥接尚未初始化');
+      const result = await bridge.dispatchTicket(params);
+      await refreshLiveState();
+      return result;
+    },
+    [refreshLiveState],
+  );
+
+  const handleQuickAssign = useCallback((projectId: string) => {
+    setComposerTargetId(projectId);
+    setComposerOpen(true);
+    window.setTimeout(() => {
+      composerInputRef.current?.focus();
+    }, 0);
   }, []);
 
   const handleAttachContext = useCallback(async (label: string, text: string) => {
@@ -466,6 +492,13 @@ export const App: React.FC<AppProps> = ({
           <option value={15}>每 15 秒刷新</option>
           <option value={30}>每 30 秒刷新</option>
         </select>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => handleQuickAssign('__superagent__')}
+        >
+          + 安排任务
+        </button>
         <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
           {isPaused ? '继续' : '暂停'}
         </button>
@@ -481,6 +514,13 @@ export const App: React.FC<AppProps> = ({
       <strong>你</strong>
       <small className="card-meta">负责人</small>
       <span className="tree-owner-badge">{ownerBadgeText}</span>
+      <button
+        type="button"
+        className="btn btn-compact"
+        onClick={() => handleQuickAssign('__superagent__')}
+      >
+        + 派活
+      </button>
     </section>
   );
 
@@ -540,6 +580,21 @@ export const App: React.FC<AppProps> = ({
             执行中 ({kpis.working})
           </button>
         </div>
+      )}
+
+      {surface !== 'inline' && (
+        <TaskComposer
+          projects={liveState?.projects ?? []}
+          selectedProjectId={composerTargetId}
+          onSelectedProjectIdChange={setComposerTargetId}
+          runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
+          capabilities={capabilities}
+          open={composerOpen}
+          onToggleOpen={() => setComposerOpen((prev) => !prev)}
+          onDispatch={handleDispatch}
+          onSendToChat={handleSendMessage}
+          textareaRef={composerInputRef}
+        />
       )}
 
       {brief && brief.actionItems.length > 0 && surface !== 'inline' && (
@@ -637,6 +692,7 @@ export const App: React.FC<AppProps> = ({
                 capabilities={capabilities}
                 selected={selectedCardKey === card.project.id}
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+                onQuickAssign={handleQuickAssign}
                 onSelect={(c) => void handleSelectCard(c)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
                 onSendMessage={(t) => void handleSendMessage(t)}
@@ -687,6 +743,7 @@ export const App: React.FC<AppProps> = ({
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+            onQuickAssign={handleQuickAssign}
             onSelect={(c) => void handleSelectCard(c)}
             onControl={(action, c, note) => void handleControl(action, c, note)}
             onSendMessage={(t) => void handleSendMessage(t)}

@@ -375,6 +375,10 @@ export function createSuperAgentServer(
           .max(120)
           .optional()
           .describe('子 Agent 定时进度汇报间隔（分钟，默认 5）'),
+        role: z
+          .enum(['worker', 'superagent'])
+          .optional()
+          .describe('执行角色：worker（单项目执行）或 superagent（总控统筹拆解）'),
         bindTicketId: z.string().optional().describe('回填模式：已有工单 ID'),
         conversationId: z.string().optional().describe('回填模式：通过 Shell 创建后的对话 ID'),
       },

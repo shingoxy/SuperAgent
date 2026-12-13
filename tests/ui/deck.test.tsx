@@ -19,7 +19,13 @@ import type {
   TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
-import type { DeckBridge, DeckSurface, HostCapabilitiesSummary } from '../../src/ui/bridge';
+import type {
+  DeckBridge,
+  DeckSurface,
+  HostCapabilitiesSummary,
+  UiDispatchTicketInput,
+  UiDispatchTicketResult,
+} from '../../src/ui/bridge';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -243,15 +249,60 @@ function makeMockState(cards: ProjectDeckCard[], viewHint?: DeckSurface): DeckLi
   };
 }
 
+function setNativeValue(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+): void {
+  const proto =
+    el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : el instanceof HTMLSelectElement
+        ? HTMLSelectElement.prototype
+        : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  setter?.call(el, value);
+  el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+}
+
 function createMockBridge(opts: {
   capabilities: HostCapabilitiesSummary;
   surfaceHint: DeckSurface;
   state: DeckLiveState;
   detail?: TicketDetailPayload;
+  dispatchTicketImpl?: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
 }) {
   const sendMessageToAgent = vi.fn(async () => true);
   const attachContextToAgent = vi.fn(async () => true);
   const controlTicket = vi.fn(async () => ({}));
+  const dispatchTicket = vi.fn(
+    opts.dispatchTicketImpl ??
+      (async (params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> => ({
+        mode: params.bindTicketId ? 'bound' : 'direct_rpc',
+        ticket: {
+          id: params.bindTicketId ?? 'tkt_ui_1',
+          projectId: params.projectId ?? 'outside-of-project',
+          projectName: params.projectId === 'p_wrk' ? 'ProjWorking' : '跨项目统筹',
+          title: params.title ?? 'UI 任务',
+          goal: params.prompt ?? '',
+          stage: 'working/active',
+          priority: 0,
+          pinned: Boolean(params.pinned),
+          heartbeatIntervalSec: (params.heartbeatIntervalMin ?? 5) * 60,
+          activeAssignmentId: 'asg_ui_1',
+          createdAt: '2026-12-13T02:05:00Z',
+          updatedAt: '2026-12-13T02:05:00Z',
+        },
+        conversationId: params.conversationId ?? 'conv-ui-1',
+        project: opts.state.projects[0]?.project ?? {
+          id: 'outside-of-project',
+          name: '跨项目统筹',
+          folderPaths: [],
+          folderUris: [],
+          isSystem: true,
+          isOutsideProject: true,
+        },
+      })),
+  );
   const getTicketDetail = vi.fn(
     async (): Promise<TicketDetailPayload> =>
       opts.detail ?? {
@@ -301,12 +352,20 @@ function createMockBridge(opts: {
     getLiveState: async () => opts.state,
     getTicketDetail,
     controlTicket,
+    dispatchTicket,
     sendMessageToAgent,
     attachContextToAgent,
     openWorkspaceFolder: async () => true,
   };
 
-  return { bridge, sendMessageToAgent, attachContextToAgent, controlTicket, getTicketDetail };
+  return {
+    bridge,
+    sendMessageToAgent,
+    attachContextToAgent,
+    controlTicket,
+    dispatchTicket,
+    getTicketDetail,
+  };
 }
 
 let container: HTMLElement | null = null;
@@ -350,8 +409,10 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('.fx-working')).not.toBeNull();
     expect(container.querySelector('[data-testid="parallel-dept-grid"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="auditor-column"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-composer"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="composer-send-chat-btn"]')).toBeNull();
 
-    // 2) aux_pane 视图：展示分段标签，开启消息与上下文按钮并校验点击回调
+    // 2) aux_pane 视图：展示分段标签，开启消息与上下文按钮及「发到当前对话」按钮
     const auxState = makeMockState(cards, 'aux_pane');
     const auxMock = createMockBridge({
       capabilities: { canCallTools: true, canMessage: true, canUpdateContext: true },
@@ -372,6 +433,22 @@ describe('SuperAgent Deck UI', () => {
     });
 
     expect(container.querySelector('.aux-tabs')).not.toBeNull();
+    const sendChatBtn = container.querySelector('[data-testid="composer-send-chat-btn"]') as HTMLButtonElement;
+    expect(sendChatBtn).not.toBeNull();
+
+    const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeValue(promptInput, '梳理今天所有告警项目并给出排查建议');
+    });
+    await act(async () => {
+      sendChatBtn.click();
+    });
+    expect(auxMock.sendMessageToAgent).toHaveBeenCalledWith(
+      expect.stringContaining('/superagent 请统筹处理以下任务'),
+    );
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已将任务发送给当前 SuperAgent 对话',
+    );
 
     const msgBtn = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('发给 SuperAgent 二审'),
@@ -386,7 +463,7 @@ describe('SuperAgent Deck UI', () => {
       msgBtn!.click();
       ctxBtn!.click();
     });
-    expect(auxMock.sendMessageToAgent).toHaveBeenCalledTimes(1);
+    expect(auxMock.sendMessageToAgent).toHaveBeenCalledTimes(2);
     expect(auxMock.attachContextToAgent).toHaveBeenCalledTimes(1);
   });
 
@@ -561,5 +638,141 @@ describe('SuperAgent Deck UI', () => {
     });
 
     expect(container.querySelector('[data-testid="empty-active-state"]')).not.toBeNull();
+  });
+
+  it('dispatches SuperAgent orchestration tasks and supports shell_fallback binding from TaskComposer', async () => {
+    const workingCard = makeCard('p_wrk', 'ProjWorking', 'working');
+    const state = makeMockState([workingCard], 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      dispatchTicketImpl: async (params) => {
+        if (params.bindTicketId) {
+          return {
+            mode: 'bound',
+            ticket: {
+              ...workingCard.activeTicket!,
+              id: params.bindTicketId,
+              stage: 'working/active',
+            },
+            conversationId: params.conversationId ?? null,
+            project: workingCard.project,
+          };
+        }
+        if (params.role === 'superagent') {
+          return {
+            mode: 'direct_rpc',
+            ticket: {
+              ...workingCard.activeTicket!,
+              id: 'tkt_super_1',
+              projectId: 'outside-of-project',
+              projectName: '跨项目统筹',
+              stage: 'working/active',
+            },
+            conversationId: 'conv-super-1',
+            project: {
+              id: 'outside-of-project',
+              name: '跨项目统筹',
+              folderPaths: [],
+              folderUris: [],
+              isSystem: true,
+              isOutsideProject: true,
+            },
+          };
+        }
+        return {
+          mode: 'shell_fallback',
+          ticket: {
+            ...workingCard.activeTicket!,
+            id: 'tkt_queued_1',
+            stage: 'working/queued',
+          },
+          conversationId: null,
+          project: workingCard.project,
+          pwshSnippet: 'Invoke-RestMethod CreateConversation',
+          fallbackReason: '队列入账模式',
+        };
+      },
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
+    const submitBtn = container.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement;
+    const targetSelect = container.querySelector('[data-testid="composer-target-select"]') as HTMLSelectElement;
+
+    // 1) 面向 SuperAgent 统筹直接派单（direct_rpc）
+    expect(targetSelect.value).toBe('__superagent__');
+    await act(async () => {
+      setNativeValue(promptInput, '统筹排查全部项目测试失败原因');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(mock.dispatchTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'outside-of-project',
+        role: 'superagent',
+        title: '统筹排查全部项目测试失败原因',
+      }),
+    );
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已直接派发并启动对话 (conv-super-1)',
+    );
+
+    // 2) 点击项目卡片「+ 派活」切换目标并走 shell_fallback + bindTicketId 绑定
+    const quickAssignBtn = [
+      ...(container.querySelector('[data-project-id="p_wrk"]')?.querySelectorAll('button') ?? []),
+    ].find((b) => b.textContent?.includes('+ 派活'))!;
+    expect(quickAssignBtn).toBeDefined();
+    await act(async () => {
+      quickAssignBtn.click();
+    });
+    expect(targetSelect.value).toBe('p_wrk');
+
+    await act(async () => {
+      setNativeValue(promptInput, '修补单测失败并上报进度');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(mock.dispatchTicket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'p_wrk',
+        role: 'worker',
+        title: '修补单测失败并上报进度',
+      }),
+    );
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '工单 tkt_queued_1 已入队',
+    );
+
+    const bindInput = container.querySelector('[data-testid="composer-bind-input"]') as HTMLInputElement;
+    const bindBtn = container.querySelector('[data-testid="composer-bind-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      setNativeValue(bindInput, 'conv-manual-99');
+    });
+    await act(async () => {
+      bindBtn.click();
+    });
+
+    expect(mock.dispatchTicket).toHaveBeenCalledWith({
+      bindTicketId: 'tkt_queued_1',
+      conversationId: 'conv-manual-99',
+    });
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已绑定对话 conv-manual-99',
+    );
   });
 });

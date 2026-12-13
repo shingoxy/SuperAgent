@@ -16,6 +16,7 @@ export interface ProjectCardProps {
   readonly selected: boolean;
   readonly compact?: boolean;
   readonly branchColor?: string;
+  readonly onQuickAssign?: (projectId: string) => void;
   readonly onSelect: (card: ProjectDeckCard) => void;
   readonly onControl: (
     action: TicketControlAction,
@@ -230,6 +231,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   selected,
   compact = false,
   branchColor,
+  onQuickAssign,
   onSelect,
   onControl,
   onSendMessage,
@@ -305,9 +307,20 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             {card.pinned ? '★ ' : ''}
             {project.name}
           </strong>
-          <small className="card-meta">
-            {progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
-          </small>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <small className="card-meta">
+              {progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
+            </small>
+            {!compact && onQuickAssign && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => onQuickAssign(project.id)}
+              >
+                + 派活
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="branch-meta">
