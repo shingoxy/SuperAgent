@@ -540,3 +540,192 @@ export async function dispatchTicket(
     lsSource,
   };
 }
+
+export interface SendSuperAgentMessageInput {
+  readonly message: string;
+  readonly conversationId?: string;
+  readonly projectId?: string;
+  readonly model?: string;
+}
+
+export interface SendSuperAgentMessageResult {
+  readonly mode: 'created_conversation' | 'sent_existing' | 'unavailable';
+  readonly conversationId: string | null;
+  readonly delivered: boolean;
+  readonly title?: string;
+  readonly error?: string;
+  readonly lsSource: 'env' | 'daemon_hub' | 'none';
+}
+
+// 首轮对话采用克制的意图识别提示：先理解聊天、背景同步、进度查询还是明确派单，绝不强行建单
+export function buildSuperAgentChatFirstTurnPrompt(
+  message: string,
+  contextProject?: ProjectInfo | null,
+): string {
+  const headerLines = [
+    '[SuperAgent 自由沟通模式 · 请自主判断用户意图]',
+    '规则：用户的消息可能是普通聊天、项目背景/约束说明、进度询问或真正需要行动的任务。',
+    '- 若为聊天、背景情况同步、状态询问或讨论：直接自然回应并记住背景，不要强行创建工单或向子项目派活；',
+    '- 若明确需要调查、修改代码或执行任务：自主调用 `project_inspect` / `ticket_dispatch` 规划并派单；',
+    '- 若意图介于两者之间：先回应或分析，再简短询问用户是否需要正式拆单派发。',
+  ];
+  if (contextProject) {
+    headerLines.push(`关联背景项目：${contextProject.name} (projectId=${contextProject.id})`);
+  }
+  return `${headerLines.join('\n')}\n\n---\n${message.trim()}`;
+}
+
+function deriveChatTitle(message: string): string {
+  const firstLine = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return (firstLine || 'SuperAgent 对话').slice(0, 36);
+}
+
+// 与 SuperAgent 自由对话/同步项目情况（不写入 tickets 或 assignments，是否派单由 SuperAgent 自主决定）
+export async function sendSuperAgentMessage(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  input: SendSuperAgentMessageInput,
+  opts: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetchImpl?: typeof fetch;
+  } = {},
+): Promise<SendSuperAgentMessageResult> {
+  const env = opts.env ?? process.env;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const message = input.message.trim();
+  if (!message) {
+    throw new Error('消息内容不能为空');
+  }
+
+  const projects = loadProjects(paths.projectsDir);
+  const rawProjectId = input.projectId?.trim();
+  const contextProject =
+    rawProjectId && rawProjectId !== 'outside-of-project'
+      ? findProject(projects, rawProjectId)
+      : null;
+
+  const existingConvId = input.conversationId?.trim();
+  if (existingConvId) {
+    const followUpText = contextProject
+      ? `[背景项目：${contextProject.name}]\n${message}`
+      : message;
+    const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
+      postSendUserCascadeMessage(endpoint, existingConvId, followUpText, fetchFn),
+    );
+    const delivered = Boolean(outcome?.ok);
+    const error = outcome?.ok
+      ? undefined
+      : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
+    const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
+
+    store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
+      mode: 'sent_existing',
+      delivered,
+      preview: message.slice(0, 80),
+      lsSource,
+    });
+
+    return {
+      mode: delivered ? 'sent_existing' : 'unavailable',
+      conversationId: existingConvId,
+      delivered,
+      ...(error ? { error } : {}),
+      lsSource,
+    };
+  }
+
+  const title = deriveChatTitle(message);
+  const requestBody: Record<string, unknown> = {
+    ...(contextProject ? { projectId: contextProject.id } : {}),
+    title,
+    tags: ['superagent-deck', 'superagent-chat'],
+    model: input.model?.trim() || 'flash',
+    prompt: [{ text: buildSuperAgentChatFirstTurnPrompt(message, contextProject) }],
+  };
+
+  const { ls, outcome } = await runWithLsEndpoint<{ readonly conversationId: string }>(
+    paths,
+    env,
+    fetchFn,
+    async (endpoint) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const res = await fetchFn(
+          `http://${endpoint.address}/product.v1.ConversationService/CreateConversation`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Connect-Protocol-Version': '1',
+              'x-antigravity-csrf-token': endpoint.csrfToken,
+            },
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+          },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as { conversation?: { id?: string } };
+          const convId = json.conversation?.id?.trim();
+          if (convId) {
+            return {
+              ok: true,
+              status: res.status,
+              retryable: false,
+              value: { conversationId: convId },
+            };
+          }
+          return {
+            ok: false,
+            status: res.status,
+            retryable: false,
+            error: 'CreateConversation 未返回有效的 conversation.id',
+          };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          retryable: res.status === 401 || res.status === 403,
+          error: `ConversationService 返回 HTTP ${res.status}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          retryable: true,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
+
+  const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
+  if (outcome?.ok && outcome.value) {
+    const convId = outcome.value.conversationId;
+    store.insertActivityEvent(convId, contextProject?.id ?? null, 'chat', {
+      mode: 'created_conversation',
+      title,
+      delivered: true,
+      lsSource,
+    });
+    return {
+      mode: 'created_conversation',
+      conversationId: convId,
+      delivered: true,
+      title,
+      lsSource,
+    };
+  }
+
+  return {
+    mode: 'unavailable',
+    conversationId: null,
+    delivered: false,
+    error: outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）',
+    lsSource,
+  };
+}

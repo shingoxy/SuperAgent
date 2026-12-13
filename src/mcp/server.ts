@@ -34,7 +34,7 @@ import type {
   TicketRecord,
   TicketStage,
 } from '../core/types.js';
-import { dispatchTicket } from './dispatch.js';
+import { dispatchTicket, sendSuperAgentMessage } from './dispatch.js';
 import { buildLiveState, buildTicketDetail } from './live-state.js';
 
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
@@ -839,6 +839,42 @@ export function createSuperAgentServer(
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { ticket } as unknown as Record<string, unknown>,
       };
+    },
+  );
+
+  // 13. ui_send_message — 纯前端与 SuperAgent 自由对话/背景同步（visibility: ["app"]，不强行创建工单）
+  mcpServer.registerTool(
+    'ui_send_message',
+    {
+      title: '与 SuperAgent 自由沟通',
+      description: 'App-only 自由消息发送接口，由 SuperAgent 自主判断是聊天、记录背景还是需要派单',
+      inputSchema: {
+        message: z.string().describe('用户消息内容'),
+        conversationId: z.string().optional().describe('可选既有对话 ID；省略时新建 SuperAgent 对话'),
+        projectId: z.string().optional().describe('可选关联背景项目 ID'),
+        model: z.string().optional().describe('可选模型档位'),
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      try {
+        const result = await sendSuperAgentMessage(store, paths, args, {
+          env,
+          fetchImpl: options.fetchImpl,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `ui_send_message 失败: ${message}` }],
+        };
+      }
     },
   );
 

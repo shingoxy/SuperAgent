@@ -466,6 +466,33 @@ select {
   gap: 7px;
 }
 
+.composer-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.composer-mode-tab {
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--node-well);
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.composer-mode-tab.is-active {
+  border-color: var(--c-blue);
+  background: var(--c-blue-bg);
+  color: var(--c-blue);
+}
+
+.composer-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
 .composer-row {
   display: flex;
   align-items: center;

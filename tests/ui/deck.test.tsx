@@ -25,6 +25,8 @@ import type {
   HostCapabilitiesSummary,
   UiDispatchTicketInput,
   UiDispatchTicketResult,
+  UiSendChatInput,
+  UiSendChatResult,
 } from '../../src/ui/bridge';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -270,10 +272,29 @@ function createMockBridge(opts: {
   state: DeckLiveState;
   detail?: TicketDetailPayload;
   dispatchTicketImpl?: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
+  sendSuperAgentMessageImpl?: (params: UiSendChatInput) => Promise<UiSendChatResult>;
 }) {
   const sendMessageToAgent = vi.fn(async () => true);
   const attachContextToAgent = vi.fn(async () => true);
   const controlTicket = vi.fn(async () => ({}));
+  const sendSuperAgentMessage = vi.fn(
+    opts.sendSuperAgentMessageImpl ??
+      (async (params: UiSendChatInput): Promise<UiSendChatResult> =>
+        params.conversationId
+          ? {
+              mode: 'sent_existing',
+              conversationId: params.conversationId,
+              delivered: true,
+              lsSource: 'daemon_hub',
+            }
+          : {
+              mode: 'created_conversation',
+              conversationId: 'conv-chat-ui-1',
+              delivered: true,
+              title: params.message.slice(0, 20),
+              lsSource: 'daemon_hub',
+            }),
+  );
   const dispatchTicket = vi.fn(
     opts.dispatchTicketImpl ??
       (async (params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> => ({
@@ -353,6 +374,7 @@ function createMockBridge(opts: {
     getTicketDetail,
     controlTicket,
     dispatchTicket,
+    sendSuperAgentMessage,
     sendMessageToAgent,
     attachContextToAgent,
     openWorkspaceFolder: async () => true,
@@ -364,6 +386,7 @@ function createMockBridge(opts: {
     attachContextToAgent,
     controlTicket,
     dispatchTicket,
+    sendSuperAgentMessage,
     getTicketDetail,
   };
 }
@@ -438,6 +461,21 @@ describe('SuperAgent Deck UI', () => {
 
     const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
     await act(async () => {
+      setNativeValue(promptInput, '今天先把背景情况给你同步一下');
+    });
+    await act(async () => {
+      sendChatBtn.click();
+    });
+    expect(auxMock.sendMessageToAgent).toHaveBeenCalledWith('今天先把背景情况给你同步一下');
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已将消息发送给当前 SuperAgent 对话',
+    );
+
+    const dispatchTab = container.querySelector('[data-testid="composer-mode-dispatch"]') as HTMLButtonElement;
+    await act(async () => {
+      dispatchTab.click();
+    });
+    await act(async () => {
       setNativeValue(promptInput, '梳理今天所有告警项目并给出排查建议');
     });
     await act(async () => {
@@ -445,9 +483,6 @@ describe('SuperAgent Deck UI', () => {
     });
     expect(auxMock.sendMessageToAgent).toHaveBeenCalledWith(
       expect.stringContaining('/superagent 请统筹处理以下任务'),
-    );
-    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
-      '已将任务发送给当前 SuperAgent 对话',
     );
 
     const msgBtn = [...container.querySelectorAll('button')].find((b) =>
@@ -463,7 +498,7 @@ describe('SuperAgent Deck UI', () => {
       msgBtn!.click();
       ctxBtn!.click();
     });
-    expect(auxMock.sendMessageToAgent).toHaveBeenCalledTimes(2);
+    expect(auxMock.sendMessageToAgent).toHaveBeenCalledTimes(3);
     expect(auxMock.attachContextToAgent).toHaveBeenCalledTimes(1);
   });
 
@@ -770,12 +805,53 @@ describe('SuperAgent Deck UI', () => {
       );
     });
 
+    const chatTab = container.querySelector('[data-testid="composer-mode-chat"]') as HTMLButtonElement;
+    const dispatchTab = container.querySelector('[data-testid="composer-mode-dispatch"]') as HTMLButtonElement;
     const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
     const submitBtn = container.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement;
     const targetSelect = container.querySelector('[data-testid="composer-target-select"]') as HTMLSelectElement;
     const sessionSelect = container.querySelector('[data-testid="composer-session-select"]') as HTMLSelectElement;
 
-    // 1) 面向 SuperAgent 统筹自动新建会话（direct_rpc）
+    // 0) 默认开启「自由对话」模式：同步项目情况不触发 dispatchTicket，且首轮新建会话后自动记住供多轮继续聊
+    expect(chatTab.getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      setNativeValue(promptInput, '硬件板卡还没到货，本周先不跑实机测试');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: '硬件板卡还没到货，本周先不跑实机测试',
+      }),
+    );
+    expect(mock.dispatchTicket).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已新建 SuperAgent 对话 (conv-chat-ui-1)',
+    );
+    expect(sessionSelect.value).toBe('conv-chat-ui-1');
+
+    await act(async () => {
+      setNativeValue(promptInput, '顺便看看有没有告警项目');
+    });
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-chat-ui-1',
+        message: '顺便看看有没有告警项目',
+      }),
+    );
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain(
+      '已发送至会话 (conv-chat-ui-1)',
+    );
+
+    // 1) 切换到「直接建工单派活」：面向 SuperAgent 统筹自动新建会话（direct_rpc）
+    await act(async () => {
+      dispatchTab.click();
+    });
+    expect(dispatchTab.getAttribute('aria-selected')).toBe('true');
     expect(targetSelect.value).toBe('__superagent__');
     await act(async () => {
       setNativeValue(promptInput, '统筹排查全部项目测试失败原因');

@@ -13,11 +13,13 @@ import {
   type HostCapabilitiesSummary,
   type UiDispatchTicketInput,
   type UiDispatchTicketResult,
+  type UiSendChatInput,
+  type UiSendChatResult,
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
 import { DetailDrawer } from './components/DetailDrawer';
 import { getProjectWorkerKeys, ProjectCard } from './components/ProjectCard';
-import { TaskComposer } from './components/TaskComposer';
+import { TaskComposer, type ComposerMode } from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 
 export type FilterKey = 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
@@ -87,6 +89,7 @@ export const App: React.FC<AppProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(true);
+  const [composerMode, setComposerMode] = useState<ComposerMode>('chat');
   const [composerTargetId, setComposerTargetId] = useState('__superagent__');
 
   const bridgeRef = useRef<DeckBridge | null>(null);
@@ -276,6 +279,17 @@ export const App: React.FC<AppProps> = ({
     return ok;
   }, []);
 
+  const handleSendSuperAgentChat = useCallback(
+    async (params: UiSendChatInput): Promise<UiSendChatResult> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) throw new Error('看板桥接尚未初始化');
+      const result = await bridge.sendSuperAgentMessage(params);
+      await refreshLiveState();
+      return result;
+    },
+    [refreshLiveState],
+  );
+
   const handleDispatch = useCallback(
     async (params: UiDispatchTicketInput): Promise<UiDispatchTicketResult> => {
       const bridge = bridgeRef.current;
@@ -287,13 +301,21 @@ export const App: React.FC<AppProps> = ({
     [refreshLiveState],
   );
 
-  const handleQuickAssign = useCallback((projectId: string) => {
-    setComposerTargetId(projectId);
+  const handleOpenComposer = useCallback((mode?: ComposerMode, projectId?: string) => {
+    if (mode) setComposerMode(mode);
+    if (projectId) setComposerTargetId(projectId);
     setComposerOpen(true);
     window.setTimeout(() => {
       composerInputRef.current?.focus();
     }, 0);
   }, []);
+
+  const handleQuickAssign = useCallback(
+    (projectId: string) => {
+      handleOpenComposer('dispatch', projectId);
+    },
+    [handleOpenComposer],
+  );
 
   const handleAttachContext = useCallback(async (label: string, text: string) => {
     const bridge = bridgeRef.current;
@@ -495,9 +517,9 @@ export const App: React.FC<AppProps> = ({
         <button
           type="button"
           className="btn btn-primary"
-          onClick={() => handleQuickAssign('__superagent__')}
+          onClick={() => handleOpenComposer()}
         >
-          + 安排任务
+          + 对话 / 派活
         </button>
         <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
           {isPaused ? '继续' : '暂停'}
@@ -517,9 +539,9 @@ export const App: React.FC<AppProps> = ({
       <button
         type="button"
         className="btn btn-compact"
-        onClick={() => handleQuickAssign('__superagent__')}
+        onClick={() => handleOpenComposer('chat', '__superagent__')}
       >
-        + 派活
+        💬 找 SuperAgent
       </button>
     </section>
   );
@@ -584,6 +606,8 @@ export const App: React.FC<AppProps> = ({
 
       {surface !== 'inline' && (
         <TaskComposer
+          mode={composerMode}
+          onModeChange={setComposerMode}
           projects={liveState?.projects ?? []}
           selectedProjectId={composerTargetId}
           onSelectedProjectIdChange={setComposerTargetId}
@@ -591,6 +615,7 @@ export const App: React.FC<AppProps> = ({
           capabilities={capabilities}
           open={composerOpen}
           onToggleOpen={() => setComposerOpen((prev) => !prev)}
+          onSendSuperAgentChat={handleSendSuperAgentChat}
           onDispatch={handleDispatch}
           onSendToChat={handleSendMessage}
           textareaRef={composerInputRef}

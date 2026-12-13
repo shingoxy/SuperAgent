@@ -219,6 +219,7 @@ describe('SuperAgent MCP Server', () => {
           'ui_get_live_state',
           'ui_get_ticket_detail',
           'ui_ticket_control',
+          'ui_send_message',
         ].sort(),
       );
 
@@ -232,7 +233,7 @@ describe('SuperAgent MCP Server', () => {
       expect(overviewMeta['com.google.antigravity/ui']).toBeUndefined();
       expect((overviewMeta.ui as { resourceUri: string }).resourceUri).toBe(APP_RESOURCE_URI);
 
-      for (const appTool of ['ui_get_live_state', 'ui_get_ticket_detail', 'ui_ticket_control']) {
+      for (const appTool of ['ui_get_live_state', 'ui_get_ticket_detail', 'ui_ticket_control', 'ui_send_message']) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
       }
@@ -641,6 +642,99 @@ describe('SuperAgent MCP Server', () => {
       expect(reboundSc.ticket.stage).toBe('working/active');
       expect(cascadeRequests).toHaveLength(2);
       expect(cascadeRequests[1]?.body.cascadeId).toBe('conv-rpc-1');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('supports free-form SuperAgent chat without creating forced tickets via ui_send_message', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(
+      path.join(fx.daemonDir, 'hub_55556.json'),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: 55556,
+        csrfToken: 'chat-token',
+        lsVersion: '2.40.0',
+      }),
+    );
+
+    const createBodies: Array<Record<string, unknown>> = [];
+    const cascadeBodies: Array<Record<string, unknown>> = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      env: {},
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+          return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
+        }
+        if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+          createBodies.push(body);
+          return new Response(JSON.stringify({ conversation: { id: 'conv-chat-1' } }), { status: 200 });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          cascadeBodies.push(body);
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const ticketsBefore = srv.store.listTickets().length;
+
+      // 1) 首轮自由对话：不传 conversationId -> 新建对话，注入温和意图判断提示，且不强行建工单
+      const firstChat = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          message: '我刚把硬件板卡重新接线了一遍，等会再上电测',
+          projectId: 'proj-1',
+        },
+      });
+      const firstSc = firstChat.structuredContent as {
+        mode: string;
+        conversationId: string;
+        delivered: boolean;
+      };
+      expect(firstSc.mode).toBe('created_conversation');
+      expect(firstSc.conversationId).toBe('conv-chat-1');
+      expect(firstSc.delivered).toBe(true);
+      expect(srv.store.listTickets()).toHaveLength(ticketsBefore);
+      expect(createBodies[0]?.tags).toEqual(['superagent-deck', 'superagent-chat']);
+      const firstPrompt = ((createBodies[0]?.prompt as Array<{ text: string }>)?.[0]?.text ?? '');
+      expect(firstPrompt).toContain('SuperAgent 自由沟通模式 · 请自主判断用户意图');
+      expect(firstPrompt).toContain('DemoProject (projectId=proj-1)');
+
+      // 2) 后续轮次：传入已有 conversationId -> 直接注入纯消息，不重复套首轮框定提示
+      const secondChat = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          message: '顺便问下目前整体进展怎样',
+          conversationId: 'conv-chat-1',
+        },
+      });
+      const secondSc = secondChat.structuredContent as {
+        mode: string;
+        conversationId: string;
+        delivered: boolean;
+      };
+      expect(secondSc.mode).toBe('sent_existing');
+      expect(secondSc.delivered).toBe(true);
+      expect(srv.store.listTickets()).toHaveLength(ticketsBefore);
+      const followUpText = ((cascadeBodies[0]?.items as Array<{ text: string }>)?.[0]?.text ?? '');
+      expect(followUpText).toBe('顺便问下目前整体进展怎样');
+      expect(followUpText).not.toContain('自由沟通模式');
     } finally {
       await client.close();
       await srv.close();

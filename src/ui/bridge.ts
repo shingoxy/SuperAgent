@@ -41,6 +41,22 @@ export interface UiDispatchTicketResult {
   readonly lsSource?: 'env' | 'daemon_hub' | 'none';
 }
 
+export interface UiSendChatInput {
+  readonly message: string;
+  readonly conversationId?: string;
+  readonly projectId?: string;
+  readonly model?: string;
+}
+
+export interface UiSendChatResult {
+  readonly mode: 'created_conversation' | 'sent_existing' | 'unavailable';
+  readonly conversationId: string | null;
+  readonly delivered: boolean;
+  readonly title?: string;
+  readonly error?: string;
+  readonly lsSource: 'env' | 'daemon_hub' | 'none';
+}
+
 export interface HostCapabilitiesSummary {
   readonly canCallTools: boolean;
   readonly canMessage: boolean;
@@ -74,6 +90,7 @@ export interface DeckBridge {
     readonly note?: string;
   }): Promise<Record<string, unknown>>;
   dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult>;
+  sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult>;
   sendMessageToAgent(text: string): Promise<boolean>;
   attachContextToAgent(label: string, text: string): Promise<boolean>;
   openWorkspaceFolder(localPath: string): Promise<boolean>;
@@ -213,6 +230,21 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ticket_dispatch 派发失败');
       }
       return res.structuredContent as unknown as UiDispatchTicketResult;
+    },
+
+    async sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult> {
+      const res = await app.callServerTool({
+        name: 'ui_send_message',
+        arguments: { ...params },
+      });
+      if (res.isError || !res.structuredContent) {
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_send_message 发送失败');
+      }
+      return res.structuredContent as unknown as UiSendChatResult;
     },
 
     async sendMessageToAgent(text: string): Promise<boolean> {

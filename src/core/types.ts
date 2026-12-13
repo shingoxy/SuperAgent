@@ -32,7 +32,8 @@ export type ActivityEventType =
   | 'dispatch'
   | 'report'
   | 'attention'
-  | 'audit';
+  | 'audit'
+  | 'chat';
 
 export type ProjectStatus =
   | 'attention'
