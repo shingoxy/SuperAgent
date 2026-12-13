@@ -6,6 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
+import { handleHookEvent } from '../../src/hooks/lifecycle.js';
 import { APP_RESOURCE_URI, createSuperAgentServer } from '../../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -388,7 +389,7 @@ describe('SuperAgent MCP Server', () => {
         },
       });
 
-      await client.callTool({
+      const readyRes = await client.callTool({
         name: 'worker_report',
         arguments: {
           conversationId: 'conv-rpc-1',
@@ -400,6 +401,11 @@ describe('SuperAgent MCP Server', () => {
           pendingExternal: ['外部硬件真机验收'],
         },
       });
+      const readySc = readyRes.structuredContent as {
+        audit?: { verdict: string; notes: string };
+      };
+      expect(readySc.audit?.verdict).toBe('pass_with_pending');
+      expect(readySc.audit?.notes).toContain('[自动对拍]');
 
       const liveAfterReady = await client.callTool({
         name: 'ui_get_live_state',
@@ -411,18 +417,21 @@ describe('SuperAgent MCP Server', () => {
         projects: Array<{
           project: { id: string };
           summaryPacket: { ready: boolean; source: string };
-          pipelineSteps: { summarize: string; auditSubmit: string };
+          latestAudit: { verdict: string; notes: string } | null;
+          pipelineSteps: { summarize: string; auditSubmit: string; verified: string };
           attentionAssessment: { highlighted: boolean; reasonCode: string };
         }>;
       };
       const readyProj = readyLiveSc.projects.find((p) => p.project.id === 'proj-1')!;
       expect(readyProj.summaryPacket.ready).toBe(true);
       expect(readyProj.summaryPacket.source).toBe('worker_report');
+      expect(readyProj.latestAudit?.verdict).toBe('pass_with_pending');
       expect(readyProj.pipelineSteps.summarize).toBe('done');
-      expect(readyProj.pipelineSteps.auditSubmit).toBe('active');
+      expect(readyProj.pipelineSteps.auditSubmit).toBe('done');
+      expect(readyProj.pipelineSteps.verified).toBe('done');
       expect(readyProj.attentionAssessment.highlighted).toBe(true);
-      expect(readyLiveSc.kpis.auditPending).toBe(1);
-      expect(readyLiveSc.superAgentBrief.auditInboxCount).toBe(1);
+      expect(readyLiveSc.kpis.auditPending).toBe(0);
+      expect(readyLiveSc.superAgentBrief.auditInboxCount).toBe(0);
 
       const audit = await client.callTool({
         name: 'ticket_audit_evidence',
@@ -445,7 +454,7 @@ describe('SuperAgent MCP Server', () => {
         summaryPacket: { ready: boolean; source: string } | null;
       };
       expect(detailSc.reports).toHaveLength(2);
-      expect(detailSc.audits).toHaveLength(1);
+      expect(detailSc.audits).toHaveLength(2);
       expect(detailSc.summaryPacket?.ready).toBe(true);
       expect(detailSc.summaryPacket?.source).toBe('worker_report');
 
@@ -924,6 +933,136 @@ describe('SuperAgent MCP Server', () => {
       };
       expect(syncSc.report.codexRolloutsSaved).toBe(1);
       expect(syncSc.report.briefsUpdated).toBe(1);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('auto-audits Stop Hook ready tickets once in buildLiveState and highlights post-edit contradictions', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-stop-audit-1';
+    const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:00Z',
+        content: '<USER_REQUEST>\nFix Gain and test\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:05Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"ctest"', toolSummary: '"Run ctest"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:10Z',
+        content: 'Command exited with code 0.\n100% tests passed',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:15Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"src/Gain.cpp"' } }],
+      },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:16Z',
+        content: 'Edited src/Gain.cpp',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T04:10:20Z',
+        content: '全部测试已通过！',
+      },
+    ];
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      steps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const d = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { projectId: 'proj-1', title: 'Stop Hook 自动对拍测试', prompt: '修改并测试' },
+      });
+      const ticketId = (d.structuredContent as { ticket: { id: string } }).ticket.id;
+      await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: { bindTicketId: ticketId, conversationId: convId },
+      });
+
+      // Stop Hook 保持极轻量：仅写 ready 兜底汇报并推进到 person/review，不在 Hook 内跑全量对拍
+      handleHookEvent(
+        {
+          hookEventName: 'Stop',
+          conversationId: convId,
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+        },
+        srv.paths,
+      );
+      expect(srv.store.getTicket(ticketId)?.stage).toBe('person/review');
+      expect(srv.store.listAuditsByTicket(ticketId)).toHaveLength(0);
+
+      // 首次拉取 live-state 时触发方案 A 自动对拍（检出改后未重跑 -> contradiction + critical 高亮）
+      const live1 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const live1Sc = live1.structuredContent as {
+        projects: Array<{
+          project: { id: string };
+          latestAudit: { verdict: string; notes: string } | null;
+          attentionAssessment: { urgency: string; reasonCode: string };
+        }>;
+        recentEvents: Array<{ eventType: string; payload: { verdict?: string; auto?: boolean } }>;
+      };
+      const proj = live1Sc.projects.find((p) => p.project.id === 'proj-1')!;
+      expect(proj.latestAudit?.verdict).toBe('contradiction');
+      expect(proj.latestAudit?.notes).toContain('[自动对拍·Stop兜底]');
+      expect(proj.attentionAssessment.urgency).toBe('critical');
+      expect(proj.attentionAssessment.reasonCode).toBe('audit_contradiction');
+      expect(
+        live1Sc.recentEvents.some(
+          (ev) => ev.eventType === 'audit' && ev.payload.verdict === 'contradiction' && ev.payload.auto === true,
+        ),
+      ).toBe(true);
+      expect(srv.store.listAuditsByTicket(ticketId)).toHaveLength(1);
+
+      // 二次轮询严格幂等：不重复插入审计记录
+      await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      expect(srv.store.listAuditsByTicket(ticketId)).toHaveLength(1);
     } finally {
       await client.close();
       await srv.close();

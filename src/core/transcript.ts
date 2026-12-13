@@ -529,7 +529,7 @@ function extractExitCode(content: string | undefined): number | null {
   return null;
 }
 
-function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>): void {
+function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>): boolean {
   const args = tc.args;
   if (
     tc.name === 'edit_file' ||
@@ -538,18 +538,28 @@ function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>):
     tc.name === 'multi_replace_file_content'
   ) {
     const p = args.Path ?? args.TargetFile ?? args.path;
-    if (typeof p === 'string' && p.trim()) out.add(p.trim());
-    return;
+    if (typeof p === 'string' && p.trim()) {
+      out.add(p.trim());
+      return true;
+    }
+    return false;
   }
 
   if (tc.name === 'mcp_agy-fast_fast_apply_edits' && Array.isArray(args.edits)) {
+    let touched = false;
     for (const item of args.edits) {
       if (item && typeof item === 'object') {
         const p = (item as Record<string, unknown>).path;
-        if (typeof p === 'string' && p.trim()) out.add(p.trim());
+        if (typeof p === 'string' && p.trim()) {
+          out.add(p.trim());
+          touched = true;
+        }
       }
     }
+    return touched;
   }
+
+  return false;
 }
 
 function isCommandTool(name: string): boolean {
@@ -601,6 +611,7 @@ export function extractAuditEvidence(
   const modifiedSet = new Set<string>();
   const errors: ErrorEvidence[] = [];
   let truncatedStepsCount = 0;
+  let lastModifyStepIndex = -1;
   let lastUserInput = '';
   let lastAssistantReply = '';
 
@@ -620,7 +631,9 @@ export function extractAuditEvidence(
     if (step.type === 'PLANNER_RESPONSE') {
       pendingCalls = step.toolCalls ? [...step.toolCalls] : [];
       for (const tc of pendingCalls) {
-        collectModifiedFilesFromCall(tc, modifiedSet);
+        if (collectModifiedFilesFromCall(tc, modifiedSet)) {
+          lastModifyStepIndex = step.stepIndex;
+        }
       }
       if (step.content) {
         lastAssistantReply = step.content;
@@ -705,6 +718,12 @@ export function extractAuditEvidence(
     );
   }
 
+  const modifiedAfterLastCmd =
+    lastModifyStepIndex >= 0 && lastCmd !== undefined && lastCmd.stepIndex < lastModifyStepIndex;
+  if (modifiedAfterLastCmd) {
+    claimRisks.push('最后一次修改文件后未再执行验证命令，请重新运行构建或测试确认最终修改');
+  }
+
   if (truncatedStepsCount > 0) {
     claimRisks.push(`轨迹中有 ${truncatedStepsCount} 个步骤输出发生截断 (truncated_fields)`);
   }
@@ -712,12 +731,14 @@ export function extractAuditEvidence(
   let suggestedVerdict: AuditVerdict;
   if (steps.length === 0) {
     suggestedVerdict = 'incomplete';
-  } else if (hasStrongClaim && lastCmd && lastCmd.isError) {
+  } else if (hasStrongClaim && ((lastCmd && lastCmd.isError) || modifiedAfterLastCmd)) {
     suggestedVerdict = 'contradiction';
   } else if (hasStrongClaim && commands.length === 0) {
     suggestedVerdict = 'incomplete';
   } else if (commands.length > 0 && commands.every((c) => c.isError)) {
     suggestedVerdict = 'failed';
+  } else if (modifiedAfterLastCmd) {
+    suggestedVerdict = 'incomplete';
   } else if (commands.some((c) => !c.isError && (c.exitCode === 0 || c.exitCode === null))) {
     suggestedVerdict = PENDING_EXTERNAL_RE.test(lastAssistantReply)
       ? 'pass_with_pending'

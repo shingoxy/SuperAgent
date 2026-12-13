@@ -3,6 +3,7 @@ import {
   listConversationSummaries,
 } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
+import { runAutoEvidenceAudit, shouldAutoAuditReadyTicket } from '../core/auto-audit.js';
 import type { ResolvedLsEndpoint } from '../core/ls-discovery.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
@@ -255,11 +256,21 @@ export function buildLiveState(
         : [];
     const latestReport = reports[0] ?? null;
     const latestWorkerReport = reports.find((r) => r.source === 'worker_tool') ?? null;
-    const latestAudit = activeTicket
+    let latestAudit = activeTicket
       ? (store.listAuditsByTicket(activeTicket.id, 1)[0] ?? null)
       : projRecent[0]
         ? (store.listAuditsByConversation(projRecent[0].conversationId, 1)[0] ?? null)
         : null;
+
+    if (shouldAutoAuditReadyTicket(activeTicket, latestReport, latestAudit)) {
+      latestAudit = runAutoEvidenceAudit(store, paths, {
+        ticketId: activeTicket!.id,
+        projectId: activeTicket!.projectId,
+        conversationId: latestReport!.conversationId,
+        trigger: latestReport!.source === 'stop_hook' ? 'stop_hook_ready' : 'worker_ready',
+        pendingExternal: latestReport!.pendingExternal,
+      }).audit;
+    }
 
     const lastWorkerReportAt = latestWorkerReport?.createdAt ?? null;
     const heartbeatRefIso = lastWorkerReportAt ?? activeTicket?.createdAt ?? null;

@@ -15,6 +15,7 @@ import {
   searchConversationsFts,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
+import { runAutoEvidenceAudit } from '../core/auto-audit.js';
 import { resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
@@ -637,7 +638,22 @@ export function createSuperAgentServer(
         kind: args.kind,
       });
 
-      const payload = { ticket: updatedTicket, report };
+      const autoAudit =
+        args.kind === 'ready'
+          ? runAutoEvidenceAudit(store, paths, {
+              ticketId: ticket.id,
+              projectId: ticket.projectId,
+              conversationId: args.conversationId,
+              trigger: 'worker_ready',
+              pendingExternal: args.pendingExternal,
+            }).audit
+          : null;
+
+      const payload = {
+        ticket: updatedTicket,
+        report,
+        ...(autoAudit ? { audit: autoAudit } : {}),
+      };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
         structuredContent: payload as unknown as Record<string, unknown>,

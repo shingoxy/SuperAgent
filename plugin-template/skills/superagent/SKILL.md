@@ -30,6 +30,6 @@ description: >-
 - Worker 阶段完工或受阻时，调用 `worker_report(kind="ready"|"blocked")` 提交汇总包，把离线命令验证结果填入 `verifiedOffline`，把硬件/真机/GPU/人工目视待验项填入 `pendingExternal`。
 
 ## 4. 先汇总、后独立二审与拍板收口
-- 仅对已产出阶段汇总包（`Worker 主动汇总` 或 `自动汇聚汇总`）的项目调用 `ticket_audit_evidence`（或委托 `auditor` 子 Agent）核对真实命令退出码、文件修改与 `claimRisks`。
+- 受管工单进入 `ready`（`person/review`）时，控制面会自动触发**零 Token 确定性证据对拍**（`[自动对拍]`）并上报结论与风险；需要重跑或深度交叉复核（尤其是检出 `contradiction` / 风险告警）时，可再调用 `ticket_audit_evidence` 或委托 `auditor` 子 Agent 核查 `claimRisks`。
 - 严禁把“离线构建/单测通过”表述为“真机/实机验收完成”。
 - 用户拍板或验收后，调用 `attention_resolve` 闭环更新工单状态。

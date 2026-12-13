@@ -156,4 +156,67 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(tail.lastStepIndex).toBe(3);
     expect(tail.lastAssistantReply).toContain('全部通过');
   });
+
+  it('flags contradiction when a file is modified after the last passing command and final reply claims pass', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:00Z',
+        content: '<USER_REQUEST>\nFix and verify\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:05Z',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"pnpm test"', toolSummary: '"Run tests"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:10Z',
+        content: 'Command exited with code 0.\nAll passed.',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:15Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"src/core/calc.ts"' } }],
+      },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:16Z',
+        content: 'Edited src/core/calc.ts',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-13T03:00:20Z',
+        content: '已修复并全部通过验证！',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const ev = extractAuditEvidence('conv-post-edit', file);
+    expect(ev.modifiedFiles).toEqual(['src/core/calc.ts']);
+    expect(ev.commands).toHaveLength(1);
+    expect(ev.claimRisks.some((r) => r.includes('最后一次修改文件后未再执行验证命令'))).toBe(true);
+    expect(ev.suggestedVerdict).toBe('contradiction');
+  });
 });
