@@ -44,6 +44,7 @@ export interface TicketDispatchInput {
   readonly conversationId?: string;
   readonly targetConversationId?: string;
   readonly deliverPrompt?: boolean;
+  readonly forceInterrupt?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
@@ -60,6 +61,8 @@ export interface TicketDispatchResult {
   readonly fallbackReason?: string;
   readonly deliveredToConversation?: boolean;
   readonly deliveryError?: string;
+  readonly targetBusy?: boolean;
+  readonly targetRunState?: string;
   readonly lsSource?: 'env' | 'daemon_hub' | 'none';
   readonly attachmentCount?: number;
   readonly attachmentPaths?: readonly string[];
@@ -269,6 +272,85 @@ async function runWithLsEndpoint<T>(
   return { ls, outcome };
 }
 
+interface ConversationBusyStatus {
+  readonly busy: boolean;
+  readonly runState: string;
+  readonly source: 'live_ls' | 'summaries_db' | 'unknown';
+}
+
+// 探测目标会话当前是否正在执行中（优先询问 live LS GetConversation，不可用时回退只读 summaries.db）
+async function checkConversationBusy(
+  paths: ResolvedPaths,
+  env: NodeJS.ProcessEnv,
+  fetchFn: typeof fetch,
+  conversationId: string,
+): Promise<ConversationBusyStatus> {
+  const { outcome } = await runWithLsEndpoint<{ readonly runState: string }>(
+    paths,
+    env,
+    fetchFn,
+    async (ls) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const res = await fetchFn(
+          `http://${ls.address}/product.v1.ConversationService/GetConversation`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Connect-Protocol-Version': '1',
+              'x-antigravity-csrf-token': ls.csrfToken,
+            },
+            body: JSON.stringify({ conversationId }),
+            signal: controller.signal,
+          },
+        );
+        if (res.ok) {
+          const json = (await res.json()) as {
+            conversation?: { state?: { runState?: string } };
+          };
+          const runState = json.conversation?.state?.runState?.trim();
+          if (runState) {
+            return { ok: true, status: res.status, retryable: false, value: { runState } };
+          }
+          return { ok: false, status: res.status, retryable: false };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          retryable: res.status === 401 || res.status === 403,
+        };
+      } catch {
+        return { ok: false, retryable: false };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
+
+  if (outcome?.ok && outcome.value?.runState) {
+    const rs = outcome.value.runState;
+    return {
+      busy: rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING',
+      runState: rs,
+      source: 'live_ls',
+    };
+  }
+
+  const summary = getConversationSummary(paths.summariesDbPath, conversationId);
+  if (summary) {
+    const busy = summary.notFullyIdle || summary.status === 'CASCADE_RUN_STATUS_RUNNING';
+    return {
+      busy,
+      runState: summary.status || (busy ? 'CASCADE_RUN_STATUS_RUNNING' : 'IDLE'),
+      source: 'summaries_db',
+    };
+  }
+
+  return { busy: false, runState: 'UNKNOWN', source: 'unknown' };
+}
+
 async function postSendUserCascadeMessage(
   ls: ResolvedLsEndpoint,
   conversationId: string,
@@ -390,6 +472,38 @@ export async function dispatchTicket(
     )!;
 
     if (input.deliverPrompt === true) {
+      if (!input.forceInterrupt) {
+        const busyInfo = await checkConversationBusy(paths, env, fetchFn, convId);
+        if (busyInfo.busy) {
+          const errMsg = `目标会话 (${convId.slice(0, 8)}) 正在执行中（${busyInfo.runState}），为避免终止正在运行的任务已绑定工单但拦截本次指令推送`;
+          store.insertActivityEvent(convId, reconciled.ticket.projectId, 'dispatch', {
+            mode: 'bound',
+            ticketId: updatedTicket.id,
+            deliveredToConversation: false,
+            targetBusy: true,
+            targetRunState: busyInfo.runState,
+            deliveryError: errMsg,
+          });
+          return {
+            mode: 'bound',
+            ticket: updatedTicket,
+            assignment,
+            conversationId: convId,
+            project: reconciled.project,
+            deliveredToConversation: false,
+            targetBusy: true,
+            targetRunState: busyInfo.runState,
+            deliveryError: errMsg,
+            lsSource:
+              busyInfo.source === 'live_ls'
+                ? env.ANTIGRAVITY_LS_ADDRESS?.trim()
+                  ? 'env'
+                  : 'daemon_hub'
+                : 'none',
+          };
+        }
+      }
+
       const hbMin = Math.max(1, Math.round(updatedTicket.heartbeatIntervalSec / 60));
       const useSuperAgent =
         input.role === 'superagent' || reconciled.ticket.projectId === 'outside-of-project';
@@ -457,6 +571,24 @@ export async function dispatchTicket(
     throw new Error(`未找到项目 ID: ${projectId}（请先用 project_inspect 查询有效项目）`);
   }
 
+  // 防打断守卫：在写入工单之前先拦截运行中的目标会话，避免产生孤儿工单并防止 SendUserCascadeMessage 终止当前轮次
+  const targetConvId = input.targetConversationId?.trim();
+  if (targetConvId && !input.forceInterrupt) {
+    const busyInfo = await checkConversationBusy(paths, env, fetchFn, targetConvId);
+    if (busyInfo.busy) {
+      store.insertActivityEvent(targetConvId, project.id, 'dispatch', {
+        mode: 'busy_blocked',
+        title,
+        targetBusy: true,
+        targetRunState: busyInfo.runState,
+        source: busyInfo.source,
+      });
+      throw new Error(
+        `目标会话 (${targetConvId}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请：1) 省略 targetConversationId 以新建独立 Worker 会话；2) 等待当前任务空闲后再发；3) 仅在用户明确要求中断当前任务时传 forceInterrupt=true。`,
+      );
+    }
+  }
+
   const heartbeatIntervalMin = Math.max(1, Math.min(120, input.heartbeatIntervalMin ?? 5));
   const ticket = store.createTicket({
     projectId: project.id,
@@ -489,7 +621,6 @@ export async function dispatchTicket(
     : buildWorkerDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin);
 
   // 分支 B：指定目标已有会话 ID（直接注入指令到该对话并激活工单）
-  const targetConvId = input.targetConversationId?.trim();
   if (targetConvId) {
     const reconciled = reconcileTicketProjectForConversation(
       store,
@@ -705,15 +836,18 @@ export interface SendSuperAgentMessageInput {
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
+  readonly forceInterrupt?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface SendSuperAgentMessageResult {
-  readonly mode: 'created_conversation' | 'sent_existing' | 'unavailable';
+  readonly mode: 'created_conversation' | 'sent_existing' | 'busy' | 'unavailable';
   readonly conversationId: string | null;
   readonly delivered: boolean;
   readonly title?: string;
   readonly error?: string;
+  readonly targetBusy?: boolean;
+  readonly targetRunState?: string;
   readonly lsSource: 'env' | 'daemon_hub' | 'none';
   readonly attachmentCount?: number;
   readonly attachmentPaths?: readonly string[];
@@ -734,7 +868,8 @@ export function buildSuperAgentChatFirstTurnPrompt(
     '核心路由规则：',
     '- 若为聊天、讨论思路、进度询问或情况说明：直接面向管理者先给结论与要点（少倒底层工具碎日志），必要时调 `memory_save` 沉淀；绝不强行建单；',
     '- 若需要修改代码、排查故障或执行明确任务：优先根据用户描述、下方项目目录与 `memory_recall` 自动识别目标项目 `projectId` 并调用 `ticket_dispatch` 派给右侧项目执行；',
-    '- 仅在多项目存在明显歧义，或不确定该复用哪个并行会话时，用一句简短明确的问句向用户确认，其余情况直接自主分项目推进。',
+    '- 【防打断铁律】严禁向正在运行中（`RUNNING` / `notFullyIdle`）的会话传 `targetConversationId`（否则会强行终止对方正在执行的任务）；若需追加非冲突任务，请省略 `targetConversationId` 新开独立 Worker 会话；若强依赖当前任务结果，请告知用户等该会话结束再派发；',
+    '- 仅在多项目存在明显歧义，或不确定该复用哪个空闲历史会话时，用一句简短明确的问句向用户确认，其余情况直接自主分项目推进。',
   ];
   if (defaultModels) {
     headerLines.push(
@@ -802,6 +937,35 @@ export async function sendSuperAgentMessage(
 
   const existingConvId = input.conversationId?.trim();
   if (existingConvId) {
+    if (!input.forceInterrupt) {
+      const busyInfo = await checkConversationBusy(paths, env, fetchFn, existingConvId);
+      if (busyInfo.busy) {
+        const errMsg = `目标会话 (${existingConvId.slice(0, 8)}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请等本轮完成后再发，或点击「+ 新篇章」开启新会话。`;
+        store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
+          mode: 'busy_blocked',
+          role: input.role ?? 'existing',
+          delivered: false,
+          targetBusy: true,
+          targetRunState: busyInfo.runState,
+        });
+        return {
+          mode: 'busy',
+          conversationId: existingConvId,
+          delivered: false,
+          targetBusy: true,
+          targetRunState: busyInfo.runState,
+          error: errMsg,
+          lsSource:
+            busyInfo.source === 'live_ls'
+              ? env.ANTIGRAVITY_LS_ADDRESS?.trim()
+                ? 'env'
+                : 'daemon_hub'
+              : 'none',
+          ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
+        };
+      }
+    }
+
     const followUpText = contextProject
       ? `[背景项目：${contextProject.name}]\n${message}`
       : message;

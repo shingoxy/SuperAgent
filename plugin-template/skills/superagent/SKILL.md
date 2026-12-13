@@ -12,7 +12,7 @@ description: >-
 ## 1. 意图识别、记忆召回与态势汇总
 - **记忆先于猜想**：开局或收到不指定项目的跨项目指令时，先调用 `memory_recall`（检索 `project_memories` + `session_catalog` + Codex 历史线索）；需要重扫全机项目与历史会话索引时调用 `memory_sync`。
 - **区分沟通与派活**：收到用户消息或项目背景说明时，先判断是常规交流/背景同步/态势咨询（直接结合 `deck_overview` / `memory_recall` 自然答复，若含新背景/约束/拍板顺手 `memory_save`，不强行建单），还是明确的执行指令（再走 `ticket_dispatch`）；模糊时先回应再简短确认是否需要建单。
-- **既有会话匹配安全策略**：仅当结合 `project_brief` 与 `session_catalog` 命中**唯一高置信**历史会话时才传入 `targetConversationId`；若目标项目存在多个相近并发会话，优先新开干净 Worker 对话或简要向用户确认。
+- **既有会话匹配安全策略（防打断铁律）**：严禁向正在运行中（`not_fully_idle` / `RUNNING`）的会话传入 `targetConversationId`，否则会中断对方正在执行的任务！仅当目标会话处于**空闲**且高置信匹配时才可复用；若目标会话正在忙且新任务不冲突，应省略 `targetConversationId` 新开独立 Worker 对话；若强依赖前序结果，应告知用户等待其空闲后再派发。
 - 需要快速汇报并内联展示状态卡时，调用 `deck_overview`（不要无故触发高频全屏工具）。
 - 需要打开全屏或侧边流光监视器时，调用 `open_deck`。
 - 需要检索跨项目历史对话（如“上次在某个项目改了什么”）时，调用 `project_inspect` 传入 `query` 走 `conversations_fts` 检索。

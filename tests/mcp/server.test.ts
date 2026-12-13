@@ -565,6 +565,11 @@ describe('SuperAgent MCP Server', () => {
 
   it('auto-discovers LS from daemonDir when env is absent and delivers tasks to targetConversationId & bound conversations', async () => {
     const fx = createTestFixtureEnv();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb
+      .prepare('UPDATE conversation_summaries SET status = ?, not_fully_idle = 0 WHERE conversation_id = ?')
+      .run('CASCADE_RUN_STATUS_IDLE', 'conv-rpc-1');
+    sumDb.close();
     fs.writeFileSync(
       path.join(fx.daemonDir, 'hub_55555.json'),
       JSON.stringify({
@@ -1250,6 +1255,11 @@ describe('SuperAgent MCP Server', () => {
 
   it('persists image & file attachments and delivers media/items natively on existing and new conversations', async () => {
     const fx = createTestFixtureEnv();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb
+      .prepare('UPDATE conversation_summaries SET status = ?, not_fully_idle = 0 WHERE conversation_id = ?')
+      .run('CASCADE_RUN_STATUS_IDLE', 'conv-rpc-1');
+    sumDb.close();
     fs.writeFileSync(path.join(fx.daemonDir, 'hub_att.json'), '{}');
 
     const rpcCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -1772,6 +1782,150 @@ describe('SuperAgent MCP Server', () => {
         projectId: 'proj-1',
         ticketId: 'tkt_bld_1',
       });
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('blocks interrupting running conversations in ticket_dispatch and ui_send_message unless forceInterrupt is true', async () => {
+    const fx = createTestFixtureEnv();
+    const busyLiveConvId = 'conv-running-live';
+    const busyDbConvId = 'conv-running-db';
+    const tsIso = new Date().toISOString();
+
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 1, 0, ?, 0, '')`,
+      )
+      .run(
+        busyDbConvId,
+        'Busy Worker DB',
+        '执行中',
+        5,
+        tsIso,
+        '[]',
+        'CASCADE_RUN_STATUS_RUNNING',
+        'antigravity',
+        'proj-1',
+        'Worker',
+        tsIso,
+      );
+    sumDb.close();
+
+    const sendCalls: string[] = [];
+    const createCalls: string[] = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/GetConversation')) {
+          if (body.conversationId === busyLiveConvId) {
+            return new Response(
+              JSON.stringify({
+                conversation: {
+                  id: busyLiveConvId,
+                  state: { runState: 'RUN_STATE_RUNNING' },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response('not found', { status: 404 });
+        }
+        if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+          createCalls.push(String(body.title ?? ''));
+          return new Response(JSON.stringify({ conversation: { id: 'conv-fresh-safe-1' } }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          sendCalls.push(String(body.cascadeId ?? ''));
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) GetConversation 返回 RUN_STATE_RUNNING 时，ticket_dispatch(targetConversationId) 默认拦截且不留孤儿工单
+      const blockedDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '追加测试任务',
+          prompt: '不要打断原任务',
+          targetConversationId: busyLiveConvId,
+        },
+      });
+      expect(blockedDispatch.isError).toBe(true);
+      expect((blockedDispatch.content as Array<{ text?: string }>)[0]?.text).toContain('正在执行中');
+      expect(sendCalls).toEqual([]);
+      expect(srv.store.listTickets()).toHaveLength(0);
+
+      // 省略 targetConversationId 时，正常新建独立 Worker 会话执行，互不打断
+      const safeDispatch = await client.callTool({
+        name: 'ticket_dispatch',
+        arguments: {
+          projectId: 'proj-1',
+          title: '新开独立任务',
+          prompt: '并行运行不冲突',
+        },
+      });
+      expect(safeDispatch.isError).not.toBe(true);
+      expect((safeDispatch.structuredContent as { conversationId: string }).conversationId).toBe(
+        'conv-fresh-safe-1',
+      );
+      expect(createCalls).toEqual(['新开独立任务']);
+
+      // 2) GetConversation 不可用(404)但 summaries.db 标记 not_fully_idle=1 时，ui_send_message 返回 busy 且不发消息
+      const blockedChat = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: busyDbConvId,
+          projectId: 'proj-1',
+          message: '中途插一句话',
+        },
+      });
+      expect(blockedChat.structuredContent).toMatchObject({
+        mode: 'busy',
+        delivered: false,
+        targetBusy: true,
+      });
+      expect(sendCalls).toEqual([]);
+
+      // 3) 显式传 forceInterrupt=true 时允许强制送达
+      const forcedChat = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: busyDbConvId,
+          projectId: 'proj-1',
+          message: '用户确认强行打断并重来',
+          forceInterrupt: true,
+        },
+      });
+      expect(forcedChat.structuredContent).toMatchObject({
+        mode: 'sent_existing',
+        delivered: true,
+      });
+      expect(sendCalls).toEqual([busyDbConvId]);
     } finally {
       await client.close();
       await srv.close();

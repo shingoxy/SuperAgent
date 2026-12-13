@@ -36,6 +36,7 @@ export interface UiDispatchTicketInput {
   readonly conversationId?: string;
   readonly targetConversationId?: string;
   readonly deliverPrompt?: boolean;
+  readonly forceInterrupt?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
@@ -48,6 +49,8 @@ export interface UiDispatchTicketResult {
   readonly fallbackReason?: string;
   readonly deliveredToConversation?: boolean;
   readonly deliveryError?: string;
+  readonly targetBusy?: boolean;
+  readonly targetRunState?: string;
   readonly lsSource?: 'env' | 'daemon_hub' | 'none';
   readonly attachmentCount?: number;
   readonly attachmentPaths?: readonly string[];
@@ -60,15 +63,18 @@ export interface UiSendChatInput {
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
+  readonly forceInterrupt?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
 export interface UiSendChatResult {
-  readonly mode: 'created_conversation' | 'sent_existing' | 'unavailable';
+  readonly mode: 'created_conversation' | 'sent_existing' | 'busy' | 'unavailable';
   readonly conversationId: string | null;
   readonly delivered: boolean;
   readonly title?: string;
   readonly error?: string;
+  readonly targetBusy?: boolean;
+  readonly targetRunState?: string;
   readonly lsSource: 'env' | 'daemon_hub' | 'none';
   readonly attachmentCount?: number;
   readonly attachmentPaths?: readonly string[];

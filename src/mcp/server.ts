@@ -413,7 +413,7 @@ export function createSuperAgentServer(
     {
       title: '派发跨项目工单',
       description:
-        '在指定项目创建工单并调用 ConversationService 派发 Worker 对话；若 MCP 子进程缺少 LS 环境变量则返回 shell_fallback 载荷，支持随后传 bindTicketId + conversationId 完成绑定。',
+        '在指定项目创建工单并调用 ConversationService 派发 Worker 对话；默认禁止向正在运行中的会话投递（避免打断正在执行的任务）。若 MCP 子进程缺少 LS 环境变量则返回 shell_fallback 载荷，支持随后传 bindTicketId + conversationId 完成绑定。',
       inputSchema: {
         projectId: z.string().optional().describe('目标项目 UUID（或 outside-of-project）'),
         title: z.string().optional().describe('工单标题'),
@@ -439,11 +439,15 @@ export function createSuperAgentServer(
         targetConversationId: z
           .string()
           .optional()
-          .describe('指定既有对话 ID（创建工单并直接推送指令到该对话执行）'),
+          .describe('指定既有空闲对话 ID（严禁传入正在运行中的会话，否则默认会被防打断拦截；不传则安全新建会话）'),
         deliverPrompt: z
           .boolean()
           .optional()
           .describe('回填绑定模式（bindTicketId+conversationId）下是否立即将工单正文推送至该对话'),
+        forceInterrupt: z
+          .boolean()
+          .optional()
+          .describe('默认 false；仅在用户明确要求打断并终止运行中会话时传 true'),
         attachments: z
           .array(AttachmentInputSchema)
           .max(5)
@@ -962,6 +966,10 @@ export function createSuperAgentServer(
           .string()
           .optional()
           .describe('开启新篇章时传入上一篇 SuperAgent 对话 ID 以自动注入交接摘要'),
+        forceInterrupt: z
+          .boolean()
+          .optional()
+          .describe('默认 false；仅在明确需要打断运行中会话时传 true'),
         attachments: z
           .array(AttachmentInputSchema)
           .max(5)

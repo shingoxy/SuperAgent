@@ -446,7 +446,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const boundDeliveryFailed =
     lastDispatchResult?.mode === 'bound' && lastDispatchResult.deliveredToConversation !== true;
-  const chatDeliveryFailed = lastChatResult?.mode === 'unavailable';
+  const chatDeliveryFailed =
+    lastChatResult?.mode === 'unavailable' || lastChatResult?.mode === 'busy';
   const showWarnBanner = boundDeliveryFailed || chatDeliveryFailed;
 
   const showLastChatOption = Boolean(
