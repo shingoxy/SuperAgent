@@ -151,7 +151,8 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(ev.modifiedFiles).toEqual(['src/foo.ts']);
     expect(ev.commands).toHaveLength(0);
     expect(ev.truncatedStepsCount).toBe(1);
-    expect(ev.claimRisks.length).toBeGreaterThanOrEqual(2);
+    expect(ev.claimRisks).toHaveLength(1);
+    expect(ev.claimRisks.some((r) => r.includes('truncated_fields'))).toBe(false);
     expect(ev.suggestedVerdict).toBe('incomplete');
 
     const tail = readTailSummary(file);

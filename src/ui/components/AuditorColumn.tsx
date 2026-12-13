@@ -91,7 +91,12 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
             <div key={project.id} className="audit-item">
               <div className="card-head">
                 <strong>{project.name}</strong>
-                <span className="stamp st-audit">待审核</span>
+                <span
+                  className="stamp st-audit"
+                  {...(card.deepAuditRunning ? { 'data-testid': `audit-running-${project.id}` } : {})}
+                >
+                  {card.deepAuditRunning ? '● 二审中' : '待审核'}
+                </span>
               </div>
               <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
                 {summaryPacket.summary}
@@ -127,9 +132,10 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     type="button"
                     className="btn btn-compact"
                     data-testid={`deep-audit-${project.id}`}
+                    disabled={Boolean(card.deepAuditRunning)}
                     onClick={() => onDeepAudit(card)}
                   >
-                    深度复核
+                    {card.deepAuditRunning ? '二审中…' : '深度复核'}
                   </button>
                 )}
               </div>
@@ -157,7 +163,13 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
               >
                 <div className="card-head">
                   <strong>{card.project.name}</strong>
-                  <span className={`stamp ${meta.cls}`}>{meta.label}</span>
+                  {card.deepAuditRunning ? (
+                    <span className="stamp st-audit" data-testid={`audit-running-${card.project.id}`}>
+                      ● 二审中
+                    </span>
+                  ) : (
+                    <span className={`stamp ${meta.cls}`}>{meta.label}</span>
+                  )}
                 </div>
                 <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
                   {formatLocalClockTime(audit.auditedAt)} · {audit.notes}
@@ -178,9 +190,10 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   <button
                     type="button"
                     className="btn btn-compact"
+                    disabled={Boolean(card.deepAuditRunning)}
                     onClick={() => onDeepAudit(card)}
                   >
-                    深度复核
+                    {card.deepAuditRunning ? '二审中…' : '深度复核'}
                   </button>
                 )}
               </div>

@@ -18,6 +18,7 @@ interface PersistedSettingsFile {
   memoryConsentAt?: string | null;
   memoryStorageDir?: string | null;
   masterConversationId?: string | null;
+  autoLlmAudit?: boolean;
   models?: Partial<RoleModelSettings>;
 }
 
@@ -26,6 +27,7 @@ export interface SaveDeckSettingsPatch {
   readonly memoryConsentAt?: string | null;
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
+  readonly autoLlmAudit?: boolean;
   readonly models?: Partial<RoleModelSettings>;
 }
 
@@ -73,6 +75,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     typeof raw.masterConversationId === 'string' && raw.masterConversationId.trim()
       ? raw.masterConversationId.trim()
       : null;
+  const autoLlmAudit = raw.autoLlmAudit === false ? false : true;
   const models: RoleModelSettings = {
     superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
     worker: normalizeModelId(raw.models?.worker, DEFAULT_ROLE_MODELS.worker),
@@ -86,6 +89,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     activeDbPath: computeActiveDbPath(paths.superagentDbPath, storageDir),
     defaultDbPath: paths.superagentDbPath,
     masterConversationId,
+    autoLlmAudit,
     models,
   };
 }
@@ -132,12 +136,17 @@ export function saveDeckSettings(
         ? patch.masterConversationId.trim()
         : null
       : current.masterConversationId ?? null;
+  const nextAutoLlmAudit =
+    typeof patch.autoLlmAudit === 'boolean'
+      ? patch.autoLlmAudit
+      : current.autoLlmAudit !== false;
 
   const toPersist: PersistedSettingsFile = {
     memoryConsent: nextConsent,
     memoryConsentAt: nextConsentAt,
     memoryStorageDir: nextStorageDir,
     masterConversationId: nextMasterConvId,
+    autoLlmAudit: nextAutoLlmAudit,
     models: nextModels,
   };
 
@@ -151,6 +160,7 @@ export function saveDeckSettings(
     activeDbPath: computeActiveDbPath(paths.superagentDbPath, nextStorageDir),
     defaultDbPath: paths.superagentDbPath,
     masterConversationId: nextMasterConvId,
+    autoLlmAudit: nextAutoLlmAudit,
     models: nextModels,
   };
 }

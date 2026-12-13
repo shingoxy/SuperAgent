@@ -15,6 +15,7 @@ import { isOpenStage } from '../core/state-machine.js';
 import { extractChapterHandoffSummary } from '../core/transcript.js';
 import type {
   AssignmentRecord,
+  AuditEvidence,
   ConversationSummary,
   MessageAttachmentInput,
   ProjectInfo,
@@ -835,11 +836,84 @@ export interface SendSuperAgentMessageInput {
   readonly message: string;
   readonly conversationId?: string;
   readonly projectId?: string;
+  readonly targetConversationId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
   readonly forceInterrupt?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
+}
+
+export interface BuildAuditorReviewPromptInput {
+  readonly projectName: string;
+  readonly projectId: string;
+  readonly conversationId: string;
+  readonly ticketId?: string | null;
+  readonly chosenModel?: string;
+  readonly firstPassAuditNotes?: string;
+  readonly firstPassVerdict?: string;
+  readonly evidence?: AuditEvidence | null;
+  readonly userInstruction?: string;
+}
+
+// 构造独立只读二审 Agent 的标准审查提示词，确保一次核验并调用 ticket_audit_evidence 回传裁决
+export function buildAuditorReviewPrompt(input: BuildAuditorReviewPromptInput): string {
+  const lastUser =
+    (input.evidence?.lastUserInput || '').replace(/\s+/g, ' ').trim().slice(0, 500) ||
+    '未提取到用户原话（请调 ticket_audit_evidence 获取）';
+  const lastReply =
+    (input.evidence?.lastAssistantReply || '').replace(/\s+/g, ' ').trim().slice(0, 700) ||
+    '（无末轮摘要）';
+  const modified = input.evidence?.modifiedFiles?.length
+    ? input.evidence.modifiedFiles.slice(0, 12).join(', ') +
+      (input.evidence.modifiedFiles.length > 12
+        ? ` 等共 ${input.evidence.modifiedFiles.length} 个`
+        : '')
+    : '0 个';
+  const cmdLines = input.evidence?.commands?.length
+    ? input.evidence.commands
+        .slice(-4)
+        .map(
+          (c) => `  - [${c.toolName}] ${c.command || c.summary} => exit=${c.exitCode ?? c.status}`,
+        )
+        .join('\n')
+    : '  - （无命令执行记录）';
+  const risks = input.evidence?.claimRisks?.length
+    ? input.evidence.claimRisks.join('；')
+    : '无硬风险';
+
+  return [
+    `[独立只读证据审核模式 · 模型=${input.chosenModel || 'auditor'}]`,
+    `你是独立只读审核员（Auditor），只做客观证据核查，**严禁修改任何文件、严禁运行修改仓库的命令**。`,
+    ``,
+    `## 待审核目标`,
+    `- 项目：${input.projectName} (projectId=${input.projectId})`,
+    `- 目标对话：conversationId=${input.conversationId}${input.ticketId ? ` · 工单 ticketId=${input.ticketId}` : ''}`,
+    `- 确定性初筛结论：${input.firstPassVerdict || '待核'}｜${input.firstPassAuditNotes || '无初筛说明'}`,
+    ``,
+    `## 末轮证据快照（请再调 ticket_audit_evidence 交叉核对）`,
+    `- 用户本轮要求：${lastUser}`,
+    `- Worker 末轮答复摘要：${lastReply}`,
+    `- 变更文件：${modified}`,
+    `- 近 4 条命令：\n${cmdLines}`,
+    `- 硬风险提示：${risks}`,
+    ...(input.userInstruction ? [``, `## 附加复核说明`, input.userInstruction] : []),
+    ``,
+    `## 审核检查点（逐项简明核对）`,
+    `1. **需求对齐**：变更文件与末轮答复是否完整覆盖用户要求？有无漏做/答非所问？`,
+    `2. **验证真实性**：修改源码后是否跑了对应构建/测试？最后关键命令 exit 是否为 0？有无口头宣称完成但缺验证记录？`,
+    `3. **区分层级**：把「已离线验证事实」与「真机/硬件/人工目视待验项」严格分开；若确有未修硬报错或漏项，标出具体问题。`,
+    ``,
+    `## 必须执行的闭环动作（重要）`,
+    `核对完成后，请调用一次 \`ticket_audit_evidence\` 提交你的独立二审裁决并自动回传主控（切勿重复调用）：`,
+    `- \`conversationId\`: "${input.conversationId}"`,
+    ...(input.ticketId ? [`- \`ticketId\`: "${input.ticketId}"`] : []),
+    `- \`verdict\`: 从 "pass_offline" | "pass_with_pending" | "incomplete" | "contradiction" | "failed" 中选一项`,
+    `- \`recommendation\`: 从 "approve" | "revise" | "needs_human" 中选一项`,
+    `- \`requirementSummary\`: 1-2 句概括需求完成度与是否一致`,
+    `- \`notes\`: 简明二审结论（列出关键依据、漏项或待人工拍板点）`,
+    `- \`notifyMaster\`: true`,
+  ].join('\n');
 }
 
 export interface SendSuperAgentMessageResult {
@@ -988,6 +1062,21 @@ export function buildSuperAgentFollowUpContext(
     );
   }
 
+  const auditEvents = store.listActivityEvents({ limit: 30 });
+  const recentLlmAuditLines: string[] = [];
+  const seenAuditIds = new Set<string>();
+  for (const ev of auditEvents) {
+    if (ev.eventType !== 'audit') continue;
+    const rawNotes = typeof ev.payload.notes === 'string' ? ev.payload.notes.trim() : '';
+    if (!rawNotes.startsWith('[独立二审')) continue;
+    const aid = typeof ev.payload.auditId === 'string' ? ev.payload.auditId : String(ev.id);
+    if (seenAuditIds.has(aid)) continue;
+    seenAuditIds.add(aid);
+    const projName = ev.projectId ? projectById.get(ev.projectId)?.name ?? ev.projectId : '全局';
+    recentLlmAuditLines.push(`- [${projName}] ${rawNotes.replace(/\s+/g, ' ').slice(0, 120)}`);
+    if (recentLlmAuditLines.length >= 2) break;
+  }
+
   const memBlock = buildMemoryContextBlock(store, {
     query: message,
     projectId: contextProject?.id,
@@ -1000,6 +1089,9 @@ export function buildSuperAgentFollowUpContext(
   }
   if (idleLines.length > 0) {
     sections.push('近期空闲项目会话:', ...idleLines);
+  }
+  if (recentLlmAuditLines.length > 0) {
+    sections.push('近期独立二审裁决:', ...recentLlmAuditLines);
   }
   if (memBlock.trim()) {
     sections.push(...memBlock.trim().split(/\r?\n/));
@@ -1029,6 +1121,7 @@ export async function sendSuperAgentMessage(
     readonly defaultModels?: RoleModelSettings;
     readonly attachmentsDir?: string;
     readonly masterConversationId?: string | null;
+    readonly skipFollowUpContext?: boolean;
   } = {},
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
@@ -1081,6 +1174,7 @@ export async function sendSuperAgentMessage(
     }
 
     const isMasterTarget =
+      !opts.skipFollowUpContext &&
       input.role !== 'auditor' &&
       (input.role === 'superagent' ||
         Boolean(opts.masterConversationId?.trim() && existingConvId === opts.masterConversationId.trim()) ||
@@ -1146,11 +1240,19 @@ export async function sendSuperAgentMessage(
     !isAuditorRole && prevConvId
       ? extractChapterHandoffSummary(getTranscriptPath(paths.brainDir, prevConvId))
       : '';
-  const title = deriveChatTitle(message);
+  const title = isAuditorRole
+    ? `深度审核 · ${contextProject?.name ?? '项目'}${input.targetConversationId?.trim() ? ` (${input.targetConversationId.trim().slice(0, 8)})` : ''}`
+    : deriveChatTitle(message);
   const firstTurnPrompt = isAuditorRole
-    ? `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
-        contextProject ? `目标项目：${contextProject.name} (projectId=${contextProject.id})\n` : ''
-      }\n${message}`
+    ? message.trim().startsWith('[独立只读证据审核模式')
+      ? message
+      : `[独立只读证据审核模式 · 指定模型=${chosenModel}]\n${
+          contextProject ? `目标项目：${contextProject.name} (projectId=${contextProject.id})\n` : ''
+        }${
+          input.targetConversationId?.trim()
+            ? `目标对话：conversationId=${input.targetConversationId.trim()}\n`
+            : ''
+        }\n${message}`
     : buildSuperAgentChatFirstTurnPrompt(
         message,
         contextProject,
@@ -1160,8 +1262,9 @@ export async function sendSuperAgentMessage(
         handoffSummary,
       );
 
+  // 独立审核会话在 Antigravity 侧落入 outside-of-project，避免污染业务项目对话列表并防止自我循环审计
   const createBodyBase: Record<string, unknown> = {
-    ...(contextProject ? { projectId: contextProject.id } : {}),
+    ...(!isAuditorRole && contextProject ? { projectId: contextProject.id } : {}),
     title,
     tags: isAuditorRole ? ['superagent-deck', 'superagent-audit'] : ['superagent-deck', 'superagent-chat'],
     model: chosenModel,
@@ -1259,6 +1362,9 @@ export async function sendSuperAgentMessage(
       title,
       delivered,
       lsSource,
+      ...(input.targetConversationId?.trim()
+        ? { targetConversationId: input.targetConversationId.trim() }
+        : {}),
       ...(persisted.length > 0 ? { attachmentCount: persisted.length } : {}),
     });
     return {

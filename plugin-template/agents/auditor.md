@@ -12,9 +12,9 @@ subagent: true
 
 ## 审核清单与流程
 
-1. 先核查目标项目的阶段汇总声明（来自 `worker_report` 或控制面汇聚的末轮摘要），再调用 `ticket_audit_evidence`（传入 `ticketId` 或 `conversationId`）抽取 `transcript.jsonl` 执行轨迹证据；必要时结合 `project_inspect` 核对历史上下文。
-2. 逐项核验以下客观事实与声明的一致性：
-   - **命令与退出码**：是否真的运行了构建/单测/校验命令？最后一次关键命令的 `exitCode` 是否为 `0`？
-   - **修改文件与验证匹配度**：修改了源码文件（`modifiedFiles`）后，是否在修改之后重新执行了对应验证命令？
-   - **截断与风险告警**：检查 `truncatedStepsCount` 与 `claimRisks`，警惕「口头宣称全部通过，但未查到命令或最后命令失败」的矛盾。
-3. 给出明确的二审结论（`pass_offline` / `pass_with_pending` / `incomplete` / `contradiction` / `failed`），并将裁决回传总控 SuperAgent，在输出中严格区分离线已验事实与仍待外部/真机/人工验证的项目。
+1. 先核查目标项目的阶段汇总声明与用户原始要求，再调用 `ticket_audit_evidence`（传 `saveAudit: false` 只读初取，或结合 `project_inspect` 核对历史上下文）抽取 `transcript.jsonl` 客观执行轨迹。
+2. 逐项核验以下客观事实与需求一致性：
+   - **需求对齐**：修改的文件与末轮汇报是否完整响应了用户原话要求？有无漏做或只改表面？
+   - **命令与退出码**：修改源码文件（`modifiedFiles`）后，是否在最后一次修改之后重新运行构建/测试，且最后关键命令 `exitCode === 0`？
+   - **硬风险剔除噪音**：重点排查「改后未重测 / 末条命令失败却宣称通过 / 无验证记录」等硬风险；`truncatedStepsCount` 仅为过程日志截断参考，不单独作为风险告警。
+3. 核验完成后，**必须且只需调用一次** `ticket_audit_evidence` 提交闭环裁决：传入 `conversationId`（及 `ticketId` 如有）、独立判断的 `verdict`（`pass_offline` / `pass_with_pending` / `incomplete` / `contradiction` / `failed`）、`recommendation`（`approve` 放行 / `revise` 退回整改 / `needs_human` 交人工拍板）、`requirementSummary`、`notes` 及 `notifyMaster: true`，自动更新看板状态并将精简二审裁决回传主控 SuperAgent；回答中严格区分「已离线验证事实」与「真机/外部待验项」。

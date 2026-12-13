@@ -518,10 +518,11 @@ export const App: React.FC<AppProps> = ({
         const res = await bridge.sendSuperAgentMessage({
           role: 'auditor',
           projectId: card.project.id,
+          ...(convId ? { targetConversationId: convId } : {}),
           model: auditorModel,
           message: `请作为独立只读审核员对项目「${card.project.name}」${
             card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
-          } 调 ticket_audit_evidence 核对轨迹证据并出具裁决。`,
+          } 调 ticket_audit_evidence 核对轨迹证据与需求一致性，并传 verdict、recommendation（approve/revise/needs_human）、requirementSummary、notes 与 notifyMaster: true 提交二审裁决并回传主控。`,
         });
         await refreshLiveState();
         if (res.delivered && res.conversationId) {

@@ -892,10 +892,6 @@ export function extractAuditEvidence(
     claimRisks.push('最后一次修改文件后未再执行验证命令，请重新运行构建或测试确认最终修改');
   }
 
-  if (truncatedStepsCount > 0) {
-    claimRisks.push(`轨迹中有 ${truncatedStepsCount} 个步骤输出发生截断 (truncated_fields)`);
-  }
-
   let suggestedVerdict: AuditVerdict;
   if (steps.length === 0) {
     suggestedVerdict = 'incomplete';

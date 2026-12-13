@@ -136,12 +136,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
   const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
+  const [autoLlmAudit, setAutoLlmAudit] = useState(settings.autoLlmAudit !== false);
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
 
   useEffect(() => {
     if (!open) return;
     setStorageDir(settings.memoryStorageDir ?? '');
     setMasterConvId(settings.masterConversationId ?? '');
+    setAutoLlmAudit(settings.autoLlmAudit !== false);
     setModels(settings.models);
   }, [open, settings]);
 
@@ -243,6 +245,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </option>
               ))}
             </select>
+            <label className="settings-check" style={{ marginTop: 4 }}>
+              <input
+                type="checkbox"
+                data-testid="settings-auto-audit-checkbox"
+                checked={autoLlmAudit}
+                disabled={busy}
+                onChange={(e) => setAutoLlmAudit(e.target.checked)}
+              />
+              改代码或命中硬风险任务完工后自动触发独立 LLM 二审并回传主控
+            </label>
           </div>
         </section>
 
@@ -288,6 +300,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   action: 'update',
                   memoryStorageDir: storageDir.trim(),
                   masterConversationId: masterConvId.trim() || null,
+                  autoLlmAudit,
                   models,
                 })
               }
@@ -304,6 +317,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   void onSave({
                     action: 'grant_memory_consent',
                     memoryStorageDir: storageDir.trim(),
+                    autoLlmAudit,
                     models,
                     includeCodex: true,
                   })

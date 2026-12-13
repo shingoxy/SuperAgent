@@ -15,8 +15,12 @@ import {
   searchConversationsFts,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
-import { runAutoEvidenceAudit } from '../core/auto-audit.js';
-import { fetchAvailableModels, resolveLanguageServerEndpoint } from '../core/ls-discovery.js';
+import { runAutoEvidenceAudit, shouldTriggerAutoLlmAudit } from '../core/auto-audit.js';
+import {
+  fetchAvailableModels,
+  resolveLanguageServerEndpoint,
+  type ResolvedLsEndpoint,
+} from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
 import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
 import {
@@ -38,16 +42,19 @@ import {
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
 import type {
+  AuditVerdict,
+  DeckUserSettings,
   MemoryConsentStatus,
   MemoryKind,
   MemoryStatus,
   MemoryVerificationTier,
+  ProjectDeckCard,
   ResolvedPaths,
   TicketControlAction,
   TicketRecord,
   TicketStage,
 } from '../core/types.js';
-import { dispatchTicket, sendSuperAgentMessage } from './dispatch.js';
+import { buildAuditorReviewPrompt, dispatchTicket, sendSuperAgentMessage } from './dispatch.js';
 import { buildConversationThread, buildLiveState, buildTicketDetail } from './live-state.js';
 
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
@@ -174,6 +181,125 @@ export function createSuperAgentServer(
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const bundledHtmlPath =
     options.bundledHtmlPath ?? path.resolve(currentDir, 'deck.html');
+
+  let isClosed = false;
+  const inFlightLlmAudits = new Map<string, string>(); // convId -> projectId
+  const pendingBgTasks = new Set<Promise<void>>();
+
+  const trackBgTask = (task: Promise<void>): void => {
+    pendingBgTasks.add(task);
+    void task.finally(() => {
+      pendingBgTasks.delete(task);
+    });
+  };
+
+  // 从实时状态卡片中筛选最多 1 个满足条件且改动了代码的刚结束对话，幂等拉起独立 LLM 二审
+  const maybeTriggerAutoLlmAudit = (
+    cards: readonly ProjectDeckCard[],
+    currentSettings: DeckUserSettings,
+    lsEndpoint: ResolvedLsEndpoint | null,
+    nowMs = Date.now(),
+  ): string | null => {
+    if (
+      isClosed ||
+      !lsEndpoint ||
+      currentSettings.memoryConsent !== 'granted' ||
+      currentSettings.autoLlmAudit === false
+    ) {
+      return null;
+    }
+
+    for (const card of cards) {
+      if (card.project.isSystem || card.project.isOutsideProject) continue;
+      if (card.deepAuditRunning) continue;
+      for (const targetConv of card.recentConversations) {
+        if (targetConv.notFullyIdle || targetConv.stepCount < 2) continue;
+        const ackMs = Number(store.getMetaValue(`ack_conv:${targetConv.conversationId}`) ?? '0') || 0;
+        const lastDispatchedMs =
+          Number(store.getMetaValue(`llm_audit_dispatched:${targetConv.conversationId}`) ?? '0') || 0;
+        const latestAudit =
+          card.latestAudit && card.latestAudit.conversationId === targetConv.conversationId
+            ? card.latestAudit
+            : store.listAuditsByConversation(targetConv.conversationId, 1)[0] ?? null;
+        const isAuditorConversation = store
+          .listActivityEvents({ conversationId: targetConv.conversationId, limit: 10 })
+          .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
+
+        if (
+          !shouldTriggerAutoLlmAudit({
+            conv: targetConv,
+            projectIsSystem: card.project.isSystem,
+            projectIsOutsideProject: card.project.isOutsideProject,
+            latestAudit,
+            ackMs,
+            lastDispatchedMs,
+            masterConversationId: currentSettings.masterConversationId,
+            isAuditorConversation,
+            isInFlight: inFlightLlmAudits.has(targetConv.conversationId),
+            hasLsEndpoint: Boolean(lsEndpoint),
+            memoryConsent: currentSettings.memoryConsent,
+            autoLlmAudit: currentSettings.autoLlmAudit,
+            nowMs,
+          })
+        ) {
+          continue;
+        }
+
+        // 先同步落盘触发游标并登记在途锁，确保下一次 2s 轮询绝不重复创建二审对话
+        store.setMetaValue(
+          `llm_audit_dispatched:${targetConv.conversationId}`,
+          String(targetConv.lastModifiedMs),
+        );
+        inFlightLlmAudits.set(targetConv.conversationId, card.project.id);
+
+        const promptText = buildAuditorReviewPrompt({
+          projectName: card.project.name,
+          projectId: card.project.id,
+          conversationId: targetConv.conversationId,
+          ticketId: card.activeTicket?.id ?? null,
+          chosenModel: currentSettings.models.auditor,
+          firstPassAuditNotes: latestAudit?.notes,
+          firstPassVerdict: latestAudit?.verdict,
+          evidence: latestAudit?.evidence,
+        });
+
+        const task = (async () => {
+          try {
+            if (isClosed) return;
+            await sendSuperAgentMessage(
+              store,
+              paths,
+              {
+                role: 'auditor',
+                projectId: card.project.id,
+                targetConversationId: targetConv.conversationId,
+                model: currentSettings.models.auditor,
+                message: promptText,
+              },
+              {
+                env,
+                fetchImpl: options.fetchImpl,
+                defaultModels: currentSettings.models,
+                attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
+                masterConversationId: currentSettings.masterConversationId,
+              },
+            );
+          } catch (err) {
+            if (!isClosed) {
+              process.stderr.write(
+                `[superagent-deck] auto LLM audit failed: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+          } finally {
+            inFlightLlmAudits.delete(targetConv.conversationId);
+          }
+        })();
+        trackBgTask(task);
+        return card.project.id;
+      }
+    }
+    return null;
+  };
 
   const mcpServer = new McpServer(
     { name: 'superagent-deck', version: '0.1.0' },
@@ -482,17 +608,41 @@ export function createSuperAgentServer(
     },
   );
 
-  // 6. ticket_audit_evidence — 提取对话/工单的客观轨迹证据用于独立二审
+  // 6. ticket_audit_evidence — 提取或提交对话/工单的独立二审证据与裁决，并按需回传主控
   mcpServer.registerTool(
     'ticket_audit_evidence',
     {
-      title: '抽取客观轨迹证据',
-      description: '从 transcript.jsonl 抽取命令、退出码、修改文件、截断标记与口头宣称风险，写入 audits 表',
+      title: '抽取客观轨迹证据与提交二审裁决',
+      description:
+        '从 transcript.jsonl 抽取命令、退出码、修改文件与风险；独立审核 Agent 可传入 verdict / recommendation / requirementSummary 与 notifyMaster=true 完成二审闭环并回传主控',
       inputSchema: {
         ticketId: z.string().optional().describe('工单 ID'),
         conversationId: z.string().optional().describe('对话 ID'),
         saveAudit: z.boolean().optional().describe('是否落盘到 audits 表（默认 true）'),
+        verdict: z
+          .enum([
+            'pass_offline',
+            'pass_with_pending',
+            'info_only',
+            'incomplete',
+            'contradiction',
+            'failed',
+          ])
+          .optional()
+          .describe('独立审核员给出的最终二审裁决结论（省略则沿用客观对拍建议结论）'),
+        recommendation: z
+          .enum(['approve', 'revise', 'needs_human'])
+          .optional()
+          .describe('建议处理动作：approve 放行 / revise 退回整改 / needs_human 交人工拍板'),
+        requirementSummary: z
+          .string()
+          .optional()
+          .describe('1-2 句概括需求对齐程度与是否有漏做项'),
         notes: z.string().optional().describe('审核补充说明'),
+        notifyMaster: z
+          .boolean()
+          .optional()
+          .describe('为 true 时把精简二审裁决投递给主控会话（传入显式二审裁决时默认 true）'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
@@ -518,28 +668,135 @@ export function createSuperAgentServer(
 
       const evidence = extractAuditEvidence(convId, getTranscriptPath(paths.brainDir, convId));
       const saveAudit = args.saveAudit ?? true;
+      const hasLlmVerdict = Boolean(
+        args.verdict || args.recommendation || args.requirementSummary?.trim(),
+      );
+      const finalVerdict: AuditVerdict = args.verdict ?? evidence.suggestedVerdict;
+      const recLabelMap: Readonly<Record<'approve' | 'revise' | 'needs_human', string>> = {
+        approve: '放行',
+        revise: '退回整改',
+        needs_human: '需人工确认',
+      };
+
+      const targetConvSummary = getConversationSummary(paths.summariesDbPath, convId);
+      const targetProjectId =
+        (ticketId ? store.getTicket(ticketId)?.projectId : null) ??
+        targetConvSummary?.projectId ??
+        null;
+
       let auditRecord = null;
+      let masterDelivery: Record<string, unknown> | null = null;
       if (saveAudit) {
-        const notes =
-          args.notes?.trim() ||
-          (evidence.claimRisks.length > 0
-            ? `发现 ${evidence.claimRisks.length} 条风险提示：${evidence.claimRisks.join('；')}`
-            : `已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件`);
+        const rawCustomNotes = args.notes?.trim() ?? '';
+        let notes: string;
+        if (hasLlmVerdict) {
+          const recText = args.recommendation ? `[${recLabelMap[args.recommendation]}] ` : '';
+          const reqText = args.requirementSummary?.trim()
+            ? `${args.requirementSummary.trim()}｜`
+            : '';
+          const bodyText =
+            rawCustomNotes ||
+            (evidence.claimRisks.length > 0
+              ? evidence.claimRisks.join('；')
+              : `已核 ${evidence.modifiedFiles.length} 文件 / ${evidence.commands.length} 命令`);
+          notes = `[独立二审 · ${recText}${finalVerdict}] ${reqText}${bodyText}`;
+        } else {
+          notes =
+            rawCustomNotes ||
+            (evidence.claimRisks.length > 0
+              ? `发现 ${evidence.claimRisks.length} 条风险提示：${evidence.claimRisks.join('；')}`
+              : `已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件`);
+        }
+
         auditRecord = store.insertAudit({
           ticketId,
           conversationId: convId,
-          verdict: evidence.suggestedVerdict,
+          verdict: finalVerdict,
           evidence,
           notes,
         });
-        store.insertActivityEvent(convId, ticketId ? store.getTicket(ticketId)?.projectId ?? null : null, 'audit', {
+        store.insertActivityEvent(convId, targetProjectId, 'audit', {
           auditId: auditRecord.id,
           verdict: auditRecord.verdict,
           notes: auditRecord.notes,
+          ...(args.recommendation ? { recommendation: args.recommendation } : {}),
+          ...(args.requirementSummary?.trim()
+            ? { requirementSummary: args.requirementSummary.trim() }
+            : {}),
         });
+
+        const shouldNotifyMaster = args.notifyMaster ?? hasLlmVerdict;
+        if (shouldNotifyMaster) {
+          const currentSettings = loadDeckSettings(paths);
+          const fallbackMaster =
+            currentSettings.masterConversationId?.trim() ||
+            store
+              .listActivityEvents({ limit: 40 })
+              .find(
+                (e) =>
+                  e.eventType === 'chat' &&
+                  e.conversationId &&
+                  e.payload.role !== 'auditor' &&
+                  (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
+              )?.conversationId ||
+            null;
+          if (fallbackMaster && fallbackMaster !== convId) {
+            const loadedProjects = loadProjects(paths.projectsDir);
+            const projName =
+              (targetProjectId ? loadedProjects.find((p) => p.id === targetProjectId)?.name : null) ??
+              targetProjectId ??
+              '未归属项目';
+            const lastCmd = evidence.commands[evidence.commands.length - 1];
+            const cmdDesc =
+              evidence.commands.length > 0 && lastCmd
+                ? `（末条 ${lastCmd.toolName} exit=${lastCmd.exitCode ?? lastCmd.status}）`
+                : '';
+            const briefing = [
+              `[独立审核 Agent 二审回传 · ${projName}]`,
+              `- 目标对话：${convId}${ticketId ? ` · 工单 ${ticketId}` : ''}`,
+              `- 最终裁决：${finalVerdict}${
+                args.recommendation ? `（建议：${recLabelMap[args.recommendation]}）` : ''
+              }`,
+              ...(args.requirementSummary?.trim()
+                ? [`- 需求对齐：${args.requirementSummary.trim()}`]
+                : []),
+              `- 客观证据：修改 ${evidence.modifiedFiles.length} 文件 / 执行 ${evidence.commands.length} 命令${cmdDesc}`,
+              `- 二审意见：${rawCustomNotes || notes}`,
+              `请主控结合上述独立二审结论决定是放行确认、退回重改，还是提炼要点请用户拍板。`,
+            ].join('\n');
+
+            const sendRes = await sendSuperAgentMessage(
+              store,
+              paths,
+              {
+                conversationId: fallbackMaster,
+                projectId: targetProjectId ?? undefined,
+                message: briefing,
+              },
+              {
+                env,
+                fetchImpl: options.fetchImpl,
+                defaultModels: currentSettings.models,
+                masterConversationId: fallbackMaster,
+                skipFollowUpContext: true,
+              },
+            );
+            masterDelivery = {
+              masterConversationId: fallbackMaster,
+              mode: sendRes.mode,
+              delivered: sendRes.delivered,
+              ...(sendRes.targetBusy ? { targetBusy: true, targetRunState: sendRes.targetRunState } : {}),
+              ...(sendRes.error ? { error: sendRes.error } : {}),
+            };
+          }
+        }
       }
 
-      const payload = { evidence, audit: auditRecord };
+      const payload = {
+        evidence,
+        audit: auditRecord,
+        ...(masterDelivery ? { masterDelivery } : {}),
+      };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -857,10 +1114,20 @@ export function createSuperAgentServer(
         lsEndpoint,
         settings: currentSettings,
         availableModels,
+        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
       });
+      const triggeredProjId = maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint);
+      const liveOut = triggeredProjId
+        ? {
+            ...live,
+            projects: live.projects.map((p) =>
+              p.project.id === triggeredProjId ? { ...p, deepAuditRunning: true } : p,
+            ),
+          }
+        : live;
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: live as unknown as Record<string, unknown>,
+        structuredContent: liveOut as unknown as Record<string, unknown>,
       };
     },
   );
@@ -1052,6 +1319,7 @@ export function createSuperAgentServer(
         message: z.string().describe('用户消息内容'),
         conversationId: z.string().optional().describe('可选既有对话 ID；省略时新建 SuperAgent 对话'),
         projectId: z.string().optional().describe('可选关联背景项目 ID'),
+        targetConversationId: z.string().optional().describe('独立审核场景下指向被审核的目标业务对话 ID'),
         model: z.string().optional().describe('可选模型档位或目录 ID'),
         role: z
           .enum(['superagent', 'auditor'])
@@ -1413,6 +1681,10 @@ export function createSuperAgentServer(
           .nullable()
           .optional()
           .describe('固定指定的 SuperAgent 主控会话 ID，留空则自动选择'),
+        autoLlmAudit: z
+          .boolean()
+          .optional()
+          .describe('是否对改动代码/命中硬风险的已完成任务自动触发独立 LLM 二审（默认 true）'),
         models: z
           .object({
             superagent: z.string().optional(),
@@ -1452,6 +1724,7 @@ export function createSuperAgentServer(
           memoryConsent?: MemoryConsentStatus;
           memoryStorageDir?: string | null;
           masterConversationId?: string | null;
+          autoLlmAudit?: boolean;
           models?: { superagent?: string; worker?: string; auditor?: string };
         } = {};
         if (args.action === 'grant_memory_consent') {
@@ -1464,6 +1737,9 @@ export function createSuperAgentServer(
         }
         if (args.masterConversationId !== undefined) {
           consentPatch.masterConversationId = args.masterConversationId;
+        }
+        if (typeof args.autoLlmAudit === 'boolean') {
+          consentPatch.autoLlmAudit = args.autoLlmAudit;
         }
         if (args.models) {
           consentPatch.models = args.models;
@@ -1565,9 +1841,11 @@ export function createSuperAgentServer(
     },
     paths,
     async close(): Promise<void> {
+      isClosed = true;
       try {
         await mcpServer.close();
       } finally {
+        await Promise.allSettled([...pendingBgTasks]);
         store.close();
       }
     },

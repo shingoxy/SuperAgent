@@ -105,6 +105,7 @@ export interface DeckUserSettings {
   readonly activeDbPath: string;
   readonly defaultDbPath: string;
   readonly masterConversationId?: string | null;
+  readonly autoLlmAudit?: boolean;
   readonly models: RoleModelSettings;
 }
 
@@ -426,6 +427,7 @@ export interface ProjectDeckCard {
   readonly status: ProjectStatus;
   readonly pinned: boolean;
   readonly activeTicket: TicketRecord | null;
+  readonly deepAuditRunning?: boolean;
   readonly tickets: readonly TicketRecord[];
   readonly pendingAttention: AttentionRecord | null;
   readonly latestReport: ReportRecord | null;

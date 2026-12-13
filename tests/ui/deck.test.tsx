@@ -1433,10 +1433,15 @@ describe('SuperAgent Deck UI', () => {
     );
     const workerSelect = container.querySelector('[data-testid="model-select-worker"]') as HTMLSelectElement;
     const auditorSelect = container.querySelector('[data-testid="model-select-auditor"]') as HTMLSelectElement;
+    const autoAuditCheck = container.querySelector(
+      '[data-testid="settings-auto-audit-checkbox"]',
+    ) as HTMLInputElement;
+    expect(autoAuditCheck.checked).toBe(true);
     const saveSettingsBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
     await act(async () => {
       setNativeValue(workerSelect, 'flash_lite');
       setNativeValue(auditorSelect, 'MODEL_PLACEHOLDER_M532');
+      autoAuditCheck.click();
     });
     await act(async () => {
       saveSettingsBtn.click();
@@ -1444,6 +1449,7 @@ describe('SuperAgent Deck UI', () => {
     expect(mock.controlSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'update',
+        autoLlmAudit: false,
         models: { superagent: 'pro', worker: 'flash_lite', auditor: 'MODEL_PLACEHOLDER_M532' },
       }),
     );
@@ -2252,5 +2258,37 @@ describe('SuperAgent Deck UI', () => {
         note: '审核区已确认完成',
       }),
     );
+  });
+
+  it('AuditorColumn renders deepAuditRunning badge and disables deep-audit button while auditing', async () => {
+    const runningAuditCard: ProjectDeckCard = {
+      ...makeCard('p_aud_run', 'ProjAudRun', 'review', { withAudit: false }),
+      deepAuditRunning: true,
+    };
+    const state = makeMockState([runningAuditCard], 'global');
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
+      );
+    });
+
+    const auditorCol = container.querySelector('[data-testid="auditor-column"]')!;
+    const runningStamp = auditorCol.querySelector('[data-testid="audit-running-p_aud_run"]');
+    expect(runningStamp?.textContent).toContain('● 二审中');
+    const deepBtn = auditorCol.querySelector(
+      '[data-testid="deep-audit-p_aud_run"]',
+    ) as HTMLButtonElement;
+    expect(deepBtn.disabled).toBe(true);
+    expect(deepBtn.textContent).toContain('二审中…');
   });
 });

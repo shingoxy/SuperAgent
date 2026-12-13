@@ -945,6 +945,7 @@ describe('SuperAgent MCP Server', () => {
       });
       expect(createBodies[1]?.model).toBe('MODEL_PLACEHOLDER_M402');
       expect(createBodies[1]?.tags).toEqual(['superagent-deck', 'superagent-audit']);
+      expect(createBodies[1]?.projectId).toBeUndefined();
 
       const dispatched = await client.callTool({
         name: 'ticket_dispatch',
@@ -2348,6 +2349,370 @@ describe('SuperAgent MCP Server', () => {
       expect(finalProj?.status).toBe('idle');
       expect(finalProj?.turnDigest?.acknowledged).toBe(true);
       expect(finalProj?.latestAudit).toBeNull();
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('skips auto LLM audit on read-only Q&A, triggers isolated outside-of-project Auditor once for code edits, and delivers verdict to master without interrupting running master', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(
+      path.join(fx.daemonDir, 'hub_49991.json'),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: 49991,
+        csrfToken: 'aud-csrf',
+        lsVersion: '2.40.0',
+      }),
+    );
+    fs.mkdirSync(fx.dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fx.dataDir, 'settings.json'),
+      JSON.stringify({
+        memoryConsent: 'granted',
+        memoryConsentAt: new Date(Date.now() - 60_000).toISOString(),
+        masterConversationId: 'conv-master-1',
+        autoLlmAudit: true,
+        models: { superagent: 'pro', worker: 'flash', auditor: 'flash' },
+      }),
+    );
+
+    const qaConvId = 'conv-qa-only-1';
+    const qaIso = new Date(Date.now() - 12_000).toISOString();
+    const codeConvId = 'conv-code-edit-1';
+    const codeIso = new Date(Date.now() - 5_000).toISOString();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      sumDb.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run('conv-rpc-1');
+      const insertConv = sumDb.prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+      );
+      insertConv.run(
+        qaConvId,
+        '只读问答对话',
+        '已梳理架构方案',
+        4,
+        qaIso,
+        '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+        'CASCADE_RUN_STATUS_IDLE',
+        'antigravity',
+        'proj-1',
+        'Worker',
+        qaIso,
+      );
+    } finally {
+      sumDb.close();
+    }
+
+    const qaTxDir = path.join(fx.brainDir, qaConvId, '.system_generated', 'logs');
+    fs.mkdirSync(qaTxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(qaTxDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: qaIso,
+          content: '请帮我分析架构方案，暂不改代码',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: qaIso,
+          content: '已给出三种方案优缺点对比。',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    let masterBusy = false;
+    const createBodies: Array<Record<string, unknown>> = [];
+    const sendCascadeBodies: Array<Record<string, unknown>> = [];
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
+          return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
+        }
+        if (u.endsWith('/product.v1.ConversationService/GetConversation')) {
+          return new Response(
+            JSON.stringify({
+              conversation: {
+                id: body.conversationId,
+                state: { runState: masterBusy ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE' },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+          createBodies.push(body);
+          return new Response(JSON.stringify({ conversation: { id: 'conv-aud-iso-1' } }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+          sendCascadeBodies.push(body);
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1) 纯只读问答（0 文件改动）：仅做零 Token 初筛，不拉起 Auditor LLM
+      const qaLiveRes = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createBodies).toHaveLength(0);
+      const qaCard = (
+        qaLiveRes.structuredContent as {
+          projects: Array<{ project: { id: string }; deepAuditRunning?: boolean; latestAudit: { verdict: string } | null }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(qaCard?.latestAudit?.verdict).toBe('info_only');
+      expect(qaCard?.deepAuditRunning).toBeUndefined();
+
+      // 2) 写入真正改代码 + 跑命令 + 带 truncated_fields 的新会话，验证无噪音风险且幂等只拉起 1 次隔离二审
+      const sumDb2 = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDb2
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run(
+            codeConvId,
+            '实现核心逻辑修复',
+            '修改了 src/app.ts 并通过测试',
+            6,
+            codeIso,
+            '["file:///d%3A/Projects/DemoGroup/DemoProject"]',
+            'CASCADE_RUN_STATUS_IDLE',
+            'antigravity',
+            'proj-1',
+            'Worker',
+            codeIso,
+          );
+      } finally {
+        sumDb2.close();
+      }
+
+      const codeTxDir = path.join(fx.brainDir, codeConvId, '.system_generated', 'logs');
+      fs.mkdirSync(codeTxDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(codeTxDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: codeIso,
+            content: '修复 DemoProject 中的空指针并跑测试',
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: codeIso,
+            tool_calls: [
+              { name: 'edit_file', args: { Path: '"src/app.ts"' } },
+              {
+                name: 'run_command',
+                args: { CommandLine: '"pnpm test"', toolSummary: '"Run unit tests"' },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            source: 'SYSTEM',
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: codeIso,
+            truncated_fields: ['content'],
+            content: 'Command exited with code 0.\nAll passed.',
+          }),
+          JSON.stringify({
+            step_index: 3,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: codeIso,
+            content: '已修改 src/app.ts，运行 pnpm test 全部通过（exit 0）。',
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const codeLive1 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 35));
+      expect(createBodies).toHaveLength(1);
+      expect(createBodies[0]?.projectId).toBeUndefined();
+      expect(createBodies[0]?.model).toBe('flash');
+      expect(createBodies[0]?.tags).toEqual(['superagent-deck', 'superagent-audit']);
+      const audPrompt = ((createBodies[0]?.prompt as Array<{ text: string }>)?.[0]?.text ?? '');
+      expect(audPrompt).toContain('[独立只读证据审核模式');
+      expect(audPrompt).toContain('src/app.ts');
+      expect(audPrompt).toContain('ticket_audit_evidence');
+
+      const codeCard1 = (
+        codeLive1.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            deepAuditRunning?: boolean;
+            latestAudit: { evidence: { claimRisks: string[] }; notes: string } | null;
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(codeCard1?.deepAuditRunning).toBe(true);
+      expect(codeCard1?.latestAudit?.evidence.claimRisks).toEqual([]);
+      expect(codeCard1?.latestAudit?.notes).toContain('改 1 文件');
+
+      // 把生成的 conv-aud-iso-1 写入 summaries，验证再次轮询不会重复派发，且不会回流到 proj-1
+      const sumDb3 = new DatabaseSync(fx.summariesDbPath);
+      try {
+        sumDb3
+          .prepare(
+            `INSERT INTO conversation_summaries
+             (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, ?, 0, '')`,
+          )
+          .run(
+            'conv-aud-iso-1',
+            '深度审核 · DemoProject',
+            '审核中',
+            2,
+            codeIso,
+            '[]',
+            'CASCADE_RUN_STATUS_IDLE',
+            'antigravity',
+            'outside-of-project',
+            'Auditor',
+            codeIso,
+          );
+      } finally {
+        sumDb3.close();
+      }
+
+      const codeLive2 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createBodies).toHaveLength(1);
+      const codeCard2 = (
+        codeLive2.structuredContent as {
+          projects: Array<{
+            project: { id: string };
+            recentConversations: Array<{ conversationId: string }>;
+          }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(
+        codeCard2?.recentConversations.some((c) => c.conversationId === 'conv-aud-iso-1'),
+      ).toBe(false);
+
+      // 3) 独立审核员调用 ticket_audit_evidence 提交语义裁决并回传 idle 主控（跳过跟进态势拼接且不传 model）
+      const submitRes = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: codeConvId,
+          verdict: 'pass_offline',
+          recommendation: 'approve',
+          requirementSummary: '已完成空指针修复且全量测试通过',
+          notes: '已核 src/app.ts 与 pnpm test exit=0，建议放行',
+          notifyMaster: true,
+        },
+      });
+      const submitSc = submitRes.structuredContent as {
+        audit: { verdict: string; notes: string };
+        masterDelivery?: { masterConversationId: string; delivered: boolean; mode: string };
+      };
+      expect(submitSc.audit.verdict).toBe('pass_offline');
+      expect(submitSc.audit.notes).toContain('[独立二审 · [放行] pass_offline]');
+      expect(submitSc.masterDelivery?.masterConversationId).toBe('conv-master-1');
+      expect(submitSc.masterDelivery?.delivered).toBe(true);
+      expect(sendCascadeBodies).toHaveLength(1);
+      const sentItems = (sendCascadeBodies[0]?.items as Array<{ text?: string }>) ?? [];
+      const sentText = sentItems[0]?.text ?? '';
+      expect(sentText).toContain('[独立审核 Agent 二审回传 · DemoProject]');
+      expect(sentText).not.toContain('[SuperAgent 实时态势与记忆快照');
+      expect(sendCascadeBodies[0]?.model).toBeUndefined();
+
+      // 二审落盘后，proj-1 的 deepAuditRunning 熄灭
+      const afterAuditLive = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const afterCard = (
+        afterAuditLive.structuredContent as {
+          projects: Array<{ project: { id: string }; deepAuditRunning?: boolean }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(afterCard?.deepAuditRunning).toBeUndefined();
+
+      // 4) 当主控会话正在 RUNNING 时，notifyMaster 不中断运行中主控（mode: 'busy'），但审核结论仍正常落盘
+      masterBusy = true;
+      const busySubmit = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: codeConvId,
+          verdict: 'incomplete',
+          recommendation: 'revise',
+          requirementSummary: '发现遗漏边界检查',
+          notifyMaster: true,
+        },
+      });
+      const busySc = busySubmit.structuredContent as {
+        audit: { verdict: string };
+        masterDelivery?: { delivered: boolean; mode: string; targetBusy?: boolean };
+      };
+      expect(busySc.audit.verdict).toBe('incomplete');
+      expect(busySc.masterDelivery?.mode).toBe('busy');
+      expect(busySc.masterDelivery?.targetBusy).toBe(true);
+      expect(busySc.masterDelivery?.delivered).toBe(false);
+      expect(sendCascadeBodies).toHaveLength(1);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('persists autoLlmAudit=false via ui_settings_control and skips auto LLM trigger when disabled', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const updateRes = await client.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'update', autoLlmAudit: false },
+      });
+      const sc = updateRes.structuredContent as { settings: { autoLlmAudit?: boolean } };
+      expect(sc.settings.autoLlmAudit).toBe(false);
     } finally {
       await client.close();
       await srv.close();

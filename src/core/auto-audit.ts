@@ -6,12 +6,30 @@ import type {
   AuditRecord,
   AuditVerdict,
   ConversationSummary,
+  MemoryConsentStatus,
   ReportRecord,
   ResolvedPaths,
   TicketRecord,
 } from './types.js';
 
 export type AutoAuditTrigger = 'worker_ready' | 'stop_hook_ready' | 'conv_turn_finished';
+
+export interface AutoLlmAuditTriggerInput {
+  readonly conv: ConversationSummary | null;
+  readonly projectIsSystem?: boolean;
+  readonly projectIsOutsideProject?: boolean;
+  readonly latestAudit: AuditRecord | null;
+  readonly ackMs: number;
+  readonly lastDispatchedMs: number;
+  readonly masterConversationId?: string | null;
+  readonly isAuditorConversation?: boolean;
+  readonly isInFlight?: boolean;
+  readonly hasLsEndpoint: boolean;
+  readonly memoryConsent: MemoryConsentStatus;
+  readonly autoLlmAudit?: boolean;
+  readonly nowMs: number;
+  readonly recentWindowMs?: number;
+}
 
 export interface RunAutoAuditInput {
   readonly ticketId: string | null;
@@ -52,6 +70,57 @@ export function shouldAutoAuditFinishedConversation(
   return auditedMs < conv.lastModifiedMs;
 }
 
+// 判定近期刚结束代码变更或命中硬风险的普通项目对话，是否应自动拉起独立 LLM 二审
+export function shouldTriggerAutoLlmAudit(input: AutoLlmAuditTriggerInput): boolean {
+  if (!input.hasLsEndpoint) return false;
+  if (input.memoryConsent !== 'granted') return false;
+  if (input.autoLlmAudit === false) return false;
+
+  const { conv } = input;
+  if (!conv || conv.notFullyIdle || conv.stepCount < 2) return false;
+  if (
+    input.projectIsSystem ||
+    input.projectIsOutsideProject ||
+    !conv.projectId ||
+    conv.projectId === 'outside-of-project'
+  ) {
+    return false;
+  }
+  if (input.masterConversationId && conv.conversationId === input.masterConversationId) {
+    return false;
+  }
+  if (input.isAuditorConversation || input.isInFlight) return false;
+
+  const windowMs = input.recentWindowMs ?? DEFAULT_RECENT_WINDOW_MS;
+  if (input.nowMs - conv.lastModifiedMs > windowMs) return false;
+  if (conv.lastModifiedMs <= input.ackMs) return false;
+  if (input.lastDispatchedMs >= conv.lastModifiedMs) return false;
+
+  const audit = input.latestAudit;
+  if (!audit || audit.conversationId !== conv.conversationId) return false;
+  if (audit.notes.startsWith('[独立二审')) return false;
+  const auditedMs = Date.parse(audit.auditedAt) || 0;
+  if (auditedMs < conv.lastModifiedMs) return false;
+
+  const hasModifiedFiles = (audit.evidence?.modifiedFiles?.length ?? 0) > 0;
+  const hasHardRisk =
+    audit.verdict === 'contradiction' ||
+    audit.verdict === 'failed' ||
+    audit.verdict === 'incomplete' ||
+    (audit.evidence?.claimRisks?.length ?? 0) > 0;
+  return hasModifiedFiles || hasHardRisk;
+}
+
+function formatLastCommandHint(evidence: AuditEvidence): string {
+  if (evidence.commands.length === 0) return '';
+  const last = evidence.commands[evidence.commands.length - 1]!;
+  const raw = (last.command || last.summary || last.toolName).replace(/\s+/g, ' ').trim();
+  const snippet = raw.length > 32 ? `${raw.slice(0, 32)}…` : raw;
+  const exitText =
+    last.exitCode !== null ? `exit=${last.exitCode}` : last.status || (last.isError ? 'err' : 'ok');
+  return `（末条: ${snippet} ${exitText}）`;
+}
+
 // 方案 A：零 Token 确定性自动对拍引擎，从 transcript.jsonl 抽取客观证据并落库 audits + activity_events
 export function runAutoEvidenceAudit(
   store: LedgerStore,
@@ -82,16 +151,17 @@ export function runAutoEvidenceAudit(
       : input.trigger === 'conv_turn_finished'
         ? '[自动对拍·普通会话]'
         : '[自动对拍]';
+  const factSummary = `改 ${evidence.modifiedFiles.length} 文件 · 跑 ${evidence.commands.length} 命令${formatLastCommandHint(evidence)}`;
   let notes: string;
   if (evidence.claimRisks.length > 0) {
-    notes = `${prefix} 发现 ${evidence.claimRisks.length} 条风险：${evidence.claimRisks.join('；')}`;
+    notes = `${prefix} 硬风险(${evidence.claimRisks.length})：${evidence.claimRisks.join('；')}｜${factSummary}`;
   } else if (!evidence.fileExists) {
     notes = `${prefix} 未找到 transcript.jsonl，无法核验命令记录`;
   } else if (verdict === 'info_only') {
     notes = `${prefix} 只读方案/调研产出（0 文件改动）${digestFields.needsUserAction ? '，含待你确认/拍板项' : ''}`;
   } else {
-    const suffix = verdict === 'pass_with_pending' ? '（含外部/真机待验项）' : '';
-    notes = `${prefix} 已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件${suffix}`;
+    const suffix = verdict === 'pass_with_pending' ? '｜含外部/真机待验项' : '';
+    notes = `${prefix} ${factSummary}${suffix}`;
   }
 
   const audit = store.insertAudit({

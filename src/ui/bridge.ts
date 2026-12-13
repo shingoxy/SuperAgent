@@ -60,6 +60,7 @@ export interface UiSendChatInput {
   readonly message: string;
   readonly conversationId?: string;
   readonly projectId?: string;
+  readonly targetConversationId?: string;
   readonly model?: string;
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
@@ -101,6 +102,7 @@ export interface UiSettingsControlInput {
   readonly action: 'get' | 'update' | 'grant_memory_consent' | 'decline_memory_consent';
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
+  readonly autoLlmAudit?: boolean;
   readonly models?: Partial<RoleModelSettings>;
   readonly includeCodex?: boolean;
 }

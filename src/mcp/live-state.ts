@@ -59,6 +59,7 @@ export interface LiveStateOptions {
   readonly lsEndpoint?: ResolvedLsEndpoint | null;
   readonly settings?: DeckUserSettings;
   readonly availableModels?: readonly ModelOption[];
+  readonly activeAuditProjectIds?: ReadonlySet<string>;
 }
 
 export interface TicketDetailQuery {
@@ -432,6 +433,42 @@ export function buildLiveState(
   );
   const superAgentMainConvIds = new Set(superAgentThreads.map((t) => t.conversationId));
 
+  // 识别所有独立二审 LLM 对话并追踪当前正在二审中的目标业务项目，确保审核会话彻底隔离在 outside-of-project
+  const convSummaryById = new Map<string, ConversationSummary>();
+  for (const c of recentConvs) convSummaryById.set(c.conversationId, c);
+  for (const c of activeConvs) convSummaryById.set(c.conversationId, c);
+
+  const llmAuditMaxMsByProj = new Map<string, number>();
+  for (const ev of allRecentEvents) {
+    if (ev.eventType !== 'audit' || !ev.projectId) continue;
+    const notes = typeof ev.payload.notes === 'string' ? ev.payload.notes : '';
+    if (!notes.startsWith('[独立二审')) continue;
+    const evMs = Date.parse(ev.createdAt) || 0;
+    const prev = llmAuditMaxMsByProj.get(ev.projectId) ?? 0;
+    if (evMs > prev) llmAuditMaxMsByProj.set(ev.projectId, evMs);
+  }
+
+  const auditorConvIds = new Set<string>();
+  const auditingProjectIds = new Set<string>(opts.activeAuditProjectIds ?? []);
+  for (const ev of allRecentEvents) {
+    if (ev.eventType !== 'chat' || ev.payload.role !== 'auditor' || !ev.conversationId) continue;
+    auditorConvIds.add(ev.conversationId);
+    if (!ev.projectId || ev.projectId === outsideProject.id) continue;
+    const chatMs = Date.parse(ev.createdAt) || 0;
+    const postAuditMs = llmAuditMaxMsByProj.get(ev.projectId) ?? 0;
+    if (postAuditMs > 0 && chatMs > 0 && postAuditMs >= chatMs) {
+      continue;
+    }
+    if (activeConvIdSet.has(ev.conversationId)) {
+      auditingProjectIds.add(ev.projectId);
+      continue;
+    }
+    const existingConv = convSummaryById.get(ev.conversationId);
+    if (!existingConv && chatMs > 0 && nowMs - chatMs < 60_000) {
+      auditingProjectIds.add(ev.projectId);
+    }
+  }
+
   // 将工单、对话与快照按 projectId 聚合
   const ticketsByProject = new Map<string, TicketRecord[]>();
   for (const t of allTickets) {
@@ -445,8 +482,8 @@ export function buildLiveState(
   for (const c of activeConvs) {
     const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
     if (
-      key === outsideProject.id &&
-      superAgentMainConvIds.has(c.conversationId) &&
+      ((key === outsideProject.id && superAgentMainConvIds.has(c.conversationId)) ||
+        auditorConvIds.has(c.conversationId)) &&
       !openTicketConvIds.has(c.conversationId)
     ) {
       continue;
@@ -460,8 +497,8 @@ export function buildLiveState(
   for (const c of recentConvs) {
     const key = projectMap.has(c.projectId) ? c.projectId : outsideProject.id;
     if (
-      key === outsideProject.id &&
-      superAgentMainConvIds.has(c.conversationId) &&
+      ((key === outsideProject.id && superAgentMainConvIds.has(c.conversationId)) ||
+        auditorConvIds.has(c.conversationId)) &&
       !openTicketConvIds.has(c.conversationId)
     ) {
       continue;
@@ -717,6 +754,7 @@ export function buildLiveState(
       status,
       pinned: projTickets.some((t) => t.pinned),
       activeTicket,
+      ...(auditingProjectIds.has(project.id) ? { deepAuditRunning: true } : {}),
       tickets: projTickets,
       pendingAttention,
       latestReport,
