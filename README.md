@@ -57,17 +57,17 @@
 - **阶段二（风险分级按需独立二审与 Token 护栏）**：用确定性零 Token 风险评估器 `audit-risk.ts` 替代“凡改代码即自动拉 LLM”，仅中高风险改动自动拉起独立二审并受每小时配额熔断保护；SQLite 升级至 **Schema `v4`**，使用结构化 `audits` 列替代字符串硬匹配。
 - **阶段三（UI 体积治理与精准路由）**：先清理冗余依赖控制 `dist/deck.html` 体积，再落地确定性多信号路由器 `router.ts` 与 `ui_route_preview`（外部只读数据源联邦继续延后）。
 
-### 第三阶段（🚧 推进中 P3-1 ～ P3-5，详见 [MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)）
-- **P3-1 目标可信度、状态语义与三主题**：消除末步纯文档改动 L1 误报与跨项目总览高置信误路由，校验真实对话存在性、统一手动/自动深度审核超时回收，并新增 `ice` / `space` / `aurora` 三套极简流光主题。
-- **P3-2 多 Scope 通信、派单回执与主控回传闭环**：保留派单上下文并区分复用/新建/绑定结果；支持多目标直连对话隔离草稿与去重一键回传主控。
+### 第三阶段（✅ P3-1 ～ P3-5 已完成离线实现与本机安装，新版 UI 显示效果已由用户实机确认；动态交互功能链仍待逐项实机点检，详见 [MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)）
+- **P3-1 目标可信度、状态语义与三主题**：消除末步纯文档改动 L1 误报与跨项目总览高置信误路由，校验真实对话存在性、统一手动/自动深度审核超时回收，并新增 `ice` / `space` / `aurora` 三套极简流光主题（含深色宿主防覆盖锁定）。
+- **P3-2 多 Scope 通信、派单回执与主控回传闭环**：保留派单上下文并区分复用/新建/绑定结果；支持多目标直连对话隔离草稿、工作台按选定会话联动控制与去重一键回传主控。
 - **P3-3 有界自动退回整改与真实连线动画**：支持独立二审 `revise` 按 `maxAutoReviseRounds`（`1..5`，默认 `2`）有界回推原 Worker 并绕过主控小时熔断，连线 SVG 改用稳定节点 ID 与按事件 ID 去重触发。
 - **P3-4 投递异常可观测与文档对齐**：顶栏异常告警、Bridge Ops 运维控制面板与 6 开关策略调整、按 512 KB 自动轮转且脱敏的 `bridge.log`（严格 fail-open）。
-- **P3-5 复杂场景回归与宿主验收**：24 项目 / 200+ 会话模拟压测、无头 `msedge` 三主题多宽度视觉检查与完整离线/真机分层门禁。
+- **P3-5 复杂场景回归与宿主验收**：24 项目 / 216 会话模拟压测、无头 `msedge` 三主题多宽度视觉检查、新版 UI 视觉已获用户本机实机确认（动态功能链待实机逐项联调）。
 
 ---
 
 ## 新会话推荐开场提示词
 
-在 Antigravity 中将本仓库设为当前工作区另开 **Phase 3 验收 / 下阶段规划** 会话后，可直接发送：
+在 Antigravity 中将本仓库设为当前工作区另开 **Phase 3 实机功能点检 / 下阶段规划** 会话后，可直接发送：
 
-> 请先阅读 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/PHASE2_SUMMARY.md` 和 `docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md`，核对当前已离线实现状态与待 Antigravity App 实机验收清单后，协同推进实机点检或下阶段规划。
+> 请先阅读 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/PHASE2_SUMMARY.md` 和 `docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md`，核对第三阶段已离线实现并确认新版 UI 显示的状态与待 Antigravity App 实机点检的动态功能链/历史待拍板边界后，协同推进实机联调或下一阶段规划。
