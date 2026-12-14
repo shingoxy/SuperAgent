@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuperAgent Deck · 调度演示</title>
+<style>
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--rim) transparent}
+body{margin:0;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg);--r:23px;--ink:#f8f7ff;--sub:#c2c5e4;--bg:#100e2a;--fog:#201c48a8;--well:#0e0c294f;--rim:#eeeaff30;--blue:#79e8ff;--violet:#c5abff;--gold:#ffd288;--mint:#78f4ca;--main:#9764fc;--light:#2beada;--glow:#7748ed;--edge:#ffffff32;--shadow:#06052245}
+body.A{--ink:#12213c;--sub:#516581;--bg:#eef4fc;--fog:#ffffff9c;--well:#ffffff77;--rim:#779ed139;--blue:#0066c8;--violet:#6b41c7;--gold:#a25300;--mint:#007c65;--main:#2379ed;--light:#8edbff;--glow:#9aaafe;--edge:#fff;--shadow:#49659a17;--r:25px}
+body.B{--bg:#090c10;--fog:#1c232bb0;--well:#080c1359;--rim:#d1edff23;--blue:#99d7ff;--violet:#b7bffc;--gold:#ffca83;--mint:#8fe6cf;--main:#426d93;--light:#567d94;--glow:#354761;--r:14px;--sub:#acbccd}
+#sky{position:fixed;inset:0;z-index:-2;background:radial-gradient(ellipse 48% 84% at 95% 12%,color-mix(in srgb,var(--light) 44%,transparent),transparent),radial-gradient(ellipse 72% 66% at 52% 7%,var(--glow),transparent),radial-gradient(ellipse 56% 50% at 22% 100%,color-mix(in srgb,var(--glow) 73%,transparent),transparent)}
+#sky svg{width:100%;height:100%}.B #sky svg{opacity:.22}.A #sky svg{opacity:.66}
+button,textarea{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}button:hover{background-color:color-mix(in srgb,var(--blue) 10%,transparent);filter:brightness(1.07)}button:focus-visible{outline:2px solid var(--blue)}svg{width:18px;height:18px;flex:none;vertical-align:middle}
+.row,header,nav,footer,.badge,.logo,.icon,.send,.agent{display:flex;align-items:center;gap:10px}.between,header,footer{justify-content:space-between}.wrap{flex-wrap:wrap}.grow{flex:1;min-width:0}
+header{height:76px;padding:0 26px;display:grid;grid-template-columns:1fr auto 1fr}header>div:last-child{justify-self:end}
+.logo{font-size:21px;letter-spacing:-.8px;font-weight:650}.logo span{font-weight:400;color:var(--sub);margin-left:-4px}
+.glass,nav,.composer,.icon,.badge{background:var(--fog);border:1px solid var(--rim);border-top-color:var(--edge);box-shadow:0 12px 38px var(--shadow),inset 0 1px 0 #ffffff0d;backdrop-filter:blur(26px) saturate(135%);border-radius:var(--r)}
+nav{padding:4px;border-radius:28px;gap:2px}nav button,.soft{padding:7px 16px;color:var(--sub);font-size:13px;border-radius:24px}nav .chosen,.send,.primary{background:linear-gradient(150deg,color-mix(in srgb,var(--main),white 19%),var(--main));box-shadow:inset 0 1px 1px #ffffff70,0 3px 16px color-mix(in srgb,var(--main) 28%,transparent);color:white}
+main{display:grid;grid-template-columns:clamp(385px,31vw,600px) 1fr;gap:16px;padding:0 20px;height:calc(100dvh - 126px);min-height:650px}
+aside,.board{min-width:0;display:flex;flex-direction:column;overflow:hidden}aside{padding:20px 18px 16px}.board{background:color-mix(in srgb,var(--fog) 30%,transparent);backdrop-filter:none}
+h2,h3,p{margin:0}h2{font-size:18px;letter-spacing:-.4px}h3{font-size:15px}small,.sub,time{font-size:12px;color:var(--sub)}.title{padding:0 4px 16px;border-bottom:1px solid var(--rim)}.brand{width:36px;height:36px;flex:none;filter:drop-shadow(0 2px 8px color-mix(in srgb,var(--main) 55%,transparent))}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--tone,var(--mint));box-shadow:0 0 9px var(--tone,var(--mint))}.soft{background:var(--well);border:1px solid var(--rim);padding:6px 12px}
+#feed{flex:1;overflow:auto;padding:16px 5px}.me{background:linear-gradient(120deg,color-mix(in srgb,var(--main) 29%,var(--well)),color-mix(in srgb,var(--main) 16%,var(--well)));margin:0 0 22px auto;max-width:88%;border-radius:18px 18px 4px 18px;padding:13px 16px;border:1px solid var(--rim)}
+.msg{margin:10px 0 18px;line-height:1.8;overflow-wrap:anywhere}.agent .brand{width:26px;height:26px}.receipt,.decision,.work{background:var(--well);border:1px solid var(--rim);border-radius:calc(var(--r) * .72);padding:12px;margin:12px 0}
+.receipt{padding:4px 12px}.receipt button{display:flex;align-items:center;gap:10px;padding:11px 0;width:100%;font-size:13px}.receipt button+button{border-top:1px solid var(--rim)}.decision{border-color:color-mix(in srgb,var(--gold) 38%,transparent);background:color-mix(in srgb,var(--gold) 8%,var(--well));padding:15px}.decision p{margin:6px 0 12px}.decision b{color:var(--gold)}
+.composer{padding:13px 15px;border-radius:20px}.composer textarea{resize:none;width:100%;outline:0;cursor:text}.composer textarea::placeholder{color:var(--sub)}.send,.icon{justify-content:center;width:34px;height:34px;border-radius:50%;flex:none}.primary{border-radius:18px;font-size:13px;padding:6px 14px}
+.bar{padding:18px 24px;gap:16px}.bar .row{gap:8px}.bar .sub{font-size:13px}.scene{position:relative;flex:1;overflow:auto;padding:0 clamp(14px,1.6vw,36px) 20px}
+#tree{position:relative;min-height:100%}.leaders{position:relative;padding-top:clamp(14px,3vh,50px);display:flex;justify-content:center;align-items:center}
+.node{padding:18px 22px;min-width:255px;background:linear-gradient(115deg,color-mix(in srgb,var(--main) 22%,transparent),transparent),var(--fog);border-color:color-mix(in srgb,var(--violet) 50%,var(--edge));box-shadow:0 6px 36px color-mix(in srgb,var(--main) 30%,transparent),inset 0 1px var(--edge)}
+.node .brand{width:48px;height:48px}.node h2{font-size:21px}.auditor{position:absolute;right:1%;padding:12px 16px;--tone:var(--violet)}.auditor .icon{color:var(--violet)}
+#lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}.ray{stroke-dasharray:46 460;animation:run 4s linear infinite;filter:drop-shadow(0 0 4px currentColor)}@keyframes run{to{stroke-dashoffset:-506}}
+.projects{display:grid;grid-template-columns:1.18fr 1fr 1fr;align-items:start;gap:14px;margin-top:clamp(62px,9vh,130px)}.project{padding:16px;min-width:0}.project .icon,.receipt .icon,.auditor .icon{color:var(--tone);border-radius:11px;background:color-mix(in srgb,var(--tone) 12%,var(--well));box-shadow:none}
+.project h3{font-size:16px}.work{display:block;position:relative;width:100%;margin:14px 0 0;padding:13px}.work b{display:block;margin:8px 0 4px;font-size:15px}.work p{font-size:13px;color:var(--sub)}.badge{color:var(--tone);background:color-mix(in srgb,var(--tone) 10%,transparent);box-shadow:none;border:none;gap:6px;width:max-content;border-radius:24px;font-size:12px;padding:3px 9px}
+.track{display:flex;gap:4px;margin:14px 0 8px}.track i{height:3px;border-radius:5px;background:var(--rim);flex:1}.track .filled{background:var(--tone);box-shadow:0 0 7px color-mix(in srgb,var(--tone) 42%,transparent)}
+.warn{background:linear-gradient(120deg,color-mix(in srgb,var(--gold) 13%,transparent),transparent),var(--well)}.warn strong{display:block;color:var(--gold);font-size:13px;margin-top:10px}
+@property --angle{syntax:"<angle>";initial-value:0deg;inherits:false}
+.lit:after{content:"";pointer-events:none;position:absolute;inset:0;padding:1.5px;border-radius:inherit;background:conic-gradient(from var(--angle),transparent 46%,var(--tone) 71%,white 75%,transparent 80%);mask:linear-gradient(black 0 0) content-box exclude,linear-gradient(black 0 0);animation:beam 6s linear infinite;animation-delay:var(--delay,0s)}
+@keyframes beam{to{--angle:360deg}}.focus{outline:2px solid var(--tone);box-shadow:0 0 20px color-mix(in srgb,var(--tone) 30%,transparent)}
+.paused *,.paused *:after{animation-play-state:paused!important}@media(prefers-reduced-motion:reduce){.lit:after,.ray{animation:none}}
+.shelf{margin:0 22px;padding:16px 0;border-top:1px solid var(--rim)}footer{padding:12px 26px;font-size:13px;color:var(--sub)}#news{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+dialog{background:var(--bg)!important;color:var(--ink);width:min(470px,94vw);max-height:88vh;padding:22px}dialog::backdrop{background:#02061666;backdrop-filter:blur(6px)}dialog p{margin:14px 0}dialog button.work{margin:7px 0}
+@media(max-width:1250px){main{grid-template-columns:355px 1fr;padding:0 10px;gap:10px}.project{padding:11px}.projects{gap:8px}.work{padding:10px}.bar{padding:14px}.auditor{right:0;padding:10px}.node{min-width:0;padding:14px}.leaders{justify-content:space-around}.auditor{position:relative}.project h3{font-size:14px}}
+@media(max-width:1050px){main{grid-template-columns:330px 1fr}.projects{grid-template-columns:1fr 1fr}.projects .project:first-child{grid-row:span 2}#lines{display:none}.projects{margin-top:20px}.leaders{gap:10px;flex-wrap:wrap}.bar{flex-wrap:wrap}.logo span{display:none}header{padding:0 14px}.node .brand{width:32px;height:32px}.node h2{font-size:16px}}
+@media(max-width:850px){header{display:flex;flex-wrap:wrap;height:auto;padding:14px}nav{order:3;width:100%;justify-content:center}nav button{flex:1;text-align:center;padding:6px 0}main{display:flex;flex-direction:column;height:auto}aside{height:76vh;min-height:530px}.board{overflow:visible}.scene{overflow:visible}.projects{grid-template-columns:1fr}.shelf,.bar{flex-wrap:wrap}.logo{font-size:17px}footer{padding:14px}.leaders{flex-direction:column}}
+
+/* 外层玻璃透出背景，文字区域用更实的底色保证对比度。 */
+body{--fog:#161535aa;--well:#0d112e69;--edge:#ffffff56;--glow:#6541ca;--light:#1fc4bc;--sub:#d1d7ef;--r:21px}
+body.A{--bg:#e3effb;--fog:#fcfeff9e;--well:#ffffff90;--rim:#6184b12e;--main:#1160cd;--glow:#a6c8fa;--light:#80cfef;--sub:#425676;--edge:#fff}
+body.B{--bg:#080d16;--fog:#111b29ad;--well:#080e1d70;--main:#315e83;--edge:#d9f4ff45;--glow:#263751;--light:#477b94;--r:17px}
+.B #sky svg{opacity:.58}.A #sky svg{opacity:.9}
+.glass,.composer,nav{background-image:linear-gradient(132deg,#ffffff0c,transparent 56%,#ffffff06);box-shadow:inset 0 1px var(--edge),inset 1px 0 #ffffff15,0 10px 32px var(--shadow)}
+.board.glass{background:linear-gradient(140deg,#ffffff0c,transparent 56%,#ffffff08);box-shadow:inset 0 1px var(--edge)}
+.A .board{background-color:#ffffff1c}.B .board{background-color:#04091133}
+nav button{display:flex;align-items:center;justify-content:center;gap:7px;padding:7px 15px}nav svg{width:16px;height:16px}
+.C nav .chosen,.C .primary,.C .send{background:linear-gradient(145deg,#8653e6,#613acc)}
+.title{padding-bottom:13px}.composer{border-color:color-mix(in srgb,var(--blue) 28%,var(--rim));transition:box-shadow .25s}
+.composer:focus-within{box-shadow:0 0 0 2px var(--blue)}
+.receipt button,.work,.soft,.send{transition:background-color .2s,transform .2s}
+.work:hover,.send:hover{transform:translateY(-2px)}
+.auditor{border-color:color-mix(in srgb,var(--violet) 44%,transparent)}
+.node.glass{position:relative;box-shadow:inset 0 1px var(--edge),0 0 0 5px #ffffff0e,0 0 0 6px var(--rim),0 6px 40px color-mix(in srgb,var(--main) 48%,transparent)}
+.node .brand{border-radius:50%;background:radial-gradient(circle,var(--rim),transparent);box-shadow:0 0 0 1px var(--rim)}
+.project{backdrop-filter:blur(32px) saturate(145%)}.work{overflow-wrap:anywhere}.warn{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--gold) 40%,transparent)}.focus{outline-offset:2px}
+.projects{margin-top:clamp(78px,11vh,140px)}.leaders{padding-top:clamp(18px,3.6vh,52px)}
+.route{position:absolute;bottom:-31px;left:50%;transform:translateX(-50%);border-radius:20px;background:var(--fog);border:1px solid var(--rim);padding:2px 11px;font-size:12px;color:var(--mint);white-space:nowrap}
+.ray{stroke-linecap:round;stroke-dasharray:13 107;animation:travel 3.8s linear infinite}
+@keyframes travel{from{stroke-dashoffset:13}to{stroke-dashoffset:-107}}
+.ray.once{animation:travel 1.35s ease-in-out 1 both}
+.bar button{white-space:nowrap}.bar .stats{gap:16px}
+.shelf{margin-top:8px}.shelf .sub{display:flex;gap:14px;align-items:center}.shelf i{font-style:normal}
+#news{flex:1}footer button{flex:none}
+@media(min-width:1251px) and (min-height:900px){.work{padding:17px}.work p,.receipt button,.soft{font-size:14px}.work b{font-size:16px}.work p{line-height:1.75}.project{padding:18px}.project h3{font-size:17px}.msg{font-size:15px}.receipt button{padding:14px 0}}
+@media(max-height:820px){.leaders{padding-top:10px}.projects{margin-top:58px}.work{padding:10px;margin-top:9px}.bar{padding:10px 18px}.shelf{padding:9px 0}.project{padding:12px}.node{padding:12px 18px}.title{padding-bottom:10px}.scene{padding-bottom:10px}}
+@media(max-width:1050px){.projects{margin-top:40px}.shelf .sub{display:none}.bar .stats{gap:9px}.route{bottom:-30px}.leaders{padding-top:14px}}
+@media(max-width:850px){nav{gap:0}nav button{font-size:12px;gap:3px;padding:7px 1px}.leaders{gap:36px}.bar .stats{order:3;width:100%}.board{padding-bottom:6px}}
+@media(prefers-reduced-motion:reduce){.ray,.ray.once,.lit:after{animation:none;display:none}*{transition:none!important}.work:hover,.send:hover{transform:none}}
+</style>
+<div id="sky"></div><header></header>
+<main><aside class="glass"><div class="title row between"></div><div id="feed"></div>
+<form class="composer"><div id="target"></div><textarea aria-label="消息" rows="2" placeholder="告诉 SuperAgent 你想做什么…"></textarea><div class="row between"><button type="button" class="soft" onclick="picker()">@  指定会话</button><small>Enter 发送</small><button class="send" aria-label="发送"></button></div></form></aside>
+<section class="board glass"><div class="bar row between wrap"></div><div class="scene"><div id="tree"></div></div><div class="shelf row between"></div></section></main>
+<footer></footer><dialog class="glass"></dialog>
+<script>
+const $=s=>document.querySelector(s)
+const symbols=[
+'M3 12h4l3-8 4 16 3-8h4','M3 5h13v14H3z M16 10l5-3v10l-5-3','M12 2l10 6-10 6L2 8zM2 12l10 6 10-6M2 16l10 6 10-6','M12 3l9 4v5q0 6-9 10-9-4-9-10V7zM8 12l3 3 5-6','M12 19V4m-7 7 7-7 7 7','M9 6l6 6-6 6','M4 12l5 5L20 6','M4 4h16v13H9l-5 4z','M3 4h18v16H3zM3 9h18M9 9v11','M3 4h18v13H3zM12 17v3m-5 0h10','M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5','M20 15A9 9 0 0 1 9 3a9.3 9.3 0 1 0 11 12Z','M2 16Q8 0 12 12T22 7M2 21Q8 5 12 17T22 12']
+const icon=i=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+symbols[i]+'"/></svg>'
+const brand='<svg class="brand" viewBox="0 0 48 48"><defs><linearGradient id="shine" x2=".8" y2="1"><stop stop-color="#b7faff"/><stop offset=".46" stop-color="var(--main)"/><stop offset="1" stop-color="var(--violet)"/></linearGradient></defs><path fill="url(#shine)" stroke="var(--edge)" d="M23 1Q26 19 45 24Q26 27 23 47Q19 28 1 24Q19 20 23 1"/><path fill="white" d="M23 13Q25 22 33 24Q25 26 23 35Q21 26 13 24Q21 22 23 13M39 1l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg>'
+// 光带保持静态，连接线和边缘随任务状态变化。
+$('#sky').innerHTML='<svg viewBox="0 0 1500 950" preserveAspectRatio="none"><defs><linearGradient id="silk"><stop stop-color="var(--light)"/><stop offset=".42" stop-color="var(--glow)"/><stop offset=".76" stop-color="var(--light)"/><stop offset="1" stop-color="var(--glow)"/></linearGradient><filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="33"/></filter></defs>'+Array.from({length:42},(_,i)=>'<path fill="none" stroke="url(#silk)" opacity="'+(!i?.8:i%9?.09:.32)+'" stroke-width="'+(!i?128:1)+'" '+(!i?'filter="url(#blur)"':'')+' d="M-80 '+(240+i*7)+' C510 '+(1070-i*5)+' 780 '+(60+i*9)+' 1120 '+(260+i*4)+' S1390 '+(60+i*2)+' 1600 -80"/>').join('')+'</svg>'
+// 柔和的光脊让浮层边缘在不同亮度下仍然清晰。
+$('#sky svg').insertAdjacentHTML('beforeend','<g fill="none" stroke="url(#silk)">'+Array.from({length:26},(_,i)=>'<path opacity="'+(i===0?.48:i%8?.08:.36)+'" '+(i===0?'filter="url(#blur)"':'')+' stroke-width="'+(i===0?84:1.3)+'" d="M-80 880 C500 '+(880-i*8)+' 700 '+(1070-i*9)+' 990 '+(753+i*4)+' S1350 '+(810-i*6)+' 1600 '+(390+i*6)+'"/>').join('')+'</g>')
+const projects=['OISCal','AI-GirlFriend','SuperAgent Deck'],colors=['blue','mint','violet']
+const tasks=[
+[0,'CM824 漂移分析','缺少校准前读数，是否补采一组？','待拍板','gold','12 分钟'],
+[0,'DM007 参数复核','正在比对两轮 PID 拟合结果','执行中','blue','6 分钟'],
+[1,'H3 视频生成','正在渲染第 3 段镜头，检查人物动作连贯性','执行中','blue','8 分钟'],
+[2,'第二阶段验收','已提交测试记录，等待独立审核结论','审核中','violet','3 分钟']]
+const dark=matchMedia('(prefers-color-scheme: dark)')
+let preference='S',theme,phase='',timer,active=[]
+try{preference=localStorage.getItem('dispatchTheme')||'S'}catch{}
+if(!['S','A','B','C'].includes(preference))preference='S'
+const requested=location.hash.slice(1)
+if(['A','B','C'].includes(requested))preference=requested
+dark.onchange=()=>{if(preference==='S')skin('S',false)}
+let direct=-1,target=-1,historyLog=[],talk=tasks.map(()=>[]),news=['Auditor 已接收 SuperAgent Deck 的测试记录，开始独立复核。']
+const style=t=>'style="--tone:var(--'+t+')"',dot='<i class="dot"></i>'
+const btn=(label,action,cls='soft')=>'<button type="button" class="'+cls+'" onclick="'+action+'">'+label+'</button>'
+const tile=i=>'<span class="icon" '+style(colors[i]||'violet')+'>'+icon(i)+'</span>'
+const escapeText=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const bubble=s=>'<div class="me msg">'+s+'</div>'
+const reply=(s,name='SuperAgent')=>'<div class="agent">'+brand+'<b>'+name+'</b></div><div class="msg">'+s+'</div>'
+const openPanel=(title,html)=>{let el=$('dialog');el.innerHTML='<div class="row between"><h2>'+title+'</h2>'+btn('关闭',"document.querySelector('dialog').close()")+'</div>'+html;if(!el.open)el.showModal()}
+function skin(m,save=true){
+ preference=m
+ if(save){
+  try{localStorage.setItem('dispatchTheme',m)}catch{}
+  if(location.hash)location.hash=''
+ }
+ theme=m==='S'?(dark.matches?'B':'A'):m
+ document.body.className=theme+(document.hidden?' paused':'')
+ $('header').innerHTML='<div class="logo">'+brand+'SuperAgent <span>Deck</span></div><nav>'+['S跟随系统','A冰晶','B深空','C极光'].map((t,i)=>btn(icon(9+i)+t.slice(1),"skin('"+t[0]+"')",m===t[0]?'chosen':'')).join('')+'</nav><div class="row"><small>模拟演示</small>'+btn('重置',"location.reload()")+'</div>'
+ requestAnimationFrame(lines)
+}
+function work(t,i){
+ let count=[1,2,3,4][i]
+ return '<button id="w'+i+'" class="work '+(i===3?'':'lit ')+(t[4]==='gold'?'warn ':'')+(target===i||direct===i?'focus':'')+'" onclick="inspect('+i+')" style="--tone:var(--'+t[4]+');--delay:-'+(i+1)*1.4+'s"><div class="row between"><span class="badge">'+dot+t[3]+'</span><time>'+t[5]+'</time></div><b>'+t[1]+'</b><p>'+t[2]+'</p>'+(t[4]==='gold'?'<strong>查看决策　→</strong>':'<div class="track">'+Array.from({length:4},(_,j)=>'<i class="'+(j<count?'filled':'')+'"></i>').join('')+'</div><div class="row between"><small>步骤 '+count+' / 4</small><small>进入会话 ›</small></div>')+'</button>'
+}
+function render(){
+ const waiting=tasks[0][4]==='gold'
+ $('.bar').innerHTML='<h2 class="row">'+icon(2)+' 调度全景</h2><div class="row wrap stats">'+['执行中','审核中','待拍板'].map((n,i)=>'<span class="row sub" '+style(['blue','violet','gold'][i])+'>'+dot+n+' <b>'+tasks.filter(t=>t[3]===n).length+'</b></span>').join('')+'</div>'+btn('▷ 回放调度','replay()')
+ $('#tree').innerHTML='<svg id="lines"></svg><div class="leaders"><div class="node glass row">'+brand+'<div><h2>SuperAgent</h2><small>'+dot+'　协调 3 个项目 · 4 个会话</small></div><span class="route" hidden></span></div>'+btn(tile(3)+'<div><h3>Auditor</h3><small>独立审核 · 1 项</small></div>','inspect(3)','auditor glass row')+'</div><div class="projects">'+projects.map((p,j)=>'<section class="glass project"><div class="row">'+tile(j)+'<div><h3>'+p+'</h3><small>'+(!j?'2':'1')+' 个会话</small></div></div>'+tasks.map((t,i)=>t[0]===j?work(t,i):'').join('')+'</section>').join('')+'</div>'
+ $('.shelf').innerHTML=btn('▸　空闲项目　21','idle()')+'<div class="sub"><i style="color:var(--blue)">↓ 派发</i><i style="color:var(--mint)">↑ 上报</i><i style="color:var(--violet)">◇ 审核</i></div><small>24 个项目　·　4 个活跃会话</small>'
+ $('footer').innerHTML='<div id="news">'+dot+'　最新上报　 ·　'+news.at(-1)+'</div>'+btn('记录 ↑','logs()')
+ $('.title').innerHTML=direct<0?'<div class="row">'+icon(7)+'<h2>主控对话</h2></div><small>'+dot+'　SuperAgent 在线</small>':'<b>'+tasks[direct][1]+'</b>'+btn('返回主控','back()')
+ const receipt='<div class="receipt">'+projects.map((p,j)=>btn(tile(j)+'<b class="grow">'+p+'</b><small>'+(!j?'2':'1')+' 个会话</small>'+icon(5),'locate('+[0,2,3][j]+')','')).join('')+'</div>'
+ const decision=waiting?'<div class="decision"><b>待你拍板　·　OISCal</b><p>CM824 缺少校准前的偏置读数。建议补采一组对照数据，再判断漂移原因。</p><div class="row wrap">'+btn('同意补采','approve()','primary')+btn('查看会话','inspect(0)')+'</div></div>':''
+ $('#feed').innerHTML=direct<0?bubble('帮我排查 CM824 漂移，复核 DM007 参数。视频继续跑，Deck 第二阶段也帮我验收一下。')+reply('已派给 3 个项目，共 4 个会话。OISCal 的两项工作分开执行，验收记录交给 Auditor 独立复核。'+receipt)+historyLog.join('')+decision:reply(tasks[direct][2],projects[tasks[direct][0]])+talk[direct].join('')
+ $('#target').innerHTML=direct>=0?'<small>直聊中，返回时同步给主控</small>':target<0?'':btn('@ '+tasks[target][1]+'　×','target=-1;render()')
+ $('textarea').placeholder=direct>=0?'直接发给子会话…':'告诉 SuperAgent 你想做什么…'
+ $('.composer button').hidden=direct>=0
+ $('#feed').scrollTop=$('#feed').scrollHeight
+ requestAnimationFrame(lines)
+}
+// 根据实际节点位置连线，避免不同尺寸下错位。
+function lines(){
+ const svg=$('#lines'),box=svg.getBoundingClientRect()
+ if(!box.width){$('.route').hidden=!phase;$('.route').textContent=phase;return}
+ const pos=el=>{let r=el.getBoundingClientRect();return [r.left+r.width/2-box.left,r.bottom-box.top,r.top-box.top]}
+ const [x,y]=pos($('.node')),[u,v]=pos($('.auditor'))
+ const path=(d,t,flow)=>'<path d="'+d+'" fill="none" stroke="var(--'+t+')" stroke-width="1.6" opacity=".6"/>'+(flow?'<path pathLength="100" class="ray '+(phase?'once':'')+'" d="'+d+'" fill="none" stroke="var(--'+t+')" stroke-width="3" style="color:var(--'+t+')"/>':'')
+ const label=$('.route')
+ label.hidden=!phase
+ label.textContent=phase
+ svg.innerHTML=[...document.querySelectorAll('.project')].map((el,i)=>{
+ const [a,,b]=pos(el),mid=(b+y)/2
+ const up=phase==='汇总上报',audit=phase==='独立复核'
+ const down='M'+x+' '+y+' C'+x+' '+(mid+25)+' '+a+' '+(mid-25)+' '+a+' '+b
+ const back='M'+a+' '+b+' C'+a+' '+(mid-25)+' '+x+' '+(mid+25)+' '+x+' '+y
+ return path(up?back:down,up?'mint':'blue',phase?!audit&&active.includes(i):i!==2)+(i===2?path('M'+u+' '+v+' C'+u+' '+mid+' '+a+' '+mid+' '+a+' '+b,'violet',audit):'')
+ }).join('')
+}
+// 演示时间线只改变连接线和提示，不改动用户当前处理的任务。
+function replay(ids=[0,1,2],full=true){
+ clearTimeout(timer)
+ active=ids
+ const stages=full?['分派任务','汇总上报','独立复核']:['分派任务']
+ function step(){
+  phase=stages.shift()||''
+  lines()
+  if(phase)timer=setTimeout(step,1650)
+ }
+ step()
+}
+function locate(i){target=i;render();$('#w'+i).scrollIntoView({block:'nearest'})}
+function closePanel(){$('dialog').close()}
+function inspect(i){
+ let t=tasks[i]
+ openPanel(t[1],'<p>'+projects[t[0]]+'　·　'+t[3]+'</p><p>'+t[2]+'</p>'+(i===3?'<p>Auditor 正在核对测试退出码和实机验收范围。</p>':'')+'<div class="row wrap">'+(t[4]==='gold'?btn('同意补采','approve()','primary'):'')+btn('让主控跟进','chat('+i+',false)')+btn('直接对话','chat('+i+',true)')+'</div>')
+}
+let draft='',start=0
+function chat(i,solo){
+ closePanel()
+ if(direct>=0)back()
+ if(solo){draft=$('textarea').value;$('textarea').value='';start=talk[i].length}
+ direct=solo?i:-1;target=solo?-1:i;render();$('textarea').focus()
+}
+function back(){
+ if(talk[direct].length>start)historyLog.push(reply('已同步「'+tasks[direct][1]+'」的直聊记录。'+tasks[direct][2]))
+ direct=-1;target=-1;$('textarea').value=draft;render()
+}
+function picker(){openPanel('让主控跟进',tasks.map((t,i)=>btn(projects[t[0]]+' · '+t[1],'chat('+i+',false)','work')).join(''))}
+function approve(){
+ closePanel();tasks[0].splice(2,3,'已安排补采，等待设备连接','执行中','blue')
+ news.push('OISCal 已收到补采指令，等待设备连接。');historyLog.push(reply(news.at(-1)));render()
+}
+function logs(){openPanel('上报记录',news.map(s=>'<p>'+s+'</p>').join(''))}
+function idle(){openPanel('空闲项目 · 21','<p>最近使用</p>'+['ZeroMemory','GYRO_LOG','OIS Performance','LocalMiniDrama','AW86008'].map(p=>'<p>'+p+'</p>').join('')+'<small>演示仅列出最近 5 项</small>')}
+$('.send').innerHTML=icon(4)
+$('textarea').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('form').requestSubmit()}}
+$('form').onsubmit=e=>{
+ e.preventDefault()
+ let s=escapeText($('textarea').value.trim());if(!s)return
+ let ids=direct>=0?[direct]:target>=0?[target]:[/cm824|漂移|oiscal/i,/dm007|pid|参数|oiscal/i,/视频|h3|girl/i,/deck|验收|审核/i].flatMap((r,i)=>r.test(s)?[i]:[])
+ if(!ids.length){picker();return}
+ $('textarea').value=''
+ let names=ids.map(i=>tasks[i][1]).join('、')
+ for(let i of ids)if(tasks[i][4]!=='gold')tasks[i][2]='收到补充指令，正在核对当前进度'
+ news.push(names+' 已收到消息。')
+ if(direct>=0)talk[direct].push(bubble(s)+reply('收到。'+tasks[direct][2],projects[tasks[direct][0]]))
+ else historyLog.push(bubble(s)+reply('已转交给 '+names+'。'+(ids.includes(0)&&tasks[0][4]==='gold'?'补采仍需你确认。':'')))
+ target=-1;render()
+ replay(ids.map(i=>tasks[i][0]),false)
+ ids.forEach(i=>$('#w'+i).classList.add('focus'))
+}
+document.addEventListener('visibilitychange',()=>document.body.classList.toggle('paused',document.hidden))
+window.onresize=lines
+skin(preference,false);render()
+</script></html>
