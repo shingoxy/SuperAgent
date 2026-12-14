@@ -1,73 +1,115 @@
 # SuperAgent Deck (`superagent-deck`)
 
-一个运行在 **Antigravity** 内部的多项目统一指挥官与流光实时态势插件（MCP Server + MCP App 可视化界面 + 定制 Agent + 轻量生命周期 Hook）。
+一个运行在 **Antigravity** 内部的多项目统一指挥官与嵌入式流光实时态势工作台（**MCP Server + MCP App UI + 定制 Agent + 轻量 Hook**）。
 
-本项目借鉴 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) 的核心设计哲学——**注意力最小化、Router/Worker 职责解耦、独立工单状态机、结构化上报与人工决策门**，并将其改造适配为**单人同时推进 20+ 本地/混合项目与 200+ 对话**的个人指挥中枢。
-
----
-
-## 核心解决什么问题
-
-1. **单一指挥入口（`superagent` 主 Agent）**：你只需向一个置顶的 SuperAgent 对话发指令——汇总进度、跨项目派发任务、审核各项目结论、统一拍板阻塞问题。
-2. **原生流光指挥台（MCP App UI）**：
-   - 在 Antigravity 左侧栏全屏页（`global`）与对话侧边栏（`aux_pane`）原生展示所有项目的实时状态。
-   - 借助低开销 CSS/SVG **状态驱动流光效果**，一眼分辨哪些项目正在执行（旋转流光边框 + 步骤微光）、哪些等你拍板（琥珀脉冲光环）、哪些待验收（翠绿微光）、哪些报错/疑似卡在权限弹窗（珊瑚红呼吸光）。
-3. **基于真实证据的独立二审（`auditor` + 证据提取）**：不只听 Worker 总结文本，而是直接从 `transcript.jsonl` 抽查实际执行过的命令、退出码、修改文件与截断风险，明确区分「离线构建/单测通过」与「真机/硬件/GPU/人工目视待验」。
+本项目借鉴 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) 的设计哲学——**注意力最小化、Router/Worker 职责解耦、独立工单状态机、结构化上报与人工决策门**，专为单人同时统筹 **20+ 本地项目** 与并行高频会话而构建，集成了跨项目派单、独立证据二审、防忙丢 Outbox 事件桥与跨项目长期记忆。
 
 ---
 
-## 三目录严格分离约定
+## 界面预览（三套主题 · 脱敏示例）
 
-为避免源码、插件运行包与持久化状态混杂，本项目采用三目录分离：
+> 以下截图均由真实单文件 UI 构建产物（`dist/deck.html`）加载完全脱敏的演示数据渲染，展示左侧 **SuperAgent 多篇章主控对话流 / 派发回执 / 待拍板队列 / 双模式输入区** 与右侧 **SVG 拓扑连线 / 状态流光项目矩阵 / 独立二审状态 / 底部上报时间线**。
 
-| 目录角色 | 绝对路径 | 说明 |
+### Space · 深空夜间（暗色宿主默认）
+
+深海炭蓝基底配合低噪细边光与高对比状态描边，适合夜间长时间多项目并行监控。
+
+![SuperAgent Deck - Space 深空夜间主题](./docs/assets/deck-space.png)
+
+### Ice · 冰晶日间（亮色宿主默认）
+
+通透冰蓝环境光与白色磨砂玻璃面板，主次信息层次分明，适合日间高亮度环境。
+
+![SuperAgent Deck - Ice 冰晶日间主题](./docs/assets/deck-ice.png)
+
+### Aurora · 极光自选（手动锁定主题）
+
+紫青极光渐变背景透过半透明浮层映射，支持手动锁定配色而不被宿主亮/暗切换覆盖。
+
+![SuperAgent Deck - Aurora 极光自选主题](./docs/assets/deck-aurora.png)
+
+---
+
+## 核心特性
+
+- **单一主控入口与三态自适应 Deck**
+  - 左侧置顶 `superagent` 多篇章工作台支持自由对话、显式建单、图片/文件附件、临时直聊具体 Worker 会话并在返回主控时按消息范围幂等回传摘要。
+  - 提供全屏分栏（`global`）、对话侧边栏（`aux_pane`）与内联卡片（`inline` / `deck_overview`）三种形态，内置 **Space / Ice / Aurora** 三套主题（支持 `system` 跟随宿主切换）。
+  - 流光动效完全基于 **纯 CSS GPU 合成与轻量 SVG**（待拍板琥珀脉冲 / 受阻或静默卡死珊瑚警示 / 待验收翠绿微光 / 执行中旋转光学边框 / 空闲静态折叠），禁用 WebGL/持续重绘 Canvas，并自动响应 `document.hidden` 与 `prefers-reduced-motion`。
+- **零侵入态势感知与多信号路由**
+  - 以 `{ readOnly: true }` 只读读取 `conversation_summaries.db`，并通过字节游标增量尾读 `transcript.jsonl`（安全处理并发半行），实时提取当前工具动作与「静默超时卡弹窗」告警。
+  - 内置确定性多信号路由器 `router.ts` 与零 Token 预览接口 `ui_route_preview`，融合项目名称、路径边界、FTS5 长期记忆与会话活跃度识别跨项目意图并抑制误高置信路由。
+- **风险分级独立二审与有界自动整改**
+  - `audit-risk.ts` 对改动文件做确定性风险分级（纯文档变更走 L1 自动放行）；中高风险改动按小时熔断配额拉起独立 `auditor` 只读子 Agent 核对真实命令、退出码与文件改动，严格区分「离线验证通过」与「真机/硬件/人工目视待验」。
+  - 独立二审给出 `revise` 结论时，支持按 `maxAutoReviseRounds`（`1..5`，默认 `2`）自动将结构化 `findings` 退回原 Worker 整改；达到轮次上限或目标会话失效时自动升级为 `person/attention` 交由人工拍板。
+- **防忙丢 Outbox 事件桥与轻量生命周期 Hook**
+  - 后台事件桥 `watcher.ts` 直接内嵌于 `dist/mcp-server.mjs`，通过 SQLite `schema_meta.watcher_lease`（PID + TTL）实现单活抢占，并经 `bridge_deliveries` Outbox 队列处理目标忙态延迟补发、人工拍板回推原 Worker 与高优唤醒；配套按 `512 KB` 自动轮转的脱敏 `bridge.log`。
+  - `hooks.json` 仅挂载低频 `SessionStart` 与 `Stop`（`< 50ms` 预算，严格 fail-open），绝不拦截高频工具调用。
+- **跨项目长期记忆与会话目录**
+  - 基于 `project_memories` 与 `project_memories_fts`（FTS5 `unicode61` + 中文 2-gram 自动回退）持久化项目决策、背景约束与踩坑经验（同 `factKey` 自动版本取代），支持只读索引全机项目与历史归档。
+
+---
+
+## 架构与三目录约定
+
+### 系统层次与接口规模
+
+| 层级 / 模块 | 实现形态与规模说明 |
+| :--- | :--- |
+| **交互与表现层** | `agents/superagent.md`（`mainAgent`）、`agents/auditor.md`（只读 `subagent`）、`skills/superagent/SKILL.md`（`/superagent`）与单文件 MCP App UI `ui://superagent-deck/deck.html` |
+| **MCP 工具面** | 总计 **20 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **9 个纯前端零 Token 工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview` |
+| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v4`**，零 C++ 原生依赖）：<br>**11 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
+| **生命周期 Hook** | `dist/hook-lifecycle.mjs`（仅挂载 `SessionStart` 与 `Stop`，异步写状态并 fail-open 退出） |
+
+### 三目录严格分离约定
+
+| 目录角色 | 路径约定 | 说明 |
 | :--- | :--- | :--- |
-| **源码开发工作区**（本项目 Git 仓库） | `<repo-root>`（本仓库根目录） | 仅在此目录编写源码、单测、文档与构建脚本；在 Antigravity 中将其作为独立 Project 打开。 |
-| **Antigravity 插件安装目录**（构建产物） | `~/.gemini/config/plugins/superagent-deck` | 由构建/部署脚本或 `agy plugin install ./dist-plugin` 自动生成与同步，**禁止把源码/node_modules/测试直接放进去或手工改安装产物**。 |
-| **持久化数据目录**（`${PLUGIN_DATA}`） | `~/.gemini/antigravity/plugin_data/superagent-deck/superagent.db` | SQLite WAL 状态账本，重装或升级插件不丢失工单、审批与审计记录。 |
+| **源码开发工作区** | `<repo-root>` | 仅在此目录维护源码、单测、文档与构建脚本。 |
+| **Antigravity 插件安装目录** | `~/.gemini/config/plugins/superagent-deck` | 由 `./dist-plugin` 构建并同步，禁止直接放入源码、`node_modules` 或手工修改构建产物。 |
+| **持久化数据目录**（`${PLUGIN_DATA}`） | `~/.gemini/antigravity/plugin_data/superagent-deck/superagent.db` | SQLite WAL 状态账本与脱敏 `bridge.log`（支持在 Deck 设置面板中迁移存储目录），插件重装升级不丢失数据。 |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **Node.js** `>= 24`（需内置 `node:sqlite` `DatabaseSync`）
+- **pnpm**
+- **Antigravity**（含 `agy` CLI，用于插件校验与本地运行）
+
+### 构建、测试与本地部署
+
+```bash
+# 1. 安装依赖
+pnpm install
+
+# 2. 类型检查与全量离线测试
+pnpm typecheck
+pnpm test
+
+# 3. 打包单文件服务端、UI 与纯净插件包 (./dist-plugin)
+pnpm run build:plugin
+
+# 4. 严格校验插件包结构与约束
+pnpm run validate:plugin
+
+# 5. 校验并同步至本机 ~/.gemini/config/plugins/superagent-deck
+pnpm run deploy:local
+```
+
+> **开发与验证边界说明**：当前 Phase 1–3 核心功能、Vitest 离线测试套件、单文件构建（`dist/mcp-server.mjs`、`dist/hook-lifecycle.mjs`、`dist/deck.html`）及 `agy plugin validate --strict` 均已离线验证通过，UI 静态布局已确认；Antigravity App 宿主内的长程动态交互功能链点检与待办清单详见 [第三阶段主实施计划](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)。
 
 ---
 
 ## 文档导航
 
-打开新会话开始开发时，建议按以下顺序阅读：
-
-1. [AGENTS.md](./AGENTS.md) — 本仓库的工程规范、已锁定技术栈、平台边界与红线（Antigravity 会自动加载）。
-2. [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 完整架构设计、本机实测环境数据格式、SQLite Schema、MCP 工具契约、UI 流光视觉与性能规范。
-3. [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) — 第一期可执行里程碑拆解（M0–M5）、验证方法与风险降级路径。
-4. [docs/PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) — 第一阶段完成总结、实装模块清单与第二阶段（Phase 2）交接指南。
-5. [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) — 第二阶段可执行实施计划（P2-1 ～ P2-3）。
-6. [docs/PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md) — 第二阶段完成总结（Schema `v4` / `20` 个 MCP 工具）与 Phase 3 交接边界。
-7. [docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md) — 第三阶段主实施计划（P3-1 ～ P3-5：降噪与状态统一、多Scope通信与回传闭环、有界自动退回整改、队列可观测与 `bridge.log` 运维、复杂回归与视觉验收）。
-
----
-
-## 分期边界
-
-### 第一阶段（✅ M0–M5 与核心增强已完成离线验证与本机部署，详见 [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md)）
-- **M0**：工程脚手架初始化 + 验证 MCP 子进程环境与 `ConversationService` / `daemon/hub_*.json` 派单通路。
-- **M1**：只读适配本机 Projects、`conversation_summaries.db`（含 FTS5）与 `transcript.jsonl` 增量读取，建立 SQLite WAL 工单账本（Schema `v3`）与长期记忆/会话索引同步。
-- **M2**：本地 stdio MCP Server（初版注册 `18` 个工具：主控工具、Worker 协同、记忆召回/沉淀，以及 `visibility: ["app"]` 前端接口）。
-- **M3**：极轻量的 `SessionStart` / `Stop` 全局 Hook（仅记录状态与兜底摘要，严格 fail-open 与低延迟）。
-- **M4**：单文件自包含流光指挥台（`dist/deck.html`，`global` / `aux_pane` / `inline` 三态、4 层组织汇报树、本机时区、双模式沟通与抽屉记忆管理）。
-- **M5**：打包 `superagent-deck` 插件（`agents/superagent.md`、`agents/auditor.md`、`skills/superagent/SKILL.md` 等），通过 `agy plugin validate --strict` 并部署到本机联调；同时落地「方案 A」零 Token 自动对拍审核。
-
-### 第二阶段（✅ P2-1 ～ P2-3 已完成离线实现，详见 [PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md)）
-- **阶段一（后台事件桥与防忙丢消息 Outbox）**：将事件桥内嵌于 `dist/mcp-server.mjs`（配合 SQLite `schema_meta.watcher_lease` 单活租约锁与 `bridge_deliveries` Outbox），解决主控/Worker 忙态拦截丢消息与关页停转问题，并打通「拍板决定自动回推原 Worker」与「高优异常主动唤醒主控」双端闭环（当前总计 **`20` 个 MCP 工具** = `11` 模型可见 + `9` App-only）。
-- **阶段二（风险分级按需独立二审与 Token 护栏）**：用确定性零 Token 风险评估器 `audit-risk.ts` 替代“凡改代码即自动拉 LLM”，仅中高风险改动自动拉起独立二审并受每小时配额熔断保护；SQLite 升级至 **Schema `v4`**，使用结构化 `audits` 列替代字符串硬匹配。
-- **阶段三（UI 体积治理与精准路由）**：先清理冗余依赖控制 `dist/deck.html` 体积，再落地确定性多信号路由器 `router.ts` 与 `ui_route_preview`（外部只读数据源联邦继续延后）。
-
-### 第三阶段（✅ P3-1 ～ P3-5 已完成离线实现与本机安装，新版 UI 显示效果已由用户实机确认；动态交互功能链仍待逐项实机点检，详见 [MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)）
-- **P3-1 目标可信度、状态语义与三主题**：消除末步纯文档改动 L1 误报与跨项目总览高置信误路由，校验真实对话存在性、统一手动/自动深度审核超时回收，并新增 `ice` / `space` / `aurora` 三套极简流光主题（含深色宿主防覆盖锁定）。
-- **P3-2 多 Scope 通信、派单回执与主控回传闭环**：保留派单上下文并区分复用/新建/绑定结果；支持多目标直连对话隔离草稿、工作台按选定会话联动控制与去重一键回传主控。
-- **P3-3 有界自动退回整改与真实连线动画**：支持独立二审 `revise` 按 `maxAutoReviseRounds`（`1..5`，默认 `2`）有界回推原 Worker 并绕过主控小时熔断，连线 SVG 改用稳定节点 ID 与按事件 ID 去重触发。
-- **P3-4 投递异常可观测与文档对齐**：顶栏异常告警、Bridge Ops 运维控制面板与 6 开关策略调整、按 512 KB 自动轮转且脱敏的 `bridge.log`（严格 fail-open）。
-- **P3-5 复杂场景回归与宿主验收**：24 项目 / 216 会话模拟压测、无头 `msedge` 三主题多宽度视觉检查、新版 UI 视觉已获用户本机实机确认（动态功能链待实机逐项联调）。
-
----
-
-## 新会话推荐开场提示词
-
-在 Antigravity 中将本仓库设为当前工作区另开 **Phase 3 实机功能点检 / 下阶段规划** 会话后，可直接发送：
-
-> 请先阅读 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/PHASE2_SUMMARY.md` 和 `docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md`，核对第三阶段已离线实现并确认新版 UI 显示的状态与待 Antigravity App 实机点检的动态功能链/历史待拍板边界后，协同推进实机联调或下一阶段规划。
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [AGENTS.md](./AGENTS.md) | 技术栈基线、编码偏好、Antigravity 数据边界、UI 显存纪律与 MCP Apps 强制约束 |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v4`、20 个 MCP 工具契约与流光视觉规范 |
+| [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) / [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) | 第一阶段（M0–M5）实施拆解、成果清单与交接摘要 |
+| [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) / [PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md) | 第二阶段（内嵌 Outbox 事件桥、风险分级二审、`v4` Schema、多信号路由）计划与总结 |
+| [docs/PHASE3_PLAN.md](./docs/PHASE3_PLAN.md) / [MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md) | 第三阶段主实施计划（P3-1 ～ P3-5：降噪、多 Scope 联动、有界退回整改、运维队列与验收清单） |
+| [docs/UI_IMPLEMENTATION_HANDOFF.md](./docs/UI_IMPLEMENTATION_HANDOFF.md) | 第三阶段 UI 视觉设计意图与双栏交互原型交接说明（附 [dispatch-preview.html](./docs/dispatch-preview.html)） |
