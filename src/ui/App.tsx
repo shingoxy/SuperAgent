@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AuditVerdict,
+  ChatReturnSyncState,
+  ConversationDispatchLink,
   ConversationThreadPayload,
   DeckLiveState,
+  DeckThemeMode,
   MessageAttachmentInput,
   ModelOption,
   ProjectDeckCard,
@@ -10,11 +13,14 @@ import type {
   TicketDetailPayload,
 } from '../core/types.js';
 import {
+  applyDeckThemeSelection,
   createMcpAppBridge,
   type BridgeCallbacks,
   type DeckBridge,
   type DeckSurface,
   type HostCapabilitiesSummary,
+  type UiBridgeControlInput,
+  type UiBridgeControlResult,
   type UiDispatchTicketInput,
   type UiDispatchTicketResult,
   type UiMemoryControlInput,
@@ -25,11 +31,20 @@ import {
   type UiSettingsControlResult,
 } from './bridge';
 import { AuditorColumn } from './components/AuditorColumn';
-import { DetailDrawer } from './components/DetailDrawer';
+import {
+  DetailDrawer,
+  type DrawerDirectChatInput,
+  type DrawerFollowUpInput,
+} from './components/DetailDrawer';
 import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { SuperAgentChatPane } from './components/SuperAgentChatPane';
-import { TaskComposer, type ComposerMode } from './components/TaskComposer';
+import {
+  TaskComposer,
+  type ComposerMode,
+  type DirectChatTarget,
+  type MasterContextTag,
+} from './components/TaskComposer';
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 import { formatLocalClockTime } from './time';
 
@@ -85,6 +100,15 @@ interface FeedItem {
   readonly text: string;
 }
 
+interface ActiveEventFlow {
+  readonly id: number;
+  readonly fromId: string;
+  readonly toId: string;
+  readonly color: string;
+  readonly variant: 'dispatch' | 'report' | 'audit' | 'revise' | 'alert';
+  readonly label: string;
+}
+
 export const App: React.FC<AppProps> = ({
   bridgeFactory = createMcpAppBridge,
   initialState,
@@ -124,12 +148,47 @@ export const App: React.FC<AppProps> = ({
   const [composerAdvancedOpen, setComposerAdvancedOpen] = useState(false);
   const [chatProjectFilter, setChatProjectFilter] = useState<string | null>(null);
   const [handoffFromConvId, setHandoffFromConvId] = useState<string | null>(null);
+  const [themeMode, setThemeMode] = useState<DeckThemeMode>(
+    () => initialState?.settings?.themeMode ?? 'system',
+  );
+  const [footerExpanded, setFooterExpanded] = useState(false);
+  const [locatedTarget, setLocatedTarget] = useState<{
+    readonly projectId: string;
+    readonly conversationId?: string | null;
+  } | null>(null);
+  const [masterContextTag, setMasterContextTag] = useState<MasterContextTag | null>(null);
+  const [directChatTarget, setDirectChatTarget] = useState<DirectChatTarget | null>(null);
+  const [returnSyncState, setReturnSyncState] = useState<ChatReturnSyncState>('idle');
+  const [returnSyncMessage, setReturnSyncMessage] = useState<string | null>(null);
+  const [returnSyncError, setReturnSyncError] = useState<string | null>(null);
+  const [controlBusyCount, setControlBusyCount] = useState(0);
+  const [activeEventFlows, setActiveEventFlows] = useState<readonly ActiveEventFlow[]>([]);
+  const seenEventIdsRef = useRef<Set<number> | null>(null);
+  const controlInFlightRef = useRef<Set<string>>(new Set());
+  const [deepAuditPicker, setDeepAuditPicker] = useState<{
+    readonly card: ProjectDeckCard;
+    readonly candidates: readonly {
+      readonly conversationId: string;
+      readonly title: string;
+      readonly isRunning: boolean;
+    }[];
+  } | null>(null);
+  const pendingThemeModeRef = useRef<DeckThemeMode | null>(null);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const surfaceRef = useRef<DeckSurface>(surface);
   surfaceRef.current = surface;
   const activeThreadIdRef = useRef<string | null>(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
+  const directChatTargetRef = useRef<DirectChatTarget | null>(directChatTarget);
+  directChatTargetRef.current = directChatTarget;
+  const masterThreadBackupRef = useRef<string | null>(null);
+  const lastReturnSyncRef = useRef<{
+    readonly message: string;
+    readonly projectId: string;
+    readonly dedupeKey: string;
+    readonly masterConversationId: string | null;
+  } | null>(null);
   const userClearedThreadRef = useRef(false);
   const activeThreadReqRef = useRef(0);
   const liveStateSeqRef = useRef(0);
@@ -275,6 +334,21 @@ export const App: React.FC<AppProps> = ({
   }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, refreshSec, refreshLiveState]);
 
   useEffect(() => {
+    const serverMode = liveState?.settings?.themeMode;
+    if (!serverMode) return;
+    if (pendingThemeModeRef.current && serverMode !== pendingThemeModeRef.current) {
+      return;
+    }
+    pendingThemeModeRef.current = null;
+    setThemeMode(serverMode);
+    applyDeckThemeSelection(serverMode);
+  }, [liveState?.settings?.themeMode]);
+
+  useEffect(() => {
+    applyDeckThemeSelection(themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
     if (surface !== 'global' || activeThreadId !== null || userClearedThreadRef.current) return;
     const pinnedMaster = liveState?.settings?.masterConversationId?.trim();
     if (pinnedMaster) {
@@ -338,6 +412,17 @@ export const App: React.FC<AppProps> = ({
         detail?.conversations[0]?.conversationId;
       const ticketId = overrideIds?.ticketId ?? card?.activeTicket?.id ?? detail?.ticket?.id;
       const attentionId = overrideIds?.attentionId ?? card?.pendingAttention?.id;
+      const lockKey =
+        attentionId ||
+        ticketId ||
+        card?.project.id ||
+        convId ||
+        'global';
+      if (controlInFlightRef.current.has(lockKey)) {
+        return;
+      }
+      controlInFlightRef.current.add(lockKey);
+      setControlBusyCount(controlInFlightRef.current.size);
       try {
         await bridge.controlTicket({
           action,
@@ -361,6 +446,10 @@ export const App: React.FC<AppProps> = ({
         await refreshLiveState();
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
+        await refreshLiveState();
+      } finally {
+        controlInFlightRef.current.delete(lockKey);
+        setControlBusyCount(controlInFlightRef.current.size);
       }
     },
     [detail, refreshLiveState, selectedCardKey],
@@ -472,6 +561,10 @@ export const App: React.FC<AppProps> = ({
         } else if (params.action === 'decline_memory_consent') {
           setNoticeMsg('已暂缓自动全机记忆扫描；需要时可在「⚙ 模型与记忆」中随时开启');
         } else {
+          if (res.settings.themeMode) {
+            setThemeMode(res.settings.themeMode);
+            applyDeckThemeSelection(res.settings.themeMode);
+          }
           if (res.settings.masterConversationId) {
             userClearedThreadRef.current = false;
             setActiveThreadId(res.settings.masterConversationId);
@@ -517,6 +610,28 @@ export const App: React.FC<AppProps> = ({
     }
   }, [refreshLiveState]);
 
+  const handleBridgeControl = useCallback(
+    async (params: UiBridgeControlInput): Promise<UiBridgeControlResult | undefined> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return undefined;
+      const res = await bridge.controlBridge(params);
+      setLiveState((prev) =>
+        prev
+          ? {
+              ...prev,
+              bridgeStatus: res.bridgeStatus,
+              ...(prev.settings
+                ? { settings: { ...prev.settings, watcherEnabled: res.bridgeStatus.enabled } }
+                : {}),
+            }
+          : prev,
+      );
+      await refreshLiveState();
+      return res;
+    },
+    [refreshLiveState],
+  );
+
   const handlePreviewRoute = useCallback(async (query: string, projectId?: string) => {
     const bridge = bridgeRef.current;
     if (!bridge) return null;
@@ -561,38 +676,93 @@ export const App: React.FC<AppProps> = ({
     [detail, refreshLiveState],
   );
 
-  const handleDeepAudit = useCallback(
-    async (card: ProjectDeckCard): Promise<void> => {
+  const handleThemeModeChange = useCallback(
+    async (nextMode: DeckThemeMode): Promise<void> => {
+      pendingThemeModeRef.current = nextMode;
+      liveStateSeqRef.current += 1;
+      setThemeMode(nextMode);
+      applyDeckThemeSelection(nextMode);
       const bridge = bridgeRef.current;
       if (!bridge) return;
-      const convId =
-        card.activeConversations[0]?.conversationId ?? card.recentConversations[0]?.conversationId;
+      try {
+        const res = await bridge.controlSettings({ action: 'update', themeMode: nextMode });
+        liveStateSeqRef.current += 1;
+        setLiveState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        pendingThemeModeRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const handleDeepAudit = useCallback(
+    async (card: ProjectDeckCard, explicitConvId?: string): Promise<void> => {
+      const bridge = bridgeRef.current;
+      if (!bridge) return;
+      const masterId = liveState?.settings?.masterConversationId?.trim();
+      const candMap = new Map<
+        string,
+        { readonly conversationId: string; readonly title: string; readonly isRunning: boolean }
+      >();
+      for (const c of [...card.activeConversations, ...card.recentConversations]) {
+        if (!c.conversationId || c.conversationId === masterId || candMap.has(c.conversationId)) {
+          continue;
+        }
+        candMap.set(c.conversationId, {
+          conversationId: c.conversationId,
+          title: c.title || c.preview.slice(0, 32) || `会话 ${c.conversationId.slice(0, 8)}`,
+          isRunning: Boolean(c.notFullyIdle || c.status === 'CASCADE_RUN_STATUS_RUNNING'),
+        });
+      }
+      if (
+        candMap.size === 0 &&
+        card.latestAudit?.conversationId &&
+        card.latestAudit.conversationId !== masterId
+      ) {
+        candMap.set(card.latestAudit.conversationId, {
+          conversationId: card.latestAudit.conversationId,
+          title: `审核关联会话 ${card.latestAudit.conversationId.slice(0, 8)}`,
+          isRunning: false,
+        });
+      }
+      const candidates = [...candMap.values()];
+
+      // 多候选会话时禁止猜测第一条，先让用户明确选择要复核的具体会话
+      if (!explicitConvId && candidates.length > 1) {
+        setDeepAuditPicker({ card, candidates });
+        return;
+      }
+
+      const convId = explicitConvId?.trim() || candidates[0]?.conversationId;
+      if (!convId) {
+        setErrorMsg(`项目「${card.project.name}」暂无可触发深度复核的会话 ID`);
+        return;
+      }
+
       const auditorModel = liveState?.settings?.models.auditor ?? 'pro';
       try {
-        const res = await bridge.sendSuperAgentMessage({
-          role: 'auditor',
+        await bridge.controlTicket({
+          action: 'deep_audit',
           projectId: card.project.id,
-          ...(convId ? { targetConversationId: convId } : {}),
-          model: auditorModel,
-          message: `请作为独立只读审核员对项目「${card.project.name}」${
-            card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
-          } 调 ticket_audit_evidence 核对轨迹证据与需求一致性，并传 verdict、recommendation（approve/revise/needs_human）、requirementSummary、notes 与 notifyMaster: true 提交二审裁决并回传主控。`,
+          ...(card.activeTicket ? { ticketId: card.activeTicket.id } : {}),
+          conversationId: convId,
         });
+        setDeepAuditPicker(null);
         await refreshLiveState();
-        if (res.delivered && res.conversationId) {
-          userClearedThreadRef.current = false;
-          setActiveThreadId(res.conversationId);
-        }
         setNoticeMsg(
-          res.delivered
-            ? `已按模型 ${auditorModel} 拉起独立审核会话 (${res.conversationId?.slice(0, 8) ?? ''})`
-            : `拉起审核失败：${res.error ?? 'LS 未连接'}`,
+          `✓ 已按模型 ${auditorModel} 为「${card.project.name}」(${convId.slice(0, 8)}) 启动独立深度复核（不干扰左侧主控）`,
         );
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [liveState?.settings?.models.auditor, refreshLiveState],
+    [
+      liveState?.settings?.masterConversationId,
+      liveState?.settings?.models.auditor,
+      refreshLiveState,
+    ],
   );
 
   const handleSuperAgentTriage = useCallback(
@@ -605,7 +775,10 @@ export const App: React.FC<AppProps> = ({
         card.turnDigest?.conversationId;
       const superModel = liveState?.settings?.models.superagent ?? 'pro';
       const targetMainConvId =
-        activeThreadIdRef.current ?? liveState?.settings?.masterConversationId ?? undefined;
+        liveState?.settings?.masterConversationId?.trim() ||
+        liveState?.superAgentThreads?.find((t) => t.role === 'superagent')?.conversationId ||
+        (!directChatTargetRef.current ? activeThreadIdRef.current : null) ||
+        undefined;
       try {
         const res = await bridge.sendSuperAgentMessage({
           role: 'superagent',
@@ -619,6 +792,8 @@ export const App: React.FC<AppProps> = ({
         await refreshLiveState();
         if (res.delivered && res.conversationId) {
           userClearedThreadRef.current = false;
+          setDirectChatTarget(null);
+          directChatTargetRef.current = null;
           setActiveThreadId(res.conversationId);
           void loadConversationThread(res.conversationId, false);
         }
@@ -727,6 +902,264 @@ export const App: React.FC<AppProps> = ({
     window.setTimeout(() => composerInputRef.current?.focus(), 0);
   }, []);
 
+  const resolveMasterConvId = useCallback((): string | null => {
+    const pinned = liveState?.settings?.masterConversationId?.trim();
+    if (pinned) return pinned;
+    const threads = liveState?.superAgentThreads ?? [];
+    const main = threads.find((t) => t.role === 'superagent') ?? threads[0];
+    return main?.conversationId ?? null;
+  }, [liveState?.settings?.masterConversationId, liveState?.superAgentThreads]);
+
+  const sendReturnSyncSummary = useCallback(
+    async (payload: {
+      readonly message: string;
+      readonly projectId: string;
+      readonly dedupeKey: string;
+      readonly masterConversationId: string | null;
+    }) => {
+      const bridge = bridgeRef.current;
+      const masterId = payload.masterConversationId || resolveMasterConvId();
+      setReturnSyncState('syncing');
+      setReturnSyncMessage(null);
+      setReturnSyncError(null);
+      if (!bridge || !masterId) {
+        setReturnSyncState('failed');
+        setReturnSyncError('未找到或未绑定 SuperAgent 主控会话，请手动复制直聊摘要发送。');
+        return;
+      }
+      try {
+        const res = await bridge.sendSuperAgentMessage({
+          conversationId: masterId,
+          role: 'superagent',
+          projectId: payload.projectId,
+          message: payload.message,
+          dedupeKey: payload.dedupeKey,
+          enqueueOnBusy: true,
+        });
+        if (res.delivered) {
+          setReturnSyncState('delivered');
+          setReturnSyncMessage(
+            res.deduplicated
+              ? '直聊摘要已存在主控记录（幂等去重未重复发送）'
+              : `已将直聊结果送达 SuperAgent 主控 (${masterId.slice(0, 8)})`,
+          );
+          await refreshLiveState();
+        } else if (res.queued) {
+          setReturnSyncState('pending_busy');
+          setReturnSyncMessage(
+            res.error || '主控正在忙碌，直聊摘要已加入 Outbox 待空闲自动投递。',
+          );
+          await refreshLiveState();
+        } else {
+          setReturnSyncState('failed');
+          setReturnSyncError(res.error || '直聊摘要投递主控失败');
+        }
+      } catch (err) {
+        setReturnSyncState('failed');
+        setReturnSyncError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [refreshLiveState, resolveMasterConvId],
+  );
+
+  const handleStartDirectChat = useCallback(
+    (payload: DrawerDirectChatInput) => {
+      const cid = payload.conversationId.trim();
+      if (!cid) return;
+      if (!directChatTargetRef.current) {
+        masterThreadBackupRef.current = activeThreadIdRef.current ?? resolveMasterConvId();
+      }
+      const nextTarget: DirectChatTarget = {
+        projectId: payload.projectId,
+        projectName: payload.projectName,
+        conversationId: cid,
+        title: payload.title,
+        enteredAtMs: Date.now(),
+        sentTexts: [],
+        syncKey: `ret_${cid.slice(0, 8)}_${Date.now()}`,
+      };
+      setReturnSyncState('idle');
+      setReturnSyncMessage(null);
+      setReturnSyncError(null);
+      setDirectChatTarget(nextTarget);
+      directChatTargetRef.current = nextTarget;
+      userClearedThreadRef.current = false;
+      activeThreadReqRef.current += 1;
+      setActiveThread(null);
+      setActiveThreadId(cid);
+      activeThreadIdRef.current = cid;
+      setDetail(null);
+      setSelectedCardKey(null);
+      void loadConversationThread(cid, false);
+      window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
+    },
+    [loadConversationThread, resolveMasterConvId],
+  );
+
+  const handleFollowUpInMaster = useCallback(
+    (payload: DrawerFollowUpInput) => {
+      const tag: MasterContextTag = {
+        id: `${payload.projectId}:${payload.conversationId ?? payload.ticketId ?? Date.now()}`,
+        label: `${payload.projectName} › ${payload.title}`,
+        contextText: `[跟进上下文：项目=${payload.projectName} (${payload.projectId})${
+          payload.ticketId ? ` · 工单=${payload.ticketId}` : ''
+        }${payload.conversationId ? ` · 会话=${payload.conversationId}` : ''}]`,
+      };
+      if (directChatTargetRef.current) {
+        const restoreId = masterThreadBackupRef.current ?? resolveMasterConvId();
+        setDirectChatTarget(null);
+        directChatTargetRef.current = null;
+        activeThreadReqRef.current += 1;
+        setActiveThread(null);
+        setActiveThreadId(restoreId);
+        activeThreadIdRef.current = restoreId;
+        if (restoreId) {
+          void loadConversationThread(restoreId, false);
+        }
+      }
+      setMasterContextTag(tag);
+      setComposerMode('chat');
+      setComposerTargetId('__superagent__');
+      setDetail(null);
+      setSelectedCardKey(null);
+      window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
+    },
+    [loadConversationThread, resolveMasterConvId],
+  );
+
+  const handleSendDirectChat = useCallback(
+    async (
+      text: string,
+      attachments?: readonly MessageAttachmentInput[],
+    ): Promise<UiSendChatResult> => {
+      const bridge = bridgeRef.current;
+      const target = directChatTargetRef.current;
+      if (!bridge || !target) {
+        throw new Error('当前未进入 Worker 直聊会话');
+      }
+      const projCard = liveState?.projects.find((p) => p.project.id === target.projectId);
+      const cid = target.conversationId.trim();
+      const hasKnownConv =
+        Boolean(projCard) &&
+        (projCard!.activeConversations.some((c) => c.conversationId === cid) ||
+          projCard!.recentConversations.some((c) => c.conversationId === cid) ||
+          projCard!.turnDigest?.conversationId === cid ||
+          projCard!.latestAudit?.conversationId === cid);
+      const threadMissing =
+        activeThread?.conversationId === cid && activeThread.fileExists === false;
+      const projectListsPopulated = Boolean(
+        projCard &&
+          (projCard.activeConversations.length > 0 || projCard.recentConversations.length > 0),
+      );
+      if (
+        !projCard ||
+        !cid ||
+        (threadMissing && !hasKnownConv) ||
+        (projectListsPopulated && !hasKnownConv)
+      ) {
+        throw new Error(
+          `目标会话 ${target.title} (${cid.slice(0, 8) || '未知'}) 已失效或已移除，已保留你的草稿与附件，请关闭后重新选择。`,
+        );
+      }
+
+      const res = await bridge.sendSuperAgentMessage({
+        conversationId: cid,
+        projectId: target.projectId,
+        message: text,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      });
+      if (res.delivered) {
+        const snippet =
+          text.trim().slice(0, 140) || `附带 ${attachments?.length ?? 0} 个附件`;
+        setDirectChatTarget((prev) =>
+          prev && prev.conversationId === cid
+            ? { ...prev, sentTexts: [...prev.sentTexts, snippet] }
+            : prev,
+        );
+        void loadConversationThread(cid, true);
+        await refreshLiveState();
+      }
+      return res;
+    },
+    [activeThread, liveState?.projects, loadConversationThread, refreshLiveState],
+  );
+
+  const handleReturnToMaster = useCallback(() => {
+    const captured = directChatTargetRef.current;
+    const restoreConvId = masterThreadBackupRef.current ?? resolveMasterConvId();
+    setDirectChatTarget(null);
+    directChatTargetRef.current = null;
+    userClearedThreadRef.current = false;
+    activeThreadReqRef.current += 1;
+    setActiveThread(null);
+    setActiveThreadId(restoreConvId);
+    activeThreadIdRef.current = restoreConvId;
+    if (restoreConvId) {
+      void loadConversationThread(restoreConvId, false);
+    }
+    window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
+
+    if (!captured || captured.sentTexts.length === 0) {
+      lastReturnSyncRef.current = null;
+      setReturnSyncState('idle');
+      setReturnSyncMessage(null);
+      setReturnSyncError(null);
+      return;
+    }
+
+    const lines = captured.sentTexts.map((t, i) => `${i + 1}. ${t}`).join('\n');
+    const summaryMsg = `[直聊返回同步] 来源项目：${captured.projectName} · Worker 会话：${captured.title} (${captured.conversationId.slice(0, 8)})\n直聊沟通内容（共 ${captured.sentTexts.length} 条）：\n${lines}`;
+    const payload = {
+      message: summaryMsg,
+      projectId: captured.projectId,
+      dedupeKey: captured.syncKey,
+      masterConversationId: restoreConvId,
+    };
+    lastReturnSyncRef.current = payload;
+    void sendReturnSyncSummary(payload);
+  }, [loadConversationThread, resolveMasterConvId, sendReturnSyncSummary]);
+
+  const handleRetryReturnSync = useCallback(() => {
+    if (!lastReturnSyncRef.current) return;
+    void sendReturnSyncSummary(lastReturnSyncRef.current);
+  }, [sendReturnSyncSummary]);
+
+  const handleCopyReturnSummary = useCallback(() => {
+    const msg = lastReturnSyncRef.current?.message;
+    if (!msg) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(msg).then(
+        () => setNoticeMsg('✓ 已复制直聊返回摘要'),
+        () => setNoticeMsg('剪贴板受限，请手动整理直聊摘要发给主控'),
+      );
+    } else {
+      setNoticeMsg('当前环境不支持剪贴板写入，请手动整理直聊摘要发给主控');
+    }
+  }, []);
+
+  const handleLocateDispatchLink = useCallback(
+    (dl: ConversationDispatchLink) => {
+      if (!dl.projectId) return;
+      setFilter('all');
+      if (idleCards.some((c) => c.project.id === dl.projectId)) {
+        setShowIdle(true);
+      }
+      setLocatedTarget({
+        projectId: dl.projectId,
+        conversationId: dl.targetConversationId ?? null,
+      });
+      window.setTimeout(() => {
+        const workerSelector = dl.targetConversationId
+          ? `[data-worker-conv-id="${dl.targetConversationId}"]`
+          : null;
+        const workerEl = workerSelector ? treeRef.current?.querySelector(workerSelector) : null;
+        const projEl = treeRef.current?.querySelector(`[data-node-id="proj-${dl.projectId}"]`);
+        (workerEl ?? projEl)?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }, 30);
+    },
+    [idleCards],
+  );
+
   const handleFocusLinkedProject = useCallback(
     (projectId: string) => {
       if (!projectId) return;
@@ -735,6 +1168,7 @@ export const App: React.FC<AppProps> = ({
         setShowIdle(true);
       }
       setSelectedCardKey(projectId);
+      setLocatedTarget({ projectId, conversationId: null });
       window.setTimeout(() => {
         const el = treeRef.current?.querySelector(`[data-node-id="proj-${projectId}"]`);
         el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
@@ -800,6 +1234,81 @@ export const App: React.FC<AppProps> = ({
     });
   }, [liveState, primaryAttention]);
 
+  // 首次收到实时态势仅建立事件 ID 基线不回放历史；后续轮询仅对新增事件触发单次有向连线动画
+  useEffect(() => {
+    if (!liveState) return;
+    const events = liveState.recentEvents ?? [];
+    if (seenEventIdsRef.current === null) {
+      seenEventIdsRef.current = new Set(events.map((e) => e.id));
+      return;
+    }
+    const fresh = events.filter((e) => !seenEventIdsRef.current!.has(e.id));
+    if (fresh.length === 0) return;
+    for (const ev of fresh) seenEventIdsRef.current.add(ev.id);
+
+    const cardByProjId = new Map<string, ProjectDeckCard>();
+    for (const c of liveState.projects) cardByProjId.set(c.project.id, c);
+
+    const nextFlows: ActiveEventFlow[] = [];
+    for (const ev of fresh.slice(0, 8)) {
+      const pid = ev.projectId;
+      if (!pid || pid === 'outside-of-project') continue;
+      const card = cardByProjId.get(pid);
+      const workers = card ? extractProjectWorkers(card) : [];
+      const matchedWorker =
+        workers.find((w) => w.conversationId && w.conversationId === ev.conversationId) ?? null;
+      const targetNode = matchedWorker
+        ? `worker-${pid}-${matchedWorker.key}`
+        : `proj-${pid}`;
+
+      if (ev.eventType === 'chat' || ev.eventType === 'dispatch') {
+        nextFlows.push({
+          id: ev.id,
+          fromId: 'hub',
+          toId: targetNode,
+          color: 'var(--c-blue)',
+          variant: 'dispatch',
+          label: '派发',
+        });
+      } else if (ev.eventType === 'report') {
+        nextFlows.push({
+          id: ev.id,
+          fromId: targetNode,
+          toId: 'hub',
+          color: 'var(--c-teal)',
+          variant: 'report',
+          label: '上报',
+        });
+      } else if (ev.eventType === 'audit') {
+        const isRevise = ev.payload.recommendation === 'revise';
+        nextFlows.push({
+          id: ev.id,
+          fromId: 'audit-head',
+          toId: targetNode,
+          color: 'var(--c-audit)',
+          variant: isRevise ? 'revise' : 'audit',
+          label: isRevise ? '整改' : '复核',
+        });
+      } else if (ev.eventType === 'attention') {
+        nextFlows.push({
+          id: ev.id,
+          fromId: targetNode,
+          toId: 'hub',
+          color: 'var(--c-amber)',
+          variant: 'alert',
+          label: '待拍板',
+        });
+      }
+    }
+
+    if (nextFlows.length === 0) return;
+    setActiveEventFlows((prev) => [...prev, ...nextFlows].slice(-12));
+    const addedIds = new Set(nextFlows.map((f) => f.id));
+    window.setTimeout(() => {
+      setActiveEventFlows((prev) => prev.filter((f) => !addedIds.has(f.id)));
+    }, 1500);
+  }, [liveState]);
+
   const treeEdges = useMemo<TreeEdge[]>(() => {
     const edges: TreeEdge[] = [];
     const auditInboxCount = brief?.auditInboxCount ?? 0;
@@ -837,13 +1346,13 @@ export const App: React.FC<AppProps> = ({
       });
 
       const workers = extractProjectWorkers(card);
-      workers.forEach((worker, idx) => {
-        const wk = `worker-${card.project.id}-${idx}`;
+      workers.forEach((worker, wIdx) => {
+        const wk = `worker-${card.project.id}-${worker.key}`;
         const workerAlert =
           worker.workerStatus === 'attention' ||
           worker.workerStatus === 'blocked' ||
           worker.workerStatus === 'stalled' ||
-          (idx === 0 && card.heartbeatOverdue);
+          (wIdx === 0 && card.heartbeatOverdue);
         edges.push({
           fromId: wk,
           toId: projId,
@@ -856,10 +1365,35 @@ export const App: React.FC<AppProps> = ({
           alert: workerAlert,
         });
       });
+
+      if (card.deepAuditRunning || card.reviseStatus) {
+        const targetConv = card.latestAudit?.conversationId ?? card.activeConversations[0]?.conversationId;
+        const matched = targetConv ? workers.find((w) => w.conversationId === targetConv) : undefined;
+        edges.push({
+          fromId: 'audit-head',
+          toId: matched ? `worker-${card.project.id}-${matched.key}` : projId,
+          color: 'var(--c-audit)',
+          active: Boolean(card.deepAuditRunning || card.reviseStatus?.status === 'sent'),
+          variant: card.reviseStatus ? 'revise' : 'audit',
+          label: card.reviseStatus ? '整改' : '复核',
+        });
+      }
     });
 
+    for (const flow of activeEventFlows) {
+      edges.push({
+        fromId: flow.fromId,
+        toId: flow.toId,
+        color: flow.color,
+        active: true,
+        eventKey: `ev-${flow.id}`,
+        variant: flow.variant,
+        label: flow.label,
+      });
+    }
+
     return edges;
-  }, [activeCards, brief, liveState]);
+  }, [activeCards, activeEventFlows, brief, liveState]);
 
   const feedItems = useMemo<FeedItem[]>(() => {
     if (!liveState) return [];
@@ -985,6 +1519,18 @@ export const App: React.FC<AppProps> = ({
           <option value={15}>每 15 秒刷新</option>
           <option value={30}>每 30 秒刷新</option>
         </select>
+        <select
+          className="tree-select"
+          data-testid="theme-mode-select"
+          aria-label="界面主题"
+          value={themeMode}
+          onChange={(e) => void handleThemeModeChange(e.target.value as DeckThemeMode)}
+        >
+          <option value="system">主题 · 跟随系统</option>
+          <option value="ice">主题 · 冰晶</option>
+          <option value="space">主题 · 深空</option>
+          <option value="aurora">主题 · 极光</option>
+        </select>
         <button
           type="button"
           className="btn"
@@ -993,6 +1539,27 @@ export const App: React.FC<AppProps> = ({
         >
           ⚙ 模型与记忆
         </button>
+        {liveState?.bridgeStatus &&
+          (liveState.bridgeStatus.pendingCount > 0 ||
+            liveState.bridgeStatus.failedCount > 0 ||
+            liveState.bridgeStatus.circuitOpen) && (
+            <button
+              type="button"
+              className="btn topbar-alert-pill"
+              data-testid="topbar-bridge-alert"
+              onClick={() => setSettingsOpen(true)}
+            >
+              ⚠{' '}
+              {liveState.bridgeStatus.circuitOpen
+                ? '事件桥已熔断'
+                : liveState.bridgeStatus.failedCount > 0
+                  ? `投递失败 ${liveState.bridgeStatus.failedCount}`
+                  : `待补发 ${liveState.bridgeStatus.pendingCount}`}
+              {liveState.bridgeStatus.failedCount > 0 && liveState.bridgeStatus.pendingCount > 0
+                ? ` · 待补发 ${liveState.bridgeStatus.pendingCount}`
+                : ''}
+            </button>
+          )}
         <button
           type="button"
           className="btn btn-primary"
@@ -1039,6 +1606,10 @@ export const App: React.FC<AppProps> = ({
       advancedOpen={embedded ? composerAdvancedOpen : undefined}
       onAdvancedOpenChange={embedded ? setComposerAdvancedOpen : undefined}
       previousConversationIdForNew={embedded ? handoffFromConvId : undefined}
+      directChatTarget={embedded ? directChatTarget : null}
+      onSendDirectChat={embedded ? handleSendDirectChat : undefined}
+      masterContextTag={embedded ? masterContextTag : null}
+      onClearMasterContextTag={embedded ? () => setMasterContextTag(null) : undefined}
       runtimeEnv={liveState?.runtimeEnv ?? { hasLsAddress: false, hasCsrfToken: false }}
       availableModels={liveState?.availableModels}
       defaultModels={liveState?.settings?.models}
@@ -1286,7 +1857,14 @@ export const App: React.FC<AppProps> = ({
                 surface={surface}
                 capabilities={capabilities}
                 selected={selectedCardKey === card.project.id}
+                located={locatedTarget?.projectId === card.project.id}
+                locatedConversationId={
+                  locatedTarget?.projectId === card.project.id
+                    ? (locatedTarget.conversationId ?? null)
+                    : null
+                }
                 branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+                controlBusy={controlBusyCount > 0}
                 threadLinked={linkedProjectIdSet.has(card.project.id)}
                 threadFiltered={chatProjectFilter === card.project.id}
                 linkedThreadTitle={linkedThreadTitle}
@@ -1296,6 +1874,7 @@ export const App: React.FC<AppProps> = ({
                 onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
                 onSelect={(c, convId) => void handleSelectCard(c, convId)}
                 onControl={(action, c, note) => void handleControl(action, c, note)}
+                onDeepAudit={(c, convId) => void handleDeepAudit(c, convId)}
                 onSendMessage={(t) => void handleSendMessage(t)}
                 onAttachContext={(l, t) => void handleAttachContext(l, t)}
                 onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
@@ -1335,7 +1914,10 @@ export const App: React.FC<AppProps> = ({
         </div>
       </div>
     ) : (
-      <div className="project-branches-grid" data-testid="parallel-dept-grid">
+      <div
+        className={`project-branches-grid${activeCards.length === 1 ? ' is-single' : ''}`}
+        data-testid="parallel-dept-grid"
+      >
         {activeCards.map((card, idx) => (
           <ProjectCard
             key={card.project.id}
@@ -1343,7 +1925,14 @@ export const App: React.FC<AppProps> = ({
             surface={surface}
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
+            located={locatedTarget?.projectId === card.project.id}
+            locatedConversationId={
+              locatedTarget?.projectId === card.project.id
+                ? (locatedTarget.conversationId ?? null)
+                : null
+            }
             branchColor={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
+            controlBusy={controlBusyCount > 0}
             threadLinked={linkedProjectIdSet.has(card.project.id)}
             threadFiltered={chatProjectFilter === card.project.id}
             linkedThreadTitle={linkedThreadTitle}
@@ -1353,6 +1942,7 @@ export const App: React.FC<AppProps> = ({
             onSuperAgentTriage={(c) => void handleSuperAgentTriage(c)}
             onSelect={(c, convId) => void handleSelectCard(c, convId)}
             onControl={(action, c, note) => void handleControl(action, c, note)}
+            onDeepAudit={(c, convId) => void handleDeepAudit(c, convId)}
             onSendMessage={(t) => void handleSendMessage(t)}
             onAttachContext={(l, t) => void handleAttachContext(l, t)}
             onOpenWorkspace={(p) => void handleOpenWorkspace(p)}
@@ -1370,10 +1960,11 @@ export const App: React.FC<AppProps> = ({
         liveState?.settings?.models.auditor,
         liveState?.availableModels,
       )}
+      controlBusy={controlBusyCount > 0}
       onSelect={(c) => void handleSelectCard(c)}
       onControl={(action, c, note) => void handleControl(action, c, note)}
       onSendMessage={(t) => void handleSendMessage(t)}
-      onDeepAudit={(c) => void handleDeepAudit(c)}
+      onDeepAudit={(c, convId) => void handleDeepAudit(c, convId)}
     />
   );
 
@@ -1454,9 +2045,17 @@ export const App: React.FC<AppProps> = ({
               activeThread={activeThread}
               threadLoading={threadLoading}
               activeProjectFilter={chatProjectFilter}
+              directChatTarget={directChatTarget}
+              onReturnToMaster={handleReturnToMaster}
+              returnSyncState={returnSyncState}
+              returnSyncMessage={returnSyncMessage}
+              returnSyncError={returnSyncError}
+              onRetryReturnSync={handleRetryReturnSync}
+              onCopyReturnSummary={handleCopyReturnSummary}
               primaryAttention={primaryAttention}
               attentionCard={attentionCard}
               decisionCards={leftDecisionCards}
+              controlBusy={controlBusyCount > 0}
               onResolveAttention={(att, opt, card) =>
                 void handleControl('resume', card, opt, {
                   attentionId: att.id,
@@ -1467,6 +2066,7 @@ export const App: React.FC<AppProps> = ({
               onControlCard={(action, card, note) => void handleControl(action, card, note)}
               onSuperAgentTriage={(card) => void handleSuperAgentTriage(card)}
               onInspectCard={(card) => void handleSelectCard(card)}
+              onLocateLinkedTarget={handleLocateDispatchLink}
               onProjectFilterChange={setChatProjectFilter}
               onSelectThread={(convId) => {
                 userClearedThreadRef.current = convId === null;
@@ -1502,7 +2102,10 @@ export const App: React.FC<AppProps> = ({
         </main>
       )}
 
-      <footer className="tree-footer" data-testid="report-feed">
+      <footer
+        className={`tree-footer${footerExpanded ? ' is-expanded' : ' is-collapsed'}`}
+        data-testid="report-feed"
+      >
         <strong>最新上报 ↑</strong>
         <div className="feed-list">
           {feedItems.length === 0 ? (
@@ -1517,13 +2120,61 @@ export const App: React.FC<AppProps> = ({
             ))
           )}
         </div>
+        {feedItems.length > 1 && (
+          <button
+            type="button"
+            className="btn btn-compact"
+            data-testid="footer-feed-toggle"
+            onClick={() => setFooterExpanded((prev) => !prev)}
+          >
+            {footerExpanded ? '收起记录' : `展开记录 (${feedItems.length})`}
+          </button>
+        )}
         <small className="card-meta">点击「查看对照」核验轨迹 · 未就绪自动拦截</small>
       </footer>
+
+      {deepAuditPicker && (
+        <div className="drawer-backdrop" onClick={() => setDeepAuditPicker(null)}>
+          <aside
+            className="detail-drawer"
+            data-testid="deep-audit-picker"
+            aria-label="选择要深度复核的目标会话"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-head">
+              <strong>选择独立二审目标会话 · {deepAuditPicker.card.project.name}</strong>
+              <button type="button" className="btn btn-compact" onClick={() => setDeepAuditPicker(null)}>
+                取消
+              </button>
+            </div>
+            <div className="card-meta" style={{ marginTop: 6 }}>
+              该项目当前有 {deepAuditPicker.candidates.length} 个候选会话，请选择具体要复核的一条（不猜第一条）：
+            </div>
+            <div className="deep-audit-picker-list">
+              {deepAuditPicker.candidates.map((cand) => (
+                <button
+                  key={cand.conversationId}
+                  type="button"
+                  className="deep-audit-pick-btn"
+                  data-testid={`deep-audit-pick-${cand.conversationId}`}
+                  onClick={() => void handleDeepAudit(deepAuditPicker.card, cand.conversationId)}
+                >
+                  <strong>{cand.title}</strong>
+                  <span className="card-meta mono">
+                    {cand.conversationId} {cand.isRunning ? '· [运行中]' : '· [空闲]'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {(detail || detailLoading) && (
         <DetailDrawer
           detail={detail}
           loading={detailLoading}
+          controlBusy={controlBusyCount > 0}
           assessment={selectedDetailCard?.attentionAssessment}
           superagentModelLabel={formatModelBadge(
             liveState?.settings?.models.superagent,
@@ -1544,8 +2195,12 @@ export const App: React.FC<AppProps> = ({
             selectedDetailCard ? () => void handleSuperAgentTriage(selectedDetailCard) : undefined
           }
           onDeepAudit={
-            selectedDetailCard ? () => void handleDeepAudit(selectedDetailCard) : undefined
+            selectedDetailCard
+              ? (convId) => void handleDeepAudit(selectedDetailCard, convId)
+              : undefined
           }
+          onFollowUpInMaster={handleFollowUpInMaster}
+          onStartDirectChat={handleStartDirectChat}
         />
       )}
 
@@ -1559,7 +2214,9 @@ export const App: React.FC<AppProps> = ({
           busy={settingsBusy}
           onClose={() => setSettingsOpen(false)}
           onSave={handleSettingsControl}
+          onThemeModeChange={handleThemeModeChange}
           onFlushBridge={handleFlushBridge}
+          onBridgeControl={handleBridgeControl}
         />
       )}
     </div>

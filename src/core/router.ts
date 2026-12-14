@@ -5,6 +5,7 @@ import { loadProjects } from './projects.js';
 import { isOpenStage } from './state-machine.js';
 import type {
   ConversationSummary,
+  MemoryKind,
   ProjectInfo,
   ResolvedPaths,
   RouteCandidate,
@@ -95,7 +96,37 @@ const CJK_GENERIC_BIGRAMS = new Set([
   '上次',
   '目前',
   '是否',
+  '记得',
+  '可以',
+  '之前',
+  '已经',
+  '需要',
+  '进行',
+  '完成',
+  '处理',
+  '对比',
+  '原始',
+  '重新',
+  '生成',
+  '相关',
+  '所有',
+  '全部',
+  '汇总',
+  '记忆',
+  '档案',
+  '记录',
 ]);
+
+const CROSS_PROJECT_INTENT_RE =
+  /(?:(?:所有|全部|各|每个|多个|跨).{0,16}(?:项目|工程|仓库)|(?:横向|跨项目).{0,8}(?:对比|比较|汇总|巡检|排查)|(?:项目|工程).{0,6}(?:总汇总|全部汇总|横向对比))/i;
+
+// 识别显式跨项目汇总/横向对比意图，防止路由高置信锁定到单一项目
+export function detectCrossProjectIntent(query: string): boolean {
+  const clean = query.trim();
+  if (!clean) return false;
+  if (CROSS_PROJECT_INTENT_RE.test(clean)) return true;
+  return /\b(?:all|every|across)\s+(?:[a-z0-9_-]+\s+){0,2}projects?\b/i.test(clean);
+}
 
 const CONCURRENT_IDLE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const RECENT_IDLE_REUSE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -117,6 +148,10 @@ function matchesAsciiBoundary(queryLower: string, termLower: string): boolean {
   return queryLower.includes(termLower);
 }
 
+function matchesTerm(textLower: string, term: string, isAscii: boolean): boolean {
+  return isAscii ? matchesAsciiBoundary(textLower, term) : textLower.includes(term);
+}
+
 // 抽取可用于跨项目匹配的 ASCII 词项与中文 2-gram 词片
 export function extractQueryMatchTerms(query: string): {
   readonly asciiTerms: readonly string[];
@@ -126,7 +161,7 @@ export function extractQueryMatchTerms(query: string): {
   const seenAscii = new Set<string>();
   for (const m of query.toLowerCase().matchAll(/[a-z0-9][a-z0-9._-]{1,}/g)) {
     const tok = m[0];
-    if (ASCII_STOP_WORDS.has(tok) || seenAscii.has(tok)) continue;
+    if (/^\d{1,2}$/.test(tok) || ASCII_STOP_WORDS.has(tok) || seenAscii.has(tok)) continue;
     seenAscii.add(tok);
     asciiTerms.push(tok);
   }
@@ -265,16 +300,49 @@ export function routeQueryAcrossProjects(
     }
   }
 
-  // FTS5 + 2-gram 记忆匹配按项目聚合
-  const memoryHitsByProj = new Map<string, Array<{ readonly kind: string; readonly title: string }>>();
+  // FTS5 + 2-gram 记忆匹配按项目聚合（扩大检索上限，按词元跨项目特异度加权去噪）
+  interface MatchedMemoryInfo {
+    readonly kind: MemoryKind;
+    readonly title: string;
+    readonly headLower: string;
+    readonly bodyLower: string;
+  }
+  const memoryHitsByProj = new Map<string, MatchedMemoryInfo[]>();
+  const queryTerms = [
+    ...asciiTerms.map((t) => ({ term: t, isAscii: true })),
+    ...cjkBigrams.map((t) => ({ term: t, isAscii: false })),
+  ];
+  const termProjDf = new Map<string, number>();
+
   if (cleanQuery.length > 0) {
-    for (const mem of store.searchMemories({ query: cleanQuery, limit: 30 })) {
+    for (const mem of store.searchMemories({ query: cleanQuery, limit: 60 })) {
       if (!projectMap.has(mem.projectId)) continue;
+      const cleanTitle =
+        mem.kind === 'project_brief'
+          ? mem.title.replace(/\s*项目记忆档案\s*$/u, '').trim() || mem.projectName
+          : mem.title;
       const list = memoryHitsByProj.get(mem.projectId) ?? [];
-      list.push({ kind: mem.kind, title: mem.title });
+      list.push({
+        kind: mem.kind,
+        title: mem.title,
+        headLower: `${mem.projectName} ${cleanTitle}`.toLowerCase(),
+        bodyLower: mem.content.toLowerCase(),
+      });
       memoryHitsByProj.set(mem.projectId, list);
     }
+
+    for (const { term, isAscii } of queryTerms) {
+      let df = 0;
+      for (const hits of memoryHitsByProj.values()) {
+        if (hits.some((m) => matchesTerm(m.headLower, term, isAscii) || matchesTerm(m.bodyLower, term, isAscii))) {
+          df += 1;
+        }
+      }
+      termProjDf.set(term, df);
+    }
   }
+  const hitProjCount = Math.max(1, memoryHitsByProj.size);
+  const crossProjectIntent = detectCrossProjectIntent(cleanQuery);
 
   // 逐个项目计算多信号相关性得分
   interface ScoredInternal {
@@ -351,39 +419,91 @@ export function routeQueryAcrossProjects(
       }
     }
 
-    // 长期记忆 FTS5 + 2-gram 得分
+    // 长期记忆 FTS5 + 2-gram 得分（按唯一词元特异度 IDF 加权，避免通用长文与模板标题均沾封顶）
     const memHits = memoryHitsByProj.get(proj.id) ?? [];
     if (memHits.length > 0) {
-      let memPts = 0;
-      let nonBriefCount = 0;
+      let totalNonBriefCount = 0;
       for (const m of memHits) {
-        if (m.kind === 'project_brief') {
-          memPts += 16;
-        } else {
-          nonBriefCount += 1;
-          memPts += nonBriefCount === 1 ? 22 : 11;
+        if (m.kind !== 'project_brief') totalNonBriefCount += 1;
+      }
+      const matchedMemIndices = new Set<number>();
+      const matchedForProj: Array<{ readonly term: string; readonly contribution: number }> = [];
+      if (queryTerms.length > 0) {
+        for (const { term, isAscii } of queryTerms) {
+          let bestMatch = 0;
+          for (let memIdx = 0; memIdx < memHits.length; memIdx += 1) {
+            const m = memHits[memIdx]!;
+            const kindBase =
+              m.kind === 'project_brief'
+                ? 0.9
+                : m.kind === 'codex_rollout'
+                  ? m.bodyLower.length > 600
+                    ? 0.72
+                    : 0.92
+                  : 1.15;
+            if (matchesTerm(m.headLower, term, isAscii)) {
+              bestMatch = Math.max(bestMatch, 1.35 * kindBase);
+              matchedMemIndices.add(memIdx);
+            } else if (matchesTerm(m.bodyLower, term, isAscii)) {
+              bestMatch = Math.max(bestMatch, 1.0 * kindBase);
+              matchedMemIndices.add(memIdx);
+            }
+          }
+          if (bestMatch > 0) {
+            const df = Math.max(1, termProjDf.get(term) ?? 1);
+            const projIdf = 1 + Math.log((hitProjCount + 1) / (df + 0.5));
+            const termTypeBoost = isAscii ? (term.length >= 4 ? 1.45 : 1.15) : term.length >= 3 ? 1.25 : 1.0;
+            matchedForProj.push({
+              term,
+              contribution: bestMatch * projIdf * termTypeBoost,
+            });
+          }
         }
       }
-      memPts = Math.min(48, memPts);
+      const matchedNonBriefCount =
+        queryTerms.length > 0
+          ? [...matchedMemIndices].filter((idx) => memHits[idx]!.kind !== 'project_brief').length
+          : totalNonBriefCount;
+
+      // 去除被更长匹配词元包含的重叠子 2-gram，防止单个复合词（如“振动台”“小游戏”）被重复计分
+      matchedForProj.sort((a, b) => b.term.length - a.term.length || b.contribution - a.contribution);
+      const keptTerms: string[] = [];
+      let termWeightedSum = 0;
+      for (const item of matchedForProj) {
+        if (keptTerms.some((longer) => longer.includes(item.term))) continue;
+        keptTerms.push(item.term);
+        termWeightedSum += item.contribution;
+      }
+
+      // 若查询全部为通用词被过滤但 FTS5 仍返回命中，保留适度基础分
+      const rawMemPts =
+        termWeightedSum > 0
+          ? termWeightedSum * 8.5 + Math.min(3, matchedNonBriefCount) * 3.5 + (memHits.length > 1 ? 2 : 0)
+          : (memHits[0]!.kind === 'project_brief' ? 16 : 22) + Math.min(2, Math.max(0, memHits.length - 1)) * 6;
+      const memPts = Math.min(68, Math.round(rawMemPts));
       score += memPts;
       const sampleTitle = memHits[0]!.title.slice(0, 24);
       reasons.push(`命中 ${memHits.length} 条记忆 (${sampleTitle})`);
     }
 
-    // 会话目录 & 近期会话标题/话题/预览匹配
+    // 会话目录 & 近期会话标题/话题/预览匹配（过滤系统审计衍生会话，避免“审核”等词误匹配）
     const pLiveConvs = liveConvsByProj.get(proj.id) ?? [];
     const pCatalog = catalogByProj.get(proj.id) ?? [];
     const sessTexts = new Map<string, { readonly title: string; readonly corpus: string }>();
     for (const c of pLiveConvs) {
+      const title = c.title || c.preview.slice(0, 24) || c.conversationId.slice(0, 8);
+      if (title.startsWith('深度审核 ·')) continue;
       sessTexts.set(c.conversationId, {
-        title: c.title || c.preview.slice(0, 24) || c.conversationId.slice(0, 8),
+        title,
         corpus: `${c.title} ${c.preview}`.toLowerCase(),
       });
     }
     for (const s of pCatalog) {
+      const title = s.title || s.preview.slice(0, 24) || s.conversationId.slice(0, 8);
+      if (title.startsWith('深度审核 ·')) continue;
       if (!sessTexts.has(s.conversationId)) {
         sessTexts.set(s.conversationId, {
-          title: s.title || s.preview.slice(0, 24) || s.conversationId.slice(0, 8),
+          title,
           corpus: `${s.title} ${s.topics.join(' ')} ${s.preview}`.toLowerCase(),
         });
       }
@@ -392,7 +512,7 @@ export function routeQueryAcrossProjects(
     let matchedSessions = 0;
     let firstSessTitle = '';
     for (const { title, corpus } of sessTexts.values()) {
-      const asciiMatched = asciiTerms.filter((t) => corpus.includes(t)).length;
+      const asciiMatched = asciiTerms.filter((t) => matchesAsciiBoundary(corpus, t)).length;
       const cjkMatched = cjkBigrams.filter((g) => corpus.includes(g)).length;
       if (asciiMatched > 0 || cjkMatched >= 2 || (asciiTerms.length === 0 && cjkMatched > 0)) {
         matchedSessions += 1;
@@ -490,6 +610,10 @@ export function routeQueryAcrossProjects(
   let safeIdleConversationId: string | null = null;
 
   if (top1 && top1.candidate.score >= 20) {
+    const hasPinnedTarget =
+      Boolean(explicitPid) ||
+      explicitTicketProjIds.has(top1.candidate.projectId) ||
+      explicitConvHitsByProj.has(top1.candidate.projectId);
     const bothExplicit = Boolean(
       top2 && top1.hasExplicitNameOrPath && top2.hasExplicitNameOrPath,
     );
@@ -500,7 +624,10 @@ export function routeQueryAcrossProjects(
         !(top1.hasExplicitNameOrPath && !top2.hasExplicitNameOrPath),
     );
 
-    if (bothExplicit || tooClose) {
+    if (crossProjectIntent && !hasPinnedTarget) {
+      confidence = scored.length >= 2 ? 'ambiguous' : 'medium';
+      ambiguityReason = `检测到跨项目/全局汇总意图，不直接锁定单个项目（首选候选：${top1.candidate.projectName}）`;
+    } else if (bothExplicit || tooClose) {
       confidence = 'ambiguous';
       ambiguityReason = `多个项目相关性接近：${top1.candidate.projectName} (${top1.candidate.score}分) 与 ${top2!.candidate.projectName} (${top2!.candidate.score}分)，请先向用户确认目标项目`;
     } else if (

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { listConversationSummaries } from './antigravity-read.js';
+import { recoverStaleDeepAudits } from './auto-audit.js';
+import { appendBridgeLog, sanitizeBridgeLogText } from './bridge-log.js';
 import type { LedgerStore } from './db.js';
 import { resolveLanguageServerEndpoint, type ResolvedLsEndpoint } from './ls-discovery.js';
 import { extractTopicsFromText, matchProjectForPathOrText } from './memory-sync.js';
@@ -16,6 +18,8 @@ import type {
 } from './types.js';
 import { checkConversationBusy, sendSuperAgentMessage } from '../mcp/dispatch.js';
 import { buildLiveState } from '../mcp/live-state.js';
+
+export { recoverStaleDeepAudits };
 
 export const DEFAULT_WATCHER_POLICY: WatcherPolicy = {
   notifyWorkerOnResolve: true,
@@ -355,6 +359,15 @@ export async function attemptSingleBridgeDelivery(
         lastError: null,
         sentAt: nowStr,
       }) ?? delivery;
+    appendBridgeLog(ctx.paths.dataDir, {
+      level: 'info',
+      source: 'watcher',
+      event: 'delivery_sent',
+      deliveryId: sent.id,
+      direction: sent.direction,
+      triggerType: sent.triggerType,
+      status: sent.status,
+    });
     return { delivery: sent, delivered: true, mode: 'sent_existing' };
   }
 
@@ -377,13 +390,37 @@ export async function attemptSingleBridgeDelivery(
 
   const nextAttempts = delivery.attemptCount + 1;
   const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+  const rawErr = sendRes.error ?? 'delivery_unavailable';
   const failedOrPending =
     ctx.store.updateBridgeDeliveryStatus(delivery.id, {
       status: isTerminal ? 'failed' : 'pending',
       attemptCount: nextAttempts,
       nextRetryAt: isTerminal ? null : nextBackoffIso(nextAttempts, nowMs),
-      lastError: sendRes.error ?? 'delivery_unavailable',
+      lastError: rawErr,
     }) ?? delivery;
+  appendBridgeLog(ctx.paths.dataDir, {
+    level: isTerminal ? 'error' : 'warn',
+    source: 'watcher',
+    event: isTerminal ? 'delivery_failed' : 'delivery_retry_scheduled',
+    deliveryId: failedOrPending.id,
+    direction: failedOrPending.direction,
+    triggerType: failedOrPending.triggerType,
+    status: failedOrPending.status,
+    detail: rawErr,
+  });
+  if (isTerminal) {
+    try {
+      ctx.store.insertActivityEvent(failedOrPending.targetConversationId, null, 'chat', {
+        bridgeDeliveryFailed: true,
+        deliveryId: failedOrPending.id,
+        direction: failedOrPending.direction,
+        triggerType: failedOrPending.triggerType,
+        summary: `Outbox 投递失败(${failedOrPending.triggerType}): ${sanitizeBridgeLogText(rawErr)}`,
+      });
+    } catch {
+      // 日志事件记录失败不影响主流程
+    }
+  }
   return {
     delivery: failedOrPending,
     delivered: false,
@@ -518,6 +555,14 @@ export async function flushPendingBridgeDeliveries(
           });
           suppressedCount += 1;
         }
+        appendBridgeLog(ctx.paths.dataDir, {
+          level: 'warn',
+          source: 'watcher',
+          event: 'commander_suppressed_circuit_breaker',
+          direction: 'to_commander',
+          status: 'suppressed',
+          detail: `count=${batch.length} limit=${policy.maxWakeupsPerHour}`,
+        });
         lastError = `近 1 小时自动唤醒已达上限 (${policy.maxWakeupsPerHour})`;
         continue;
       }
@@ -892,6 +937,16 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
     }
   }
 
+      const recoveredStale = recoverStaleDeepAudits(ctx.store, ctx.paths, { nowMs });
+      if (recoveredStale.failedAuditIds.length > 0) {
+        appendBridgeLog(ctx.paths.dataDir, {
+          level: 'warn',
+          source: 'watcher',
+          event: 'stale_deep_audits_recovered',
+          detail: `failed=${recoveredStale.failedAuditIds.length} completed=${recoveredStale.completedCount}`,
+        });
+      }
+
   const live = buildLiveState(ctx.store, ctx.paths, {
     nowMs,
     env,
@@ -986,6 +1041,12 @@ export function createWatcherLoop(opts: {
       return res;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+      appendBridgeLog(opts.paths.dataDir, {
+        level: 'error',
+        source: 'watcher',
+        event: 'watcher_tick_error',
+        detail: lastError,
+      });
       return {
         leaseHeld,
         enqueuedCount: 0,

@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AttentionRecord,
+  ChatReturnSyncState,
+  ConversationDispatchLink,
   ConversationThreadPayload,
   ConversationThreadSummary,
+  DispatchLinkKind,
   ProjectDeckCard,
   ProjectStatus,
   TicketControlAction,
 } from '../../core/types.js';
 import { formatLocalClockTime } from '../time';
+import type { DirectChatTarget } from './TaskComposer';
 
 export interface SuperAgentChatPaneProps {
   readonly threads: readonly ConversationThreadSummary[];
@@ -17,9 +21,17 @@ export interface SuperAgentChatPaneProps {
   readonly activeThread: ConversationThreadPayload | null;
   readonly threadLoading: boolean;
   readonly activeProjectFilter: string | null;
+  readonly directChatTarget?: DirectChatTarget | null;
+  readonly onReturnToMaster?: () => void;
+  readonly returnSyncState?: ChatReturnSyncState;
+  readonly returnSyncMessage?: string | null;
+  readonly returnSyncError?: string | null;
+  readonly onRetryReturnSync?: () => void;
+  readonly onCopyReturnSummary?: () => void;
   readonly primaryAttention?: AttentionRecord | null;
   readonly attentionCard?: ProjectDeckCard | null;
   readonly decisionCards?: readonly ProjectDeckCard[];
+  readonly controlBusy?: boolean;
   readonly onResolveAttention?: (
     attention: AttentionRecord,
     option: string,
@@ -32,6 +44,7 @@ export interface SuperAgentChatPaneProps {
   ) => void;
   readonly onSuperAgentTriage?: (card: ProjectDeckCard) => void;
   readonly onInspectCard?: (card: ProjectDeckCard) => void;
+  readonly onLocateLinkedTarget?: (link: ConversationDispatchLink) => void;
   readonly onProjectFilterChange: (projectId: string | null) => void;
   readonly onSelectThread: (conversationId: string | null) => void;
   readonly onStartNewChapter: (fromConvId: string | null) => void;
@@ -39,6 +52,27 @@ export interface SuperAgentChatPaneProps {
   readonly onSetMasterConversation?: (conversationId: string) => void;
   readonly composer: React.ReactNode;
 }
+
+const DISPATCH_KIND_META: Readonly<
+  Record<DispatchLinkKind, { readonly label: string; readonly cls: string }>
+> = {
+  new: { label: '新建会话', cls: 'st-blue' },
+  reuse: { label: '复用会话', cls: 'st-muted' },
+  queued: { label: '排队待绑', cls: 'st-amber' },
+  bound: { label: '已绑定', cls: 'st-green' },
+  failed: { label: '派发失败', cls: 'st-red' },
+};
+
+const AUDIT_STATUS_LABEL: Readonly<Record<string, string>> = {
+  running: '二审中',
+  queued: '待深审',
+  pass_offline: '离线通过',
+  pass_with_pending: '真机待验',
+  info_only: '调研产出',
+  incomplete: '证据不足',
+  contradiction: '证据矛盾',
+  failed: '验证失败',
+};
 
 const STATUS_BADGE: Readonly<Record<ProjectStatus, string>> = {
   attention: '待拍板',
@@ -110,13 +144,22 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   activeThread,
   threadLoading,
   activeProjectFilter,
+  directChatTarget = null,
+  onReturnToMaster,
+  returnSyncState = 'idle',
+  returnSyncMessage = null,
+  returnSyncError = null,
+  onRetryReturnSync,
+  onCopyReturnSummary,
   primaryAttention,
   attentionCard,
   decisionCards = [],
+  controlBusy = false,
   onResolveAttention,
   onControlCard,
   onSuperAgentTriage,
   onInspectCard,
+  onLocateLinkedTarget,
   onProjectFilterChange,
   onSelectThread,
   onStartNewChapter,
@@ -125,7 +168,12 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   composer,
 }) => {
   const endRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const scrollTopByScopeRef = useRef<Map<string, number>>(new Map());
+  const stickToBottomByScopeRef = useRef<Map<string, boolean>>(new Map());
+  const prevScopeRef = useRef<string>('__master__');
   const [expandedMsgs, setExpandedMsgs] = useState<Readonly<Record<string, boolean>>>({});
+  const scopeKey = directChatTarget ? `worker:${directChatTarget.conversationId}` : '__master__';
 
   const projectMap = useMemo(() => {
     const map = new Map<string, ProjectDeckCard>();
@@ -143,9 +191,23 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
     );
   }, [activeProjectFilter, activeThread?.messages]);
 
+  // 隔离主控与各直聊作用域滚动位置；用户上滑浏览历史时不被新增消息强制拉回底部
   useEffect(() => {
-    endRef.current?.scrollIntoView?.({ block: 'end' });
-  }, [activeThread?.conversationId, visibleMessages.length]);
+    const el = timelineRef.current;
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      if (el) {
+        el.scrollTop = scrollTopByScopeRef.current.get(scopeKey) ?? 0;
+      }
+      if (stickToBottomByScopeRef.current.get(scopeKey) !== false) {
+        endRef.current?.scrollIntoView?.({ block: 'end' });
+      }
+      return;
+    }
+    if (stickToBottomByScopeRef.current.get(scopeKey) !== false) {
+      endRef.current?.scrollIntoView?.({ block: 'end' });
+    }
+  }, [activeThread?.conversationId, scopeKey, visibleMessages.length]);
 
   const linkedIds = activeThread?.linkedProjectIds ?? [];
   const linkedNames = activeThread?.linkedProjectNames ?? [];
@@ -166,18 +228,41 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
       <div className="chat-top-dock">
         <div className="chat-pane-head">
           <div className="chat-head-row">
-            <strong className="chat-head-title">🧭 SuperAgent 主控对话</strong>
-            <button
-              type="button"
-              className="btn btn-primary btn-compact"
-              data-testid="new-chat-thread-btn"
-              onClick={() => onStartNewChapter(activeThreadId)}
-            >
-              + 新篇章
-            </button>
+            <strong className="chat-head-title">
+              {directChatTarget ? `💬 Worker 直聊 · ${directChatTarget.projectName}` : '🧭 SuperAgent 主控对话'}
+            </strong>
+            {!directChatTarget ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                data-testid="new-chat-thread-btn"
+                onClick={() => onStartNewChapter(activeThreadId)}
+              >
+                + 新篇章
+              </button>
+            ) : (
+              onReturnToMaster && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-compact"
+                  data-testid="return-to-master-btn"
+                  onClick={onReturnToMaster}
+                >
+                  ← 返回 SuperAgent 主控
+                </button>
+              )
+            )}
           </div>
           <div className="chat-head-meta">
-            {activeThreadId ? (
+            {directChatTarget ? (
+              <span
+                className="stamp st-blue"
+                data-testid="direct-chat-session-badge"
+                title={directChatTarget.conversationId}
+              >
+                Worker · {directChatTarget.conversationId.slice(0, 8)} · {directChatTarget.title}
+              </span>
+            ) : activeThreadId ? (
               <>
                 <span
                   className={`stamp ${activeThreadId === masterConversationId ? 'st-green' : 'st-muted'}`}
@@ -212,7 +297,61 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
           </div>
         </div>
 
-        {threads.length > 1 && (
+        {directChatTarget && (
+          <div className="direct-chat-banner" data-testid="direct-chat-banner" role="status">
+            <span>
+              当前直聊：<strong>{directChatTarget.projectName} › {directChatTarget.title}</strong>
+              <small className="card-meta" style={{ marginLeft: 6 }}>
+                仅向该 Worker 会话发送（与主控草稿/附件隔离）
+              </small>
+            </span>
+          </div>
+        )}
+
+        {!directChatTarget && returnSyncState !== 'idle' && (
+          <div
+            className={`return-sync-banner is-${returnSyncState}`}
+            data-testid="return-sync-banner"
+            data-sync-state={returnSyncState}
+            role="status"
+          >
+            <span>
+              {returnSyncState === 'syncing'
+                ? '⏳ 正在向 SuperAgent 主控同步直聊摘要...'
+                : returnSyncState === 'delivered'
+                  ? `✓ ${returnSyncMessage || '已将直聊结果送达 SuperAgent 主控'}`
+                  : returnSyncState === 'pending_busy'
+                    ? `⏳ ${returnSyncMessage || '主控忙碌，已加入 Outbox 队列待空闲自动投递'}`
+                    : `⚠ ${returnSyncError || '直聊摘要同步主控失败，主控尚未收到该次改动'}`}
+            </span>
+            {returnSyncState === 'failed' && (
+              <div className="card-actions">
+                {onRetryReturnSync && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-compact"
+                    data-testid="retry-return-sync-btn"
+                    onClick={onRetryReturnSync}
+                  >
+                    重试同步
+                  </button>
+                )}
+                {onCopyReturnSummary && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    data-testid="copy-return-sync-btn"
+                    onClick={onCopyReturnSummary}
+                  >
+                    复制摘要
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!directChatTarget && threads.length > 1 && (
           <div className="chat-thread-list" data-testid="chat-thread-list" role="tablist">
             {threads.map((t, idx) => {
               const isActive = t.conversationId === activeThreadId;
@@ -303,6 +442,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       key={opt}
                       type="button"
                       className="btn btn-yes btn-compact"
+                      disabled={controlBusy}
                       onClick={() =>
                         onResolveAttention?.(primaryAttention, opt, attentionCard ?? null)
                       }
@@ -337,6 +477,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                     <button
                       type="button"
                       className="btn btn-emerald btn-compact"
+                      disabled={controlBusy}
                       onClick={() => onControlCard('approve', card, '左侧裁决批准通过')}
                     >
                       批准通过
@@ -347,6 +488,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       type="button"
                       className="btn btn-compact"
                       data-testid="ack-turn-btn"
+                      disabled={controlBusy}
                       onClick={() => onControlCard('ack', card, '左侧已阅确认')}
                     >
                       已阅确认
@@ -377,15 +519,32 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
         )}
       </div>
 
-      <div className="chat-timeline" data-testid="chat-context-timeline">
+      <div
+        ref={timelineRef}
+        className="chat-timeline"
+        data-testid="chat-context-timeline"
+        onScroll={() => {
+          const el = timelineRef.current;
+          if (!el) return;
+          scrollTopByScopeRef.current.set(scopeKey, el.scrollTop);
+          stickToBottomByScopeRef.current.set(
+            scopeKey,
+            el.scrollHeight - el.scrollTop - el.clientHeight <= 48,
+          );
+        }}
+      >
         {!activeThreadId ? (
           <div className="chat-empty-hint">
-            直接告诉 SuperAgent 想法、近况或需求，它会自动结合记忆与项目目录答复或拆单派发。
+            {directChatTarget
+              ? `直接向 ${directChatTarget.projectName} › ${directChatTarget.title} 发出局部指令。`
+              : '直接告诉 SuperAgent 想法、近况或需求，它会自动结合记忆与项目目录答复或拆单派发。'}
           </div>
         ) : threadLoading && (!activeThread || activeThread.conversationId !== activeThreadId) ? (
           <div className="chat-empty-hint">正在读取上下文...</div>
         ) : !activeThread || !activeThread.fileExists ? (
-          <div className="chat-empty-hint">新篇章已就绪，可直接发言。</div>
+          <div className="chat-empty-hint">
+            {directChatTarget ? '该 Worker 会话尚未产生本地记录或仍在初始化。' : '新篇章已就绪，可直接发言。'}
+          </div>
         ) : visibleMessages.length === 0 ? (
           <div className="chat-empty-hint">
             {activeProjectFilter ? '暂无命中该项目的消息。' : '暂无消息记录，可直接提问。'}
@@ -395,21 +554,60 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
             if (msg.role === 'dispatch' && msg.dispatchLink) {
               const dl = msg.dispatchLink;
               const linkedCard = dl.projectId ? projectMap.get(dl.projectId) : undefined;
+              const kindMeta = dl.dispatchKind ? DISPATCH_KIND_META[dl.dispatchKind] : null;
+              const auditLabel = dl.auditStatus
+                ? AUDIT_STATUS_LABEL[dl.auditStatus] ?? dl.auditStatus
+                : null;
+              const handleLocate = () => {
+                if (onLocateLinkedTarget) {
+                  onLocateLinkedTarget(dl);
+                } else if (dl.projectId) {
+                  onSelectLinkedProject?.(dl.projectId);
+                }
+              };
               return (
-                <div key={msg.id} className="chat-dispatch-card" data-testid="dispatch-link-card">
+                <div
+                  key={msg.id}
+                  className={`chat-dispatch-card${dl.error || dl.dispatchKind === 'failed' ? ' is-failed' : ''}`}
+                  data-testid="dispatch-link-card"
+                  role="button"
+                  tabIndex={0}
+                  onClick={handleLocate}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleLocate();
+                    }
+                  }}
+                >
                   <div className="chat-dispatch-head">
-                    <strong>🚀 已派发至项目 · {dl.title}</strong>
+                    <strong>
+                      {dl.dispatchKind === 'failed' ? '⚠ 派发异常' : '🚀 已派发至项目'} · {dl.title}
+                    </strong>
                     <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
                   </div>
                   <div className="chat-dispatch-meta">
+                    {kindMeta && (
+                      <span className={`stamp ${kindMeta.cls}`} data-testid="dispatch-kind-badge">
+                        {kindMeta.label}
+                      </span>
+                    )}
                     {dl.projectId && (
                       <button
                         type="button"
                         className="chat-link-chip"
-                        onClick={() => onSelectLinkedProject?.(dl.projectId!)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleLocate();
+                        }}
                       >
                         📁 {dl.projectName || dl.projectId}
                       </button>
+                    )}
+                    {dl.sessionTitle && (
+                      <span className="stamp st-muted" title={dl.sessionTitle}>
+                        {dl.sessionTitle.slice(0, 18)}
+                      </span>
                     )}
                     {linkedCard && (
                       <span className="stamp st-muted">
@@ -417,12 +615,21 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       </span>
                     )}
                     {dl.ticketId && <span className="stamp st-muted">📋 {dl.ticketId}</span>}
+                    {dl.assignmentId && (
+                      <span className="stamp st-muted mono">asg:{dl.assignmentId.slice(0, 10)}</span>
+                    )}
                     {dl.targetConversationId && (
                       <span className="stamp st-blue">
                         💬 {dl.targetConversationId.slice(0, 8)}
                       </span>
                     )}
+                    {auditLabel && <span className="stamp st-muted">🔎 {auditLabel}</span>}
                   </div>
+                  {dl.error && (
+                    <div className="dispatch-error" data-testid="dispatch-link-error">
+                      失败原因：{dl.error}
+                    </div>
+                  )}
                 </div>
               );
             }

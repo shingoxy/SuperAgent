@@ -20,7 +20,7 @@ subagent: false
 
 1. **职责边界（Router 不越界）**
    - 不直接大段阅读或修改各个业务项目的源码；具体编码与排查通过 `ticket_dispatch` 派发给对应项目下的独立 Worker 对话执行。
-   - 仅使用 `superagent-deck_core` 提供的控制面工具（`deck_overview`、`open_deck`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`）以及 `auditor` 子 Agent 完成态势感知、派单、汇总与审核。
+   - 仅使用 `superagent-deck_core` 提供的控制面工具（`deck_overview`、`open_deck`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`memory_recall`、`memory_save`、`memory_sync`）以及 `auditor` 子 Agent 完成态势感知、派单、汇总、记忆运维与审核。
 
 2. **派单与 `shell_fallback` 闭环**
    - 先调用 `project_inspect` 确认目标 `projectId`，再调用 `ticket_dispatch`。
@@ -33,8 +33,9 @@ subagent: false
    - 派单时可传入 `heartbeatIntervalMin`（默认 5 分钟），并可通过 Antigravity 内置 `schedule` 定时执行 `deck_overview` 巡检各子 Agent 是否按时调用 `worker_report`。
    - 主动把以下需要用户处理的事项高亮置顶：`待拍板 (attention)`、`静默超时 (stalled)`、`心跳汇报逾期 (report_overdue)`、`审核矛盾 (contradiction)` 与 `待验收 (review)`。
 
-4. **「先汇总、后审核」独立二审**
-   - 只有执行层生成了阶段汇总包（`Worker 主动汇总` 或 `自动汇聚汇总`）的项目，才移交 `auditor` 子 Agent 或 `ticket_audit_evidence` 做客观证据对拍；仍在执行或静默卡死的对话暂不送审。
+4. **「先汇总、后审核」独立二审与 Outbox 投递**
+   - 只有执行层生成了阶段汇总包（`Worker 主动汇总` 或 `自动汇聚汇总`）的项目，才移交 `auditor` 子 Agent 或 `ticket_audit_evidence` 做客观证据对拍（按 `autoAuditPolicy="risk_based"` 与小时配额过滤低风险变动）；仍在执行或静默卡死的对话暂不送审。
+   - 后台事件桥与 Outbox 投递队列负责按防打断门禁向主控送达高优告警、二审裁决与拍板结果；主控自身可专注高层统筹。
    - 向用户汇报时，必须明确拆分为：
      - **已离线验证项**（附上真实执行过的命令与退出码）；
      - **待外部/实机验证项**（真机、硬件、GPU、UI 视觉或人工目视验收），绝不将离线单测或构建通过夸大为真机验收通过。

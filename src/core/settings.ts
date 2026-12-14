@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
+  DeckThemeMode,
   DeckUserSettings,
   MemoryConsentStatus,
   ResolvedPaths,
@@ -17,6 +18,8 @@ export const DEFAULT_ROLE_MODELS: RoleModelSettings = {
 
 export const DEFAULT_AUTO_AUDIT_POLICY: AutoAuditPolicy = 'risk_based';
 export const DEFAULT_MAX_AUTO_AUDITS_PER_HOUR = 8;
+export const DEFAULT_MAX_AUTO_REVISE_ROUNDS = 2;
+export const DEFAULT_THEME_MODE: DeckThemeMode = 'system';
 
 interface PersistedSettingsFile {
   memoryConsent?: MemoryConsentStatus;
@@ -28,6 +31,8 @@ interface PersistedSettingsFile {
   maxAutoAuditsPerHour?: number;
   watcherEnabled?: boolean;
   auditorCleanupPolicy?: AuditorCleanupPolicy;
+  maxAutoReviseRounds?: number;
+  themeMode?: DeckThemeMode;
   models?: Partial<RoleModelSettings>;
 }
 
@@ -41,6 +46,8 @@ export interface SaveDeckSettingsPatch {
   readonly maxAutoAuditsPerHour?: number;
   readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
+  readonly maxAutoReviseRounds?: number;
+  readonly themeMode?: DeckThemeMode;
   readonly models?: Partial<RoleModelSettings>;
 }
 
@@ -56,6 +63,10 @@ function normalizeCleanupPolicy(raw: unknown): AuditorCleanupPolicy {
   return raw === 'archive_only' || raw === 'off' ? raw : 'archive_then_delete';
 }
 
+function normalizeThemeMode(raw: unknown): DeckThemeMode {
+  return raw === 'ice' || raw === 'space' || raw === 'aurora' ? raw : DEFAULT_THEME_MODE;
+}
+
 function normalizeAutoAuditPolicy(rawPolicy: unknown, legacyAutoLlmAudit: unknown): AutoAuditPolicy {
   if (rawPolicy === 'risk_based' || rawPolicy === 'off' || rawPolicy === 'all_code_changes') {
     return rawPolicy;
@@ -68,6 +79,13 @@ function normalizeMaxAutoAudits(raw: unknown): number {
     return DEFAULT_MAX_AUTO_AUDITS_PER_HOUR;
   }
   return Math.max(1, Math.min(100, Math.round(raw)));
+}
+
+function normalizeMaxAutoReviseRounds(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_MAX_AUTO_REVISE_ROUNDS;
+  }
+  return Math.max(1, Math.min(5, Math.round(raw)));
 }
 
 function computeActiveDbPath(defaultDbPath: string, storageDir: string | null): string {
@@ -111,6 +129,8 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
   const maxAutoAuditsPerHour = normalizeMaxAutoAudits(raw.maxAutoAuditsPerHour);
   const watcherEnabled = raw.watcherEnabled === false ? false : true;
   const auditorCleanupPolicy = normalizeCleanupPolicy(raw.auditorCleanupPolicy);
+  const maxAutoReviseRounds = normalizeMaxAutoReviseRounds(raw.maxAutoReviseRounds);
+  const themeMode = normalizeThemeMode(raw.themeMode);
   const models: RoleModelSettings = {
     superagent: normalizeModelId(raw.models?.superagent, DEFAULT_ROLE_MODELS.superagent),
     worker: normalizeModelId(raw.models?.worker, DEFAULT_ROLE_MODELS.worker),
@@ -129,6 +149,8 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     maxAutoAuditsPerHour,
     watcherEnabled,
     auditorCleanupPolicy,
+    maxAutoReviseRounds,
+    themeMode,
     models,
   };
 }
@@ -201,6 +223,14 @@ export function saveDeckSettings(
     patch.auditorCleanupPolicy !== undefined
       ? normalizeCleanupPolicy(patch.auditorCleanupPolicy)
       : normalizeCleanupPolicy(current.auditorCleanupPolicy);
+  const nextMaxAutoReviseRounds =
+    patch.maxAutoReviseRounds !== undefined
+      ? normalizeMaxAutoReviseRounds(patch.maxAutoReviseRounds)
+      : normalizeMaxAutoReviseRounds(current.maxAutoReviseRounds);
+  const nextThemeMode =
+    patch.themeMode !== undefined
+      ? normalizeThemeMode(patch.themeMode)
+      : normalizeThemeMode(current.themeMode);
 
   const toPersist: PersistedSettingsFile = {
     memoryConsent: nextConsent,
@@ -212,6 +242,8 @@ export function saveDeckSettings(
     maxAutoAuditsPerHour: nextMaxAutoAudits,
     watcherEnabled: nextWatcherEnabled,
     auditorCleanupPolicy: nextCleanupPolicy,
+    maxAutoReviseRounds: nextMaxAutoReviseRounds,
+    themeMode: nextThemeMode,
     models: nextModels,
   };
 
@@ -230,6 +262,8 @@ export function saveDeckSettings(
     maxAutoAuditsPerHour: nextMaxAutoAudits,
     watcherEnabled: nextWatcherEnabled,
     auditorCleanupPolicy: nextCleanupPolicy,
+    maxAutoReviseRounds: nextMaxAutoReviseRounds,
+    themeMode: nextThemeMode,
     models: nextModels,
   };
 }

@@ -3683,8 +3683,694 @@ describe('SuperAgent MCP Server', () => {
       ).route;
       expect(ambRoute.confidence).toBe('ambiguous');
       expect(ambRoute.safeIdleConversationId).toBeNull();
+
+      // 4) ensureTicketForConversation 拒绝为 summaries 与 brain 均不存在的伪造会话 ID 建单
+      const badReport = await client.callTool({
+        name: 'worker_report',
+        arguments: {
+          conversationId: '00000000-fake-4444-8888-doesnotexist',
+          kind: 'progress',
+          summary: '伪造 ID 不应入库',
+        },
+      });
+      expect(badReport.isError).toBe(true);
+      const badAsk = await client.callTool({
+        name: 'worker_ask_attention',
+        arguments: {
+          conversationId: '00000000-fake-4444-8888-doesnotexist',
+          question: '伪造 ID 不应建单',
+        },
+      });
+      expect(badAsk.isError).toBe(true);
     } finally {
       await client.close();
+      await srv.close();
+    }
+  });
+
+  it('unifies manual deep_audit scheduling with auto audit state, rejects multi-session guesses, and persists themeMode', async () => {
+    const fx = createTestFixtureEnv();
+    const nowIso = new Date().toISOString();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const stmt = sumDb.prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, 5, ?, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', 'CASCADE_RUN_STATUS_IDLE', 'antigravity', 'proj-1', 'Worker', '', 0, 0, 0, ?, 0, '')`,
+      );
+      stmt.run('conv-man-a', '候选 A', '修改 A', nowIso, nowIso);
+      stmt.run('conv-man-b', '候选 B', '修改 B', nowIso, nowIso);
+    } finally {
+      sumDb.close();
+    }
+
+    const createCalls: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
+        createCalls.push(body);
+        return new Response(
+          JSON.stringify({ conversation: { id: `conv-aud-manual-${createCalls.length}` } }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41996',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-p3-1-deep',
+      },
+      fetchImpl,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-p3-1-deep', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(st), client.connect(ct)]);
+
+    try {
+      // 1) 未传 conversationId 且项目有多个候选会话时拒绝猜第一个，要求明确指定
+      const multiErr = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'deep_audit', projectId: 'proj-1' },
+      });
+      expect(multiErr.isError).toBe(true);
+
+      // 2) 明确指定 conv-man-b + ticketId：走统一深审引擎，写 deep_status='running' 并绑定 auditor_conversation_id
+      const tkt = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '人工深审目标 B',
+        goal: '验证 B 会话',
+        stage: 'person/review',
+      });
+      const triggerOk = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: {
+          action: 'deep_audit',
+          projectId: 'proj-1',
+          ticketId: tkt.id,
+          conversationId: 'conv-man-b',
+          note: '请重点检查 B 改动',
+        },
+      });
+      expect(triggerOk.isError).not.toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(createCalls).toHaveLength(1);
+      const auditsB = srv.store.listAuditsByConversation('conv-man-b', 5);
+      expect(auditsB[0]?.ticketId).toBe(tkt.id);
+      expect(auditsB[0]?.deepStatus).toBe('running');
+      expect(auditsB[0]?.auditorConversationId).toBe('conv-aud-manual-1');
+
+      // 3) 已有 running 深审时并发/再次触发幂等拒绝，不重复拉起第二份审计会话
+      const dupErr = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: {
+          action: 'deep_audit',
+          projectId: 'proj-1',
+          ticketId: tkt.id,
+          conversationId: 'conv-man-b',
+        },
+      });
+      expect(dupErr.isError).toBe(true);
+      expect(createCalls).toHaveLength(1);
+
+      // 4) themeMode 持久化
+      const themeRes = await client.callTool({
+        name: 'ui_settings_control',
+        arguments: { action: 'update', themeMode: 'aurora' },
+      });
+      expect(
+        (themeRes.structuredContent as { settings: { themeMode?: string } }).settings.themeMode,
+      ).toBe('aurora');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('enriches dispatch receipts without guessing and supports ui_send_message dedupeKey + enqueueOnBusy', async () => {
+    const fx = createTestFixtureEnv();
+    const nowIso = new Date().toISOString();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const stmt = sumDb.prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, 5, ?, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', ?, 'antigravity', ?, 'Agent', '', 0, ?, 0, ?, 0, '')`,
+      );
+      stmt.run('conv-master-p32', 'SuperAgent 主控', '', nowIso, 'CASCADE_RUN_STATUS_RUNNING', 'outside-of-project', 1, nowIso);
+      stmt.run('conv-worker-p32', 'Demo 修复 Worker 会话', '', nowIso, 'CASCADE_RUN_STATUS_IDLE', 'proj-1', 0, nowIso);
+    } finally {
+      sumDb.close();
+    }
+
+    const sendCalls: Array<{ conversationId: string; text: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/product.v1.ConversationService/GetConversation')) {
+        const cid = String(body.conversationId ?? '');
+        return new Response(
+          JSON.stringify({
+            conversation: {
+              id: cid,
+              status: cid === 'conv-master-p32' ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+        sendCalls.push({
+          conversationId: String(body.cascadeId ?? body.conversationId ?? ''),
+          text: String((body.items as Array<{ text?: string }>)?.[0]?.text ?? ''),
+        });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41997',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-p3-2-send',
+      },
+      fetchImpl,
+    });
+
+    // 为工单 1 造一个明确绑定会话，为工单 2 造多会话歧义以验证不猜测
+    try {
+      const tktSingle = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '可确认回执工单',
+        goal: '验证真实回填',
+        stage: 'person/review',
+      });
+      const asgSingle = srv.store.upsertAssignmentForConversation({
+        ticketId: tktSingle.id,
+        conversationId: 'conv-worker-p32',
+        projectId: 'proj-1',
+        status: 'ended',
+      });
+      srv.store.updateTicketStage(tktSingle.id, 'person/review', asgSingle.id);
+      srv.store.insertAudit({
+        ticketId: tktSingle.id,
+        conversationId: 'conv-worker-p32',
+        auditTier: 'deep_ai',
+        deepStatus: 'completed',
+        verdict: 'pass_offline',
+        recommendation: 'approve',
+        evidence: {
+          conversationId: 'conv-worker-p32',
+          fileExists: true,
+          totalSteps: 5,
+          lastStepIndex: 5,
+          modifiedFiles: [],
+          commands: [],
+          errors: [],
+          truncatedStepsCount: 0,
+          claimRisks: [],
+          suggestedVerdict: 'pass_offline',
+          lastAssistantReply: '已通过',
+          lastUserInput: '',
+        },
+        notes: '[独立二审通过]',
+      });
+
+      const tktAmb = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '多会话无主绑定工单',
+        goal: '验证不猜测',
+        stage: 'working/active',
+      });
+      srv.store.upsertAssignmentForConversation({
+        ticketId: tktAmb.id,
+        conversationId: 'conv-amb-1',
+        projectId: 'proj-1',
+        status: 'running',
+      });
+      srv.store.upsertAssignmentForConversation({
+        ticketId: tktAmb.id,
+        conversationId: 'conv-amb-2',
+        projectId: 'proj-1',
+        status: 'running',
+      });
+
+      const masterBrainDir = path.join(fx.brainDir, 'conv-master-p32', '.system_generated', 'logs');
+      fs.mkdirSync(masterBrainDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(masterBrainDir, 'transcript.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: nowIso,
+            content: '<USER_REQUEST>\n派发任务\n</USER_REQUEST>',
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: nowIso,
+            tool_calls: [
+              { name: 'ticket_dispatch', args: { projectId: '"proj-1"', title: '"可确认回执工单"' } },
+              { name: 'ticket_dispatch', args: { projectId: '"proj-1"', title: '"多会话无主绑定工单"' } },
+            ],
+          },
+          {
+            step_index: 2,
+            source: 'SYSTEM',
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: nowIso,
+            content: JSON.stringify({
+              mode: 'direct_rpc',
+              ticketId: tktSingle.id,
+              conversationId: 'conv-worker-p32',
+            }),
+          },
+          {
+            step_index: 3,
+            source: 'SYSTEM',
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: nowIso,
+            content: JSON.stringify({
+              mode: 'shell_fallback',
+              ticketId: tktAmb.id,
+            }),
+          },
+          {
+            step_index: 4,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: nowIso,
+            content: '已处理两次派发。',
+          },
+        ]
+          .map((s) => JSON.stringify(s))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'test-p3-2-backend', version: '1.0.0' }, {});
+      await Promise.all([srv.mcpServer.connect(st), client.connect(ct)]);
+
+      try {
+      // 1) 回执回填：唯一归属补齐 assignmentId/sessionTitle/auditStatus；多候选绝不猜测
+      const threadRes = await client.callTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { conversationId: 'conv-master-p32' },
+      });
+      const threadSc = threadRes.structuredContent as {
+        dispatchLinks: Array<{
+          ticketId: string | null;
+          assignmentId?: string | null;
+          sessionTitle?: string | null;
+          auditStatus?: string | null;
+          targetConversationId: string | null;
+          dispatchKind?: string | null;
+        }>;
+      };
+      expect(threadSc.dispatchLinks).toHaveLength(2);
+      expect(threadSc.dispatchLinks[0]).toMatchObject({
+        ticketId: tktSingle.id,
+        assignmentId: asgSingle.id,
+        sessionTitle: 'Demo 修复 Worker 会话',
+        auditStatus: 'pass_offline',
+        dispatchKind: 'new',
+      });
+      expect(threadSc.dispatchLinks[1]).toMatchObject({
+        ticketId: tktAmb.id,
+        targetConversationId: null,
+        dispatchKind: 'queued',
+      });
+      expect(threadSc.dispatchLinks[1]?.assignmentId).toBeUndefined();
+
+      // 2) 非 auditor 角色禁止把 targetConversationId 当收件方混用
+      const mixErr = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          message: '误传参数',
+          targetConversationId: 'conv-worker-p32',
+        },
+      });
+      expect(mixErr.isError).toBe(true);
+
+      // 3) 主控忙碌 + enqueueOnBusy=true -> 真实入队 Outbox，不重复发送，相同 dedupeKey 幂等
+      const busyQueued = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: 'conv-master-p32',
+          role: 'superagent',
+          message: '直聊同步：已补充复测用例',
+          dedupeKey: 'return-sync-demo-1',
+          enqueueOnBusy: true,
+        },
+      });
+      const busySc = busyQueued.structuredContent as {
+        mode: string;
+        delivered: boolean;
+        queued?: boolean;
+        deliveryId?: string;
+        deduplicated?: boolean;
+      };
+      expect(busySc.mode).toBe('busy');
+      expect(busySc.delivered).toBe(false);
+      expect(busySc.queued).toBe(true);
+      expect(busySc.deliveryId).toBeTruthy();
+
+      const outboxRow = srv.store.getBridgeDeliveryByDedupeKey('return-sync-demo-1');
+      expect(outboxRow?.direction).toBe('to_commander');
+      expect(outboxRow?.triggerType).toBe('direct_chat_sync');
+      expect(outboxRow?.status).toBe('pending');
+
+      const busyDup = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: 'conv-master-p32',
+          role: 'superagent',
+          message: '直聊同步：已补充复测用例',
+          dedupeKey: 'return-sync-demo-1',
+          enqueueOnBusy: true,
+        },
+      });
+      expect(
+        (busyDup.structuredContent as { deduplicated?: boolean; queued?: boolean; delivered: boolean }),
+      ).toMatchObject({
+        delivered: false,
+        queued: true,
+        deduplicated: true,
+      });
+
+      // 4) 空闲 Worker 直聊发送一次 + 同 dedupeKey 幂等不二次 SendUserCascadeMessage
+      const directOk = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: 'conv-worker-p32',
+          projectId: 'proj-1',
+          message: '请继续补充边缘用例',
+          dedupeKey: 'direct-send-1',
+        },
+      });
+      expect(
+        (directOk.structuredContent as { delivered: boolean; mode: string }),
+      ).toMatchObject({
+        mode: 'sent_existing',
+        delivered: true,
+      });
+      expect(sendCalls).toHaveLength(1);
+
+      const directDup = await client.callTool({
+        name: 'ui_send_message',
+        arguments: {
+          conversationId: 'conv-worker-p32',
+          projectId: 'proj-1',
+          message: '请继续补充边缘用例',
+          dedupeKey: 'direct-send-1',
+        },
+      });
+      expect(
+        (directDup.structuredContent as { delivered: boolean; deduplicated?: boolean }),
+      ).toMatchObject({
+        delivered: true,
+        deduplicated: true,
+      });
+      expect(sendCalls).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('routes deep_ai revise back to original worker with bounded rounds, escalates on cap/invalid target, and keeps non-revise out of loop', async () => {
+    const fx = createTestFixtureEnv();
+    const nowIso = new Date().toISOString();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const stmt = sumDb.prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, last_user_input_step_index, group_id)
+         VALUES (?, ?, ?, 6, ?, '["file:///d%3A/Projects/DemoGroup/DemoProject"]', 'CASCADE_RUN_STATUS_IDLE', 'antigravity', ?, 'Worker', '', 0, 0, 0, ?, 0, '')`,
+      );
+      stmt.run('conv-master-rev', 'SuperAgent Master', '', nowIso, 'outside-of-project', nowIso);
+      stmt.run('conv-w-rev-ok', 'Demo 整改测试会话', '已尝试修复', nowIso, 'proj-1', nowIso);
+    } finally {
+      sumDb.close();
+    }
+
+    const txDir = path.join(fx.brainDir, 'conv-w-rev-ok', '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<USER_REQUEST>\n实现校验逻辑\n</USER_REQUEST>',
+      }) + '\n',
+      'utf8',
+    );
+
+    const deliveredMsgs: Array<{ conversationId: string; text: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/product.v1.ConversationService/GetConversation')) {
+        return new Response(
+          JSON.stringify({
+            conversation: { id: body.conversationId, status: 'CASCADE_RUN_STATUS_IDLE' },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+        deliveredMsgs.push({
+          conversationId: String(body.cascadeId ?? body.conversationId ?? ''),
+          text: String((body.items as Array<{ text?: string }>)?.[0]?.text ?? ''),
+        });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const serverOpts = {
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41998',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-p3-3-rev',
+      },
+      fetchImpl,
+    };
+
+    let srv = createSuperAgentServer(serverOpts);
+    try {
+      const tkt = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '验证 P3-3 退回整改闭环',
+        goal: '实现并测试校验',
+        stage: 'person/review',
+      });
+      srv.store.upsertAssignmentForConversation({
+        ticketId: tkt.id,
+        conversationId: 'conv-w-rev-ok',
+        projectId: 'proj-1',
+        status: 'ended',
+      });
+
+      const [ct1, st1] = InMemoryTransport.createLinkedPair();
+      const c1 = new Client({ name: 'test-p3-3-a', version: '1.0.0' }, {});
+      await Promise.all([srv.mcpServer.connect(st1), c1.connect(ct1)]);
+
+      // 设置 maxAutoReviseRounds=1 + masterConversationId
+      const setRes = await c1.callTool({
+        name: 'ui_settings_control',
+        arguments: {
+          action: 'update',
+          masterConversationId: 'conv-master-rev',
+          maxAutoReviseRounds: 1,
+        },
+      });
+      expect(
+        (setRes.structuredContent as { settings: { maxAutoReviseRounds?: number } }).settings
+          .maxAutoReviseRounds,
+      ).toBe(1);
+
+      // 1) 非 deep_ai(manual_rule) 不触发 audit_revise
+      const manualRule = await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ticketId: tkt.id,
+          conversationId: 'conv-w-rev-ok',
+          notes: '规则检查',
+        },
+      });
+      expect((manualRule.structuredContent as { reviseDelivery?: unknown }).reviseDelivery).toBeUndefined();
+
+      // 2) deep_ai + recommendation='revise' (第 1/1 轮) -> 自动投递结构化 findings 给原 Worker，且可从 live-state/detail 查到 reviseStatus
+      const rev1 = await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ticketId: tkt.id,
+          conversationId: 'conv-w-rev-ok',
+          verdict: 'incomplete',
+          recommendation: 'revise',
+          requirementSummary: '缺少边界单测',
+          findings: [
+            {
+              severity: 'high',
+              title: '未覆盖空字符串校验',
+              filePath: 'src/validator.ts',
+              evidence: 'vitest 输出未见空串测试',
+              recommendation: '补充 empty string 用例后重新跑 test',
+            },
+          ],
+          notes: '请补单测后再审',
+        },
+      });
+      const rev1Sc = rev1.structuredContent as {
+        audit: { id: string };
+        reviseDelivery?: { deliveryId: string; status: string; delivered: boolean; round: number; maxRounds: number };
+      };
+      expect(rev1Sc.reviseDelivery).toMatchObject({
+        status: 'sent',
+        delivered: true,
+        round: 1,
+        maxRounds: 1,
+      });
+      const workerReviseMsg = deliveredMsgs.find((m) => m.conversationId === 'conv-w-rev-ok');
+      expect(workerReviseMsg?.text).toContain('第 1/1 轮');
+      expect(workerReviseMsg?.text).toContain('未覆盖空字符串校验');
+      expect(workerReviseMsg?.text).toContain('src/validator.ts');
+
+      const liveRes = await c1.callTool({ name: 'ui_get_live_state', arguments: {} });
+      const liveCard = (
+        liveRes.structuredContent as {
+          projects: Array<{ project: { id: string }; reviseStatus?: { status: string; round: number } }>;
+        }
+      ).projects.find((p) => p.project.id === 'proj-1');
+      expect(liveCard?.reviseStatus).toMatchObject({ status: 'sent', round: 1 });
+
+      const detRes = await c1.callTool({
+        name: 'ui_get_ticket_detail',
+        arguments: { ticketId: tkt.id, conversationId: 'conv-w-rev-ok' },
+      });
+      expect(
+        (detRes.structuredContent as { reviseStatus?: { status: string; round: number } }).reviseStatus,
+      ).toMatchObject({ status: 'sent', round: 1 });
+
+      // 对同一条 audit_revise 执行 ui_bridge_control(retry) 不应增加轮次计数
+      await c1.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'retry', deliveryId: rev1Sc.reviseDelivery!.deliveryId },
+      });
+
+      await c1.close();
+      await srv.close();
+
+      // 3) 重启恢复后第 2 次仍给 revise -> 超过 maxAutoReviseRounds=1，停止自动退回并升级为 person/attention
+      srv = createSuperAgentServer(serverOpts);
+      const [ct2, st2] = InMemoryTransport.createLinkedPair();
+      const c2 = new Client({ name: 'test-p3-3-b', version: '1.0.0' }, {});
+      await Promise.all([srv.mcpServer.connect(st2), c2.connect(ct2)]);
+
+      const rev2 = await c2.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ticketId: tkt.id,
+          conversationId: 'conv-w-rev-ok',
+          verdict: 'contradiction',
+          recommendation: 'revise',
+          requirementSummary: '依然失败',
+          notes: '第 2 次仍未通过',
+        },
+      });
+      const rev2Sc = rev2.structuredContent as {
+        reviseDelivery?: unknown;
+        reviseEscalation?: { escalated: boolean; reason: string; round: number; maxRounds: number };
+      };
+      expect(rev2Sc.reviseDelivery).toBeUndefined();
+      expect(rev2Sc.reviseEscalation).toMatchObject({
+        escalated: true,
+        reason: 'max_revise_rounds_reached',
+        round: 1,
+        maxRounds: 1,
+      });
+      expect(srv.store.getTicket(tkt.id)?.stage).toBe('person/attention');
+
+      // 4) 原会话不存在或失效时直接升级 attention 且不写 Outbox
+      const badRev = await c2.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: '00000000-missing-worker-9999',
+          verdict: 'incomplete',
+          recommendation: 'revise',
+          notes: '目标会话已失效',
+        },
+      });
+      expect(
+        (badRev.structuredContent as { reviseEscalation?: { escalated: boolean; reason: string } })
+          .reviseEscalation,
+      ).toMatchObject({
+        escalated: true,
+        reason: 'target_conversation_invalid',
+      });
+
+      // 5) recommendation='approve' 或 'needs_human' 不入 audit_revise，且保持 person/review 待人工放行
+      const tktApp = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '放行保留人工确认工单',
+        goal: 'approve 不跳过人工确认',
+        stage: 'person/review',
+      });
+      const appRes = await c2.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ticketId: tktApp.id,
+          conversationId: 'conv-w-rev-ok',
+          verdict: 'pass_offline',
+          recommendation: 'approve',
+          requirementSummary: '全部通过',
+          notes: '建议放行',
+        },
+      });
+      expect((appRes.structuredContent as { reviseDelivery?: unknown }).reviseDelivery).toBeUndefined();
+      expect(srv.store.getTicket(tktApp.id)?.stage).toBe('person/review');
+
+      await c2.close();
+    } finally {
       await srv.close();
     }
   });

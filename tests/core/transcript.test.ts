@@ -563,4 +563,172 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(handoff).toContain('帮我看下 AlphaApp 最近怎么样');
     expect(handoff).toContain('AlphaApp 结论');
   });
+
+  it('does not trigger L1 contradiction when only doc_or_asset files are written after the last passing command', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-14T01:00:00Z',
+        content: '<USER_REQUEST>\n实现并总结结果\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T01:00:05Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"src/core/calc.ts"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T01:00:10Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"pnpm test"' } }],
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-14T01:00:15Z',
+        content: 'Command exited with code 0.\nAll passed.',
+      },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T01:00:20Z',
+        tool_calls: [{ name: 'write_file', args: { Path: '"docs/RESULT.md"' } }],
+        content: '已修复并全部通过验证！',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const ev = extractAuditEvidence('conv-trailing-doc', file);
+    expect(ev.modifiedFiles).toEqual(['src/core/calc.ts', 'docs/RESULT.md']);
+    expect(ev.claimRisks).not.toContain('最后一次修改文件后未再执行验证命令，请重新运行构建或测试确认最终修改');
+    expect(ev.suggestedVerdict).toBe('pass_offline');
+  });
+
+  it('extracts structured dispatchKind, assignmentId, and failure errors from nested ticket_dispatch outputs', () => {
+    const file = makeTempFile();
+    const steps = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:00Z',
+        content: '<USER_REQUEST>\n同时派发两个任务和一个失败尝试\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:02Z',
+        content: '正在派发两个项目与复用会话…',
+        tool_calls: [
+          {
+            name: 'ticket_dispatch',
+            args: { projectId: '"proj-1"', title: '"新开任务"' },
+          },
+          {
+            name: 'ticket_dispatch',
+            args: {
+              projectId: '"proj-2"',
+              title: '"复用空闲会话"',
+              targetConversationId: '"conv-reuse-2"',
+            },
+          },
+          {
+            name: 'ticket_dispatch',
+            args: { projectId: '"proj-3"', title: '"失败派发"' },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:04Z',
+        content: JSON.stringify({
+          mode: 'direct_rpc',
+          ticket: { id: 'tkt_new_1', title: '新开任务' },
+          assignment: { id: 'asg_new_1', conversationId: 'conv-new-1' },
+          project: { id: 'proj-1', name: 'Alpha' },
+          conversationId: 'conv-new-1',
+          deliveredToConversation: true,
+        }),
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:05Z',
+        content: JSON.stringify({
+          mode: 'direct_rpc',
+          ticket: { id: 'tkt_reuse_2', title: '复用空闲会话' },
+          assignment: { id: 'asg_reuse_2', conversationId: 'conv-reuse-2' },
+          project: { id: 'proj-2', name: 'Beta' },
+          conversationId: 'conv-reuse-2',
+          deliveredToConversation: true,
+        }),
+      },
+      {
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:06Z',
+        content: 'ticket_dispatch 失败: 目标会话正在执行中',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-14T02:00:08Z',
+        content: '已完成前两项派发，第三项已回报失败。',
+      },
+    ];
+    fs.writeFileSync(file, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const res = readConversationThreadMessages(file, {
+      resolveProjectName: (id) => ({ 'proj-1': 'Alpha', 'proj-2': 'Beta', 'proj-3': 'Gamma' }[id] ?? null),
+    });
+    expect(res.dispatchLinks).toHaveLength(3);
+    expect(res.dispatchLinks[0]).toMatchObject({
+      ticketId: 'tkt_new_1',
+      assignmentId: 'asg_new_1',
+      projectId: 'proj-1',
+      projectName: 'Alpha',
+      targetConversationId: 'conv-new-1',
+      dispatchKind: 'new',
+    });
+    expect(res.dispatchLinks[1]).toMatchObject({
+      ticketId: 'tkt_reuse_2',
+      assignmentId: 'asg_reuse_2',
+      projectId: 'proj-2',
+      projectName: 'Beta',
+      targetConversationId: 'conv-reuse-2',
+      dispatchKind: 'reuse',
+    });
+    expect(res.dispatchLinks[2]).toMatchObject({
+      projectId: 'proj-3',
+      projectName: 'Gamma',
+      dispatchKind: 'failed',
+      targetConversationId: null,
+    });
+    expect(res.dispatchLinks[2]?.error).toContain('目标会话正在执行中');
+  });
 });

@@ -71,26 +71,26 @@
 │  ├── agents/superagent.md   (mainAgent: true — 唯一总控指挥官对话入口)     │
 │  ├── agents/auditor.md      (subagent: true  — 只读独立证据审核员)         │
 │  ├── skills/superagent/SKILL.md (工作流规范、/superagent 快捷指令)         │
-│  └── MCP App UI: ui://superagent-deck/deck.html (单文件 HTML < 500KB)      │
-│       ├── 左侧栏全屏 (global): 22+ 项目流光全景矩阵 + 待拍板/待验收中心       │
-│       ├── 侧边栏分屏 (aux_pane): 紧贴 SuperAgent 右侧，点击卡片联动发指令  │
+│  └── MCP App UI: ui://superagent-deck/deck.html (单文件 HTML，预算<560KB)  │
+│       ├── 左侧栏全屏 (global): 22+ 项目三主题流光矩阵 + 多Scope协同/排障队列│
+│       ├── 侧边栏分屏 (aux_pane): 紧贴 SuperAgent 右侧，联动直连或主控对话  │
 │       └── 对话内嵌卡 (inline): 调用 deck_overview 时在聊天流内嵌紧凑摘要卡  │
 └───────────────────────────────▲───────────────────────▲───────────────────┘
                                 │ postMessage JSON-RPC  │ stdio MCP Tools
                                 │ (app-only 零Token)    │ (model 可见工具)
 ┌───────────────────────────────┴───────────────────────┴───────────────────┐
-│  Layer 2: 控制面与数据层 (dist/mcp-server.mjs)                             │
-│  ├── 持久化账本 (SQLite WAL): ${PLUGIN_DATA}/superagent.db                 │
-│  ├── 只读感知适配器: projects/*.json + conversation_summaries.db +         │
-│  │                  transcript.jsonl 增量字节偏移量解析                     │
-│  ├── 证据抽取引擎: 提取命令、退出码、修改文件、未验声明与截断标记            │
+│  Layer 2: 控制面、事件桥与数据层 (dist/mcp-server.mjs)                     │
+│  ├── 持久化账本 (SQLite WAL v4): ${PLUGIN_DATA}/superagent.db             │
+│  ├── 长期记忆与路由器: project_memories_fts + session_catalog + router.ts │
+│  ├── 内嵌事件桥与 Outbox: watcher.ts (PID+TTL租约) + bridge_deliveries    │
+│  ├── 证据抽取与分级门禁: transcript.ts + audit-risk.ts + bounded revise   │
+│  ├── 运维脱敏日志: ${PLUGIN_DATA}/bridge.log (512KB 自动轮转，fail-open)  │
 │  └── 派单执行器: ConversationService HTTP 客户端（含 shell 降级回退方案）   │
 └───────────────────────────────▲───────────────────────────────────────────┘
-                                │ SQLite WAL 写入事件
+                                │ SQLite WAL 写入事件 & 尾读摘要
 ┌───────────────────────────────┴───────────────────────────────────────────┐
-│  Layer 3: 生命周期采集层 (hooks.json) & 二期后台唤醒层                      │
-│  ├── 第一期: SessionStart + Stop Hook (dist/hook-lifecycle.mjs, <50ms)     │
-│  └── 第二期 [Deferred]: 无头 Sidecar (sidecars/watcher/) + agentapi        │
+│  Layer 3: 轻量生命周期采集层 (hooks.json)                                  │
+│  └── SessionStart + Stop Hook (dist/hook-lifecycle.mjs, <50ms, fail-open) │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -135,111 +135,83 @@ superagent-deck/
 
 ---
 
-## 5. SQLite WAL 数据模型（`superagent.db`）
+## 5. SQLite WAL 数据模型（`superagent.db`，Schema `v4`）
 
-数据库路径优先级：`--data-dir` 参数 > `process.env.PLUGIN_DATA` > `path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'superagent-deck')` 下的 `superagent.db`。
-连接时启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;`。
+数据库路径优先级：`--data-dir` 参数 > `process.env.PLUGIN_DATA` > `settings.json` 指定的自定义存储目录 > `path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'superagent-deck')` 下的 `superagent.db`。
+连接时启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;`。当前实装 **`11` 张基础表 + `1` 张 FTS5 虚表**：
 
-### 5.1 核心表设计
+### 5.1 核心表与扩展表设计
 
-1. **`tickets`（工单主表）**
-   - `id` TEXT PK（如 `tkt_01J...`）
-   - `project_id` TEXT NOT NULL
-   - `project_name` TEXT NOT NULL
-   - `title` TEXT NOT NULL
-   - `goal` TEXT NOT NULL（用户原始要求与验收标准）
+1. **`schema_meta`（元数据与单活租约）**
+   - 存放 `schema_version = '4'`、`watcher_lease`（JSON 租约：`ownerPid`, `instanceId`, `acquiredAtMs`, `expiresAtMs`，默认 TTL `30_000ms`）与 `watcher_policy_json`（持久化守护策略）。
+
+2. **`tickets`（工单主表）**
+   - `id` TEXT PK（如 `tkt_...`）、`project_id`、`project_name`、`title`、`goal`
    - `stage` TEXT NOT NULL（封闭枚举：`person/attention` | `person/review` | `person/blocked` | `working/queued` | `working/active` | `idle` | `completed` | `dropped` | `stopped`）
-   - `priority` INTEGER DEFAULT 0
-   - `pinned` INTEGER DEFAULT 0
-   - `active_assignment_id` TEXT
-   - `created_at` TEXT NOT NULL, `updated_at` TEXT NOT NULL
+   - `priority` INTEGER DEFAULT 0、`pinned` INTEGER DEFAULT 0、`heartbeat_interval_sec` INTEGER DEFAULT 300、`active_assignment_id` TEXT、`created_at`、`updated_at`
 
-2. **`assignments`（派工与对话绑定表）**
-   - `id` TEXT PK
-   - `ticket_id` TEXT NOT NULL REFERENCES `tickets(id)`
-   - `conversation_id` TEXT NOT NULL UNIQUE（关联 Antigravity 对话 ID）
-   - `project_id` TEXT NOT NULL
-   - `status` TEXT NOT NULL（`pending` | `running` | `idle` | `ended` | `failed`）
-   - `started_at` TEXT NOT NULL, `ended_at` TEXT, `last_heartbeat_at` TEXT
+3. **`assignments`（派工与对话绑定表）**
+   - `id` TEXT PK、`ticket_id` REFERENCES `tickets(id)`、`conversation_id` TEXT NOT NULL UNIQUE、`project_id`
+   - `status` TEXT NOT NULL（`pending` | `running` | `idle` | `ended` | `failed`）、`start_step_index` INTEGER（Schema v4 隔离派单起止步数）、`started_at`、`ended_at`、`last_heartbeat_at`
 
-3. **`reports`（结构化进展与完成汇报）**
-   - `id` TEXT PK
-   - `ticket_id` TEXT NOT NULL
-   - `assignment_id` TEXT
-   - `conversation_id` TEXT NOT NULL
-   - `kind` TEXT NOT NULL（`progress` | `waiting` | `ready` | `blocked` | `failed` | `dropped`）
-   - `summary` TEXT NOT NULL
-   - `verified_offline` TEXT（JSON 数组：已离线验证项及命令结果）
-   - `pending_external` TEXT（JSON 数组：仍待真机/硬件/GPU/人工目视验证项）
-   - `source` TEXT NOT NULL（`worker_tool` | `stop_hook` | `audit`）
-   - `created_at` TEXT NOT NULL
+4. **`reports`（结构化进展与完成汇报）**
+   - `id`、`ticket_id`、`assignment_id`、`conversation_id`、`kind`（`progress` | `waiting` | `ready` | `blocked` | `failed` | `dropped`）、`summary`、`progress_pct`、`next_step`、`verified_offline`、`pending_external`、`source`（`worker_tool` | `stop_hook` | `audit`）、`created_at`
 
-4. **`attentions`（待人工拍板队列）**
-   - `id` TEXT PK
-   - `ticket_id` TEXT NOT NULL
-   - `conversation_id` TEXT NOT NULL
-   - `question` TEXT NOT NULL（一次只问一个具体问题）
-   - `options_json` TEXT（可选建议选项列表）
-   - `status` TEXT NOT NULL（`pending` | `resolved` | `dismissed`）
-   - `resolution` TEXT
-   - `created_at` TEXT NOT NULL, `resolved_at` TEXT
+5. **`attentions`（待人工拍板队列）**
+   - `id`、`ticket_id`、`conversation_id`、`question`、`options_json`、`status`（`pending` | `resolved` | `dismissed`）、`resolution`、`created_at`、`resolved_at`
 
-5. **`audits`（独立证据二审记录）**
-   - `id` TEXT PK
-   - `ticket_id` TEXT
-   - `conversation_id` TEXT NOT NULL
-   - `verdict` TEXT NOT NULL（`pass_offline` | `pass_with_pending` | `incomplete` | `contradiction` | `failed`）
-   - `evidence_json` TEXT NOT NULL（抽取出的命令列表、退出码、修改文件、截断/未执行提示）
-   - `notes` TEXT NOT NULL
-   - `audited_at` TEXT NOT NULL
+6. **`audits`（独立证据二审记录，Schema v4 结构化扩展）**
+   - `id`、`ticket_id`、`conversation_id`、`verdict`（`pass_offline` | `pass_with_pending` | `incomplete` | `contradiction` | `failed`）、`evidence_json`、`notes`、`audited_at`
+   - 结构化列（替代字符串硬匹配）：`audit_tier`（`l1` | `deep_ai`）、`deep_status`（`none` | `queued` | `running` | `completed` | `failed`）、`recommendation`（`approve` | `revise` | `block`）、`requirement_summary`、`auditor_conversation_id`、`risk_level`（`none` | `low` | `medium` | `high`）、`risk_score`、`risk_reasons_json`、`findings_json`
 
-6. **`activity_events`（轻量生命周期事件流）**
-   - `id` INTEGER PK AUTOINCREMENT
-   - `conversation_id` TEXT NOT NULL
-   - `project_id` TEXT
-   - `event_type` TEXT NOT NULL（`session_start` | `stop` | `dispatch` | `report` | `attention` | `audit`）
-   - `payload_json` TEXT NOT NULL
-   - `created_at` TEXT NOT NULL
+7. **`activity_events`（轻量生命周期与异常事件流）**
+   - `id` AUTOINCREMENT、`conversation_id`、`project_id`、`event_type`（含 `session_start` | `stop` | `dispatch` | `report` | `attention` | `audit` | `revise` | `bridge` 等）、`payload_json`、`created_at`
 
-7. **`transcript_cursors`（增量读取字节游标缓存）**
-   - `conversation_id` TEXT PK
-   - `byte_offset` INTEGER NOT NULL DEFAULT 0
-   - `file_size` INTEGER NOT NULL DEFAULT 0
-   - `mtime_ms` INTEGER NOT NULL DEFAULT 0
-   - `last_step_index` INTEGER NOT NULL DEFAULT -1
-   - `last_tool_name` TEXT
-   - `last_tool_summary` TEXT
-   - `last_step_at` TEXT
-   - `snapshot_json` TEXT（缓存的最新实时动作摘要）
+8. **`transcript_cursors`（增量读取字节游标缓存）**
+   - `conversation_id` PK、`byte_offset`、`file_size`、`mtime_ms`、`last_step_index`、`last_tool_name`、`last_tool_summary`、`last_step_at`、`snapshot_json`
+
+9. **`project_memories` & `project_memories_fts`（长期工程记忆与 FTS5 全文检索）**
+   - 储存项目 `kind` / `fact_key`（支持按 `factKey` 自动取代旧版本）、`verification_tier`（`user_stated` | `verified_offline` | `verified_real_device` | `inferred`）、`status`、`source_type`、`supersedes_id`；`project_memories_fts` 使用 `unicode61 remove_diacritics 2` 并在代码层支持中文 2-gram 自动回退匹配。
+
+10. **`session_catalog`（全机项目历史会话目录缓存）**
+    - 记录 `conversation_id`、`project_id`、`project_name`、`title`、`preview`、`status`、`step_count`、`last_modified_time`、`last_modified_ms`、`not_fully_idle`、`topics_json`、`indexed_at`。
+
+11. **`bridge_deliveries`（后台事件桥防丢 Outbox 队列）**
+    - `id`、`dedupe_key` UNIQUE、`direction`（`to_commander` | `to_worker` | `to_auditor`）、`target_conversation_id`、`source_ticket_id`、`source_conversation_id`、`trigger_type`（含 `worker_attention`、`attention_resolved`、`worker_stalled`、`audit_high_risk`、`audit_revise`、`direct_chat_sync` 等）、`payload_text`、`payload_preview`、`status`（`pending` | `sent` | `skipped` | `suppressed` | `failed`）、`attempt_count`、`next_retry_at`、`last_error`、`created_at`、`sent_at`
 
 ---
 
-## 6. MCP 工具面契约设计
+## 6. MCP 工具面契约设计（1 UI 资源 + 20 注册工具）
 
-所有模型可见工具返回值控制精简（严格远低于 1 MiB 轨迹限制），大段原始轨迹和列表分页由 `["app"]` 工具按需取用。
+所有模型可见工具返回值控制精简（严格远低于 1 MiB 轨迹限制），大段原始轨迹、多轮会话和列表筛选由 `["app"]` 工具按需取用。
 
-### 6.1 SuperAgent 主控工具（`visibility: ["model", "app"]`）
+### 6.1 模型可见工具（`11` 个，`visibility: ["model", "app"]`）
 | 工具名 | 职责 | 关键输入 / 输出 |
 | :--- | :--- | :--- |
 | `open_deck` | 打开 `global` 全屏或 `aux_pane` 侧边栏流光指挥台 | 全参数可选（支持 `{}`），返回轻量态势计数文本 + `structuredContent` |
 | `deck_overview` | 在 SuperAgent 对话内渲染内联态势摘要卡 | 可选 `filter`/`limit`，返回待拍板/待验收/运行中摘要及内联 UI 数据 |
-| `project_inspect` | 查询 22+ 项目概况、近期对话与 FTS5 历史检索 | 可选 `projectId`、`query`（走 `conversations_fts`）、`limit` |
-| `ticket_dispatch` | 创建工单并在目标项目派发新 Worker 对话 | `projectId`, `title`, `prompt`, `model?`, `tags?`；写入 `tickets` 并调用 `ConversationService/CreateConversation`（若 MCP 子进程无 LS env，则按降级策略返回可直接执行的派单载荷） |
-| `ticket_audit_evidence` | 提取指定对话或工单的客观轨迹证据用于独立二审 | `conversationId` 或 `ticketId`；返回实际跑过的命令、报错步骤、文件改动、最后回复及潜在“口头宣称完成但无验证记录”告警 |
-| `attention_resolve` | 记录用户拍板决定或验收状态变更 | `attentionId` 或 `ticketId`, `decision`, `note?` |
+| `project_inspect` | 查询 22+ 项目概况、近期对话与 `conversations_fts` 历史检索 | 可选 `projectId`、`query`、`limit` |
+| `ticket_dispatch` | 创建工单并派发或绑定 Worker 对话 | `projectId`、`title`、`prompt`、`model?`、`targetConversationId?`、`bindTicketId?`（支持 `direct_rpc` 与 `shell_fallback`） |
+| `ticket_audit_evidence` | 提取对话/工单证据或提交独立二审裁决与发现 | 支持 `ticketId`/`conversationId` 抽证与 `recommendation`（`approve`/`revise`/`block`）、`findings` 写入；`revise` 按 `maxAutoReviseRounds` 有界自动回推原 Worker |
+| `attention_resolve` | 记录用户拍板或验收决定（支持无工单普通会话） | `attentionId`/`ticketId`/`conversationId`/`projectId`、`decision`；可按策略自动向原 Worker 下发 `attention_resolved` |
+| `worker_report` | Worker 显式结构化上报进度/结果/阻塞 | `conversationId`、`kind`、`summary`、`verifiedOffline[]`、`pendingExternal[]` |
+| `worker_ask_attention` | Worker 提交唯一一个需人拍板的问题 | `conversationId`、`question`、`options?` |
+| `memory_recall` | 按查询与项目召回活跃记忆及关联会话预算包 | `query`、`projectId?`、`maxChars?`、`includeCodex?` |
+| `memory_save` | 沉淀决策、约束、踩坑与里程碑（同 `factKey` 自动取代） | `projectId`、`kind`、`title`、`content`、`verificationTier` |
+| `memory_sync` | 全机扫描项目列表、`session_catalog` 与只读 Codex 归档 | `includeCodex?` |
 
-### 6.2 Worker 协同上报工具（`visibility: ["model", "app"]`）
-| 工具名 | 职责 | 说明 |
-| :--- | :--- | :--- |
-| `worker_report` | Worker 显式结构化上报进度/结果/阻塞 | `conversationId`, `kind`, `summary`, `verifiedOffline[]`, `pendingExternal[]` |
-| `worker_ask_attention` | Worker 提交唯一一个需人拍板的问题 | `conversationId`, `question`, `options?` |
-
-### 6.3 纯前端 UI 工具（`visibility: ["app"]`，对模型完全不可见）
+### 6.2 纯前端零 Token 工具（`9` 个，`visibility: ["app"]`，对模型完全不可见）
 | 工具名 | 职责 |
 | :--- | :--- |
-| `ui_get_live_state` | 前端 1.5s–2s 增量轮询：融合 `projects/*.json` + `conversation_summaries.db` 活跃对话 + 增量 `transcript.jsonl` 当前动作 + `superagent.db` 工单状态 |
-| `ui_get_ticket_detail` | 点击任意项目/对话/工单卡片时，按需拉取完整时间线、证据列表、命令记录与审核记录 |
-| `ui_ticket_control` | 看板直接交互：切换状态（验收通过/关闭/停止）、置顶关注、删除或归档测试工单、触发证据重抽 |
+| `ui_get_live_state` | 增量聚合 `projects/*.json` + `conversation_summaries.db` + `transcript.jsonl` 实时动作 + `superagent.db` 工单/二审/事件桥态势 |
+| `ui_get_ticket_detail` | 按需拉取任意项目/工单的完整报告、拍板、命令与修改文件证据、`findings` 与 `reviseStatus` |
+| `ui_ticket_control` | 看板即时持久控制（验收通过、停用/删除、置顶、手动拉起独立二审、`revise` 手动补发与证据重抽） |
+| `ui_send_message` | 对话窗直发消息给置顶主控、独立审核会话或项目 Worker（支持模型选择、去重 `dedupeKey` 与忙态 `enqueueOnBusy` 入队） |
+| `ui_memory_control` | 在项目详情抽屉查看、添加或作废历史记忆条目 |
+| `ui_settings_control` | 读取/更新授权状态、跨盘迁库、三角色默认模型、`autoAuditPolicy`、`maxAutoAuditsPerHour`、`maxAutoReviseRounds`、`themeMode` 与清理策略 |
+| `ui_bridge_control` | 事件桥状态查询、启停切换、`WatcherPolicy` 阈值与 6 个唤醒开关更新、Outbox `list_deliveries` / `retry` / `flush` |
+| `ui_get_conversation_thread` | 读取任意主控/审核/项目会话的多轮消息正文、中间步骤折叠与 `ConversationDispatchLink` 派单回执 |
+| `ui_route_preview` | 输入防抖调用确定性路由器 `router.ts` 返回多候选分数、依据与高置信安全会话建议（零 Token） |
 
 ---
 
@@ -254,21 +226,25 @@ superagent-deck/
 3. **疑似卡在审批弹窗 / 静默超时提示**：
    - 当 `not_fully_idle = 1`（或 `RUN_STATE_RUNNING`）且 `transcript.jsonl` 最新步骤长时间无新增字节（默认阈值 `180s` 可配），在 UI 卡片高亮提示 **「静默超时 — 疑似等待人工工具审批或卡死」**，避免后台对话悄悄停摆。
 
-### 7.2 状态驱动的纯 CSS 流光视觉系统
-遵循“平时低噪、有事一眼看清”原则，流光动效直接映射工单/对话状态：
+### 7.2 状态驱动的纯 CSS 流光视觉系统与三主题支持
+遵循“平时低噪、有事一眼看清”与单层玻璃约束（节点卡片本身禁用 `backdrop-filter`，禁止 WebGL/Three.js/持续重绘 Canvas），流光动效与三套主题（`ice` 冰晶蓝、`space` 深空暗黑、`aurora` 极光青紫，支持 `system` 随宿主主题切换）直接映射工单/对话状态：
 
-| 状态 | 卡片边框与光效（CSS GPU 合成） | 内部辅助动效 | 排列优先级 |
+| 状态 | 卡片边框与光效（CSS GPU 合成） | 内部辅助动效与性能纪律 | 排列优先级 |
 | :--- | :--- | :--- | :--- |
-| **`person/attention`**（待拍板） | **琥珀金双环呼吸微光**（`box-shadow` / `opacity` 缓变） | 问题摘要高亮 + 快捷操作按钮 | 第 1 优先级（顶栏置顶） |
-| **`person/blocked` / `stalled`**（受阻/卡弹窗） | **珊瑚红脉冲警示描边** | 错误摘要或静默计时器 | 第 2 优先级（顶栏置顶） |
-| **`person/review`**（待验收） | **翠绿静态微光描边** | 显示二审结论徽章（如 `离线验证 ✓` / `真机待验 ⚠`） | 第 3 优先级 |
-| **`working/active`**（执行中） | **旋转光学流光边框**：`CSS @property --beam-angle` 驱动 `conic-gradient` 沿圆角边框匀速扫过 + 柔和边缘光晕 | 当前步骤条线性 shimmer 微扫光 + 实时耗时 | 第 4 优先级（主矩阵高亮） |
-| **`idle` / 空闲项目** | **无动效**低对比度 1px 磨砂描边 | 默认折叠为紧凑芯片，仅展示项目名与上次活跃时间 | 底部收纳区 |
+| **`person/attention`**（待拍板） | **琥珀金双环呼吸微光**（`box-shadow` / `opacity` 缓变） | 问题摘要高亮 + 快捷操作按钮 | 第 1 优先级（顶栏与待办汇总区） |
+| **`person/blocked` / `stalled`**（受阻/卡弹窗） | **珊瑚红脉冲警示描边** | 错误摘要或静默计时器 | 第 2 优先级（告警高亮） |
+| **`person/review`**（待验收 / `revise` 整改中） | **翠绿静态微光描边**（整改投递中以温和脉冲区分，不虚报结果） | 显示二审结论、风险分级徽章与退回整改状态 | 第 3 优先级 |
+| **`working/active`**（执行中） | **旋转光学流光边框**：`CSS @property --beam-angle` 驱动 `conic-gradient` 沿圆角边框匀速扫过 | 当前步骤条 + 实时耗时；TreeConnectors 按事件 ID 去重一次性沿连线脉冲，不随轮询重播 | 第 4 优先级（主矩阵高亮） |
+| **`idle` / 空闲项目** | **无动效**低对比度 1px 描边 | 默认折叠为紧凑节点，仅展示项目名与最近活跃时间 | 底部收纳区 |
+
+> **辅助可访问性与显存保护**：监听 `document.hidden` 自动暂停动画与轮询；支持 `prefers-reduced-motion: reduce`（静态线条与文字）、`prefers-reduced-transparency: reduce`（退回实色表面）与 `prefers-contrast: more`（加强边框对比度）。
 
 ---
 
-## 8. 第二期演进接口预留（第一期不实现具体守护进程）
+## 8. 运行边界、门禁与后续保留事项
 
-第一期在架构上已为第二期留好接缝，但不引入不必要的复杂度：
-1. `activity_events` 表和 `attentions` 表采用标准状态机，二期新增的 `sidecars/watcher/` 只需轮询或订阅该表，即可通过 `agentapi send-message --as-user` 唤醒置顶 `superagent` 对话或回推决策给原 Worker（需在二期前先跑通 5 分钟跨项目 `agentapi --as-user` 实测 PoC）。
-2. `project_inspect` 抽象为统一数据源适配器接口，二期可无缝挂载只读外部适配器（如 `~/.codex/memories_v2/`、`On-Going Projects` 状态表或 `orca status`）。
+1. **事件桥取代独立 Sidecar**：`watcher.ts` 直接内嵌在单 MCP Server 进程内，通过 `schema_meta.watcher_lease` 抢占单活并经 `SendUserCascadeMessage` 投递；遇 `target_busy:RUNNING` 时进入 `bridge_deliveries`（`BUSY_RETRY_DELAY_MS = 5_000`），超过 `MAX_DELIVERY_ATTEMPTS = 12` 标记 `failed` 并写入 `activity_events` 与脱敏 `bridge.log`。`to_worker` 通道（人工拍板回推与 `audit_revise`）绕过对主控的小时唤醒熔断，但仍受 `maxAutoReviseRounds` 上限约束。
+2. **明确延后的能力边界**：
+   - `ExternalSourceAdapter` 外部只读数据源联邦（如 `On-Going Projects` `PROJECTS.md`、`ZeroMemory`、`Orca` 工作区状态）；
+   - 冷启动 `DISABLED_BY_ADMIN` 自动调用 `RefreshMcpServers` 自愈实测；
+   - 语义向量/Embedding 记忆检索。

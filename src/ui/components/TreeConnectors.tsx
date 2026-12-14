@@ -6,6 +6,9 @@ export interface TreeEdge {
   readonly color: string;
   readonly active?: boolean;
   readonly alert?: boolean;
+  readonly eventKey?: string;
+  readonly variant?: 'dispatch' | 'report' | 'audit' | 'revise' | 'alert';
+  readonly label?: string;
 }
 
 export interface TreeConnectorsProps {
@@ -20,9 +23,14 @@ interface ComputedPath {
   readonly d: string;
   readonly x: number;
   readonly y: number;
+  readonly midX: number;
+  readonly midY: number;
   readonly color: string;
   readonly active: boolean;
   readonly alert: boolean;
+  readonly eventKey?: string;
+  readonly variant?: 'dispatch' | 'report' | 'audit' | 'revise' | 'alert';
+  readonly label?: string;
 }
 
 function samePaths(a: readonly ComputedPath[], b: readonly ComputedPath[]): boolean {
@@ -37,7 +45,10 @@ function samePaths(a: readonly ComputedPath[], b: readonly ComputedPath[]): bool
       x.y !== y.y ||
       x.color !== y.color ||
       x.active !== y.active ||
-      x.alert !== y.alert
+      x.alert !== y.alert ||
+      x.eventKey !== y.eventKey ||
+      x.variant !== y.variant ||
+      x.label !== y.label
     ) {
       return false;
     }
@@ -79,22 +90,30 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
     for (const edge of edges) {
       const from = nodeRects.get(edge.fromId);
       const to = nodeRects.get(edge.toId);
-      if (!from || !to || from.width === 0 || to.width === 0) continue;
+      if (!from || !to || from.width === 0 || from.height === 0 || to.width === 0 || to.height === 0) {
+        continue;
+      }
 
       const x = Math.round((from.left + from.width / 2 - box.left) * 10) / 10;
       const y = Math.round((from.top - box.top) * 10) / 10;
       const u = Math.round((to.left + to.width / 2 - box.left) * 10) / 10;
       const v = Math.round((to.bottom - box.top) * 10) / 10;
+      const midX = Math.round(((x + u) / 2) * 10) / 10;
       const midY = Math.round(((y + v) / 2) * 10) / 10;
 
       next.push({
-        key: `${edge.fromId}->${edge.toId}`,
+        key: edge.eventKey ? `${edge.fromId}->${edge.toId}:${edge.eventKey}` : `${edge.fromId}->${edge.toId}`,
         d: `M${x} ${y} V${midY} H${u} V${v}`,
         x,
         y,
+        midX,
+        midY,
         color: edge.color,
         active: Boolean(edge.active),
         alert: Boolean(edge.alert),
+        ...(edge.eventKey ? { eventKey: edge.eventKey } : {}),
+        ...(edge.variant ? { variant: edge.variant } : {}),
+        ...(edge.label ? { label: edge.label } : {}),
       });
     }
 
@@ -131,7 +150,32 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
             fill="none"
           />
           <circle cx={p.x} cy={p.y} r={3} fill={p.color} />
-          {p.active && !paused && (
+          {p.active && !paused && p.eventKey && (
+            <path
+              key={p.eventKey}
+              className="link-flow-once"
+              data-testid="event-flow-pulse"
+              data-event-key={p.eventKey}
+              data-variant={p.variant ?? ''}
+              d={p.d}
+              stroke={p.color}
+              strokeWidth={2.5}
+              fill="none"
+            />
+          )}
+          {p.label && (p.eventKey || p.variant === 'revise') && (
+            <text
+              x={p.midX}
+              y={p.midY - 4}
+              fill={p.color}
+              fontSize="10"
+              fontWeight="700"
+              textAnchor="middle"
+            >
+              {p.label}
+            </text>
+          )}
+          {p.active && !paused && !p.eventKey && (
             <path
               className="link-flow"
               d={p.d}

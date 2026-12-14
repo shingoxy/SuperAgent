@@ -6,12 +6,14 @@ import type {
   ConversationDispatchLink,
   ConversationMessageItem,
   ConversationProjectTag,
+  DispatchLinkKind,
   ErrorEvidence,
   LiveActionSnapshot,
   TranscriptCursorRecord,
   TranscriptStep,
   TranscriptToolCall,
 } from './types.js';
+import { classifyModifiedFile } from './audit-risk.js';
 import { parseAntigravityTimestamp } from './paths.js';
 
 export interface IncrementalReadResult {
@@ -532,7 +534,12 @@ function extractExitCode(content: string | undefined): number | null {
   return null;
 }
 
-function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>): boolean {
+interface ModifiedCallResult {
+  readonly touched: boolean;
+  readonly hasNonDocChange: boolean;
+}
+
+function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>): ModifiedCallResult {
   const args = tc.args;
   if (
     tc.name === 'edit_file' ||
@@ -542,27 +549,36 @@ function collectModifiedFilesFromCall(tc: TranscriptToolCall, out: Set<string>):
   ) {
     const p = args.Path ?? args.TargetFile ?? args.path;
     if (typeof p === 'string' && p.trim()) {
-      out.add(p.trim());
-      return true;
+      const trimmed = p.trim();
+      out.add(trimmed);
+      return {
+        touched: true,
+        hasNonDocChange: classifyModifiedFile(trimmed) !== 'doc_or_asset',
+      };
     }
-    return false;
+    return { touched: false, hasNonDocChange: false };
   }
 
   if (tc.name === 'mcp_agy-fast_fast_apply_edits' && Array.isArray(args.edits)) {
     let touched = false;
+    let hasNonDocChange = false;
     for (const item of args.edits) {
       if (item && typeof item === 'object') {
         const p = (item as Record<string, unknown>).path;
         if (typeof p === 'string' && p.trim()) {
-          out.add(p.trim());
+          const trimmed = p.trim();
+          out.add(trimmed);
           touched = true;
+          if (classifyModifiedFile(trimmed) !== 'doc_or_asset') {
+            hasNonDocChange = true;
+          }
         }
       }
     }
-    return touched;
+    return { touched, hasNonDocChange };
   }
 
-  return false;
+  return { touched: false, hasNonDocChange: false };
 }
 
 function isCommandTool(name: string): boolean {
@@ -793,7 +809,9 @@ export function extractAuditEvidence(
     if (step.type === 'PLANNER_RESPONSE') {
       pendingCalls = step.toolCalls ? [...step.toolCalls] : [];
       for (const tc of pendingCalls) {
-        if (collectModifiedFilesFromCall(tc, modifiedSet)) {
+        const res = collectModifiedFilesFromCall(tc, modifiedSet);
+        // 仅写文档/静态资源文件（如 RESULT.md）不再推进末次代码修改游标，消除文末落盘总结的 L1 误报
+        if (res.hasNonDocChange) {
           lastModifyStepIndex = step.stepIndex;
         }
       }
@@ -1001,24 +1019,76 @@ function asNullableString(val: unknown): string | null {
   return typeof val === 'string' && val.trim() ? val.trim() : null;
 }
 
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function extractDispatchErrorText(
+  resultObj: Record<string, unknown> | null,
+  rawContent: string | undefined,
+): string | null {
+  if (resultObj) {
+    if (resultObj.queued === true) return null;
+    const explicitErr =
+      asNullableString(resultObj.deliveryError) ?? asNullableString(resultObj.error);
+    if (explicitErr) return explicitErr.slice(0, 240);
+    if (
+      resultObj.mode === 'unavailable' ||
+      resultObj.targetBusy === true ||
+      resultObj.delivered === false ||
+      resultObj.deliveredToConversation === false
+    ) {
+      return resultObj.targetBusy === true
+        ? '目标会话正在执行中，派发已拦截'
+        : '目标会话当前不可达，未能投递';
+    }
+    return null;
+  }
+  const trimmed = (rawContent ?? '').trim();
+  if (!trimmed) return null;
+  if (
+    /^(?:ticket_dispatch|ui_send_message)\s*失败[:：]?/i.test(trimmed) ||
+    /^(?:Error|失败|MCP error)\b[:：]?/i.test(trimmed)
+  ) {
+    return trimmed.replace(/\s+/g, ' ').slice(0, 240);
+  }
+  return null;
+}
+
 function buildDispatchLinkFromCall(
   pending: PendingThreadCall,
   resultObj: Record<string, unknown> | null,
   resultStepIndex: number,
   resultTimestamp: string | null,
   resolveProjectName?: (projectId: string) => string | null,
+  rawResultContent?: string,
 ): ConversationDispatchLink {
   const args = pending.call.args;
   const isTicketDispatch = pending.call.name.endsWith('ticket_dispatch');
+  const ticketObj = asRecord(resultObj?.ticket);
+  const projectObj = asRecord(resultObj?.project);
+  const assignmentObj = asRecord(resultObj?.assignment);
+
   const projectId =
-    asNullableString(resultObj?.projectId) ?? asNullableString(args.projectId) ?? null;
+    asNullableString(resultObj?.projectId) ??
+    asNullableString(projectObj?.id) ??
+    asNullableString(args.projectId) ??
+    null;
   const ticketId =
     asNullableString(resultObj?.ticketId) ??
+    asNullableString(ticketObj?.id) ??
     asNullableString(args.ticketId) ??
     asNullableString(args.bindTicketId) ??
     null;
-  const targetConversationId =
+  const assignmentId =
+    asNullableString(resultObj?.assignmentId) ??
+    asNullableString(assignmentObj?.id) ??
+    null;
+  const rawTargetConvId =
     asNullableString(resultObj?.conversationId) ??
+    asNullableString(assignmentObj?.conversationId) ??
     asNullableString(args.targetConversationId) ??
     asNullableString(args.conversationId) ??
     null;
@@ -1028,6 +1098,7 @@ function buildDispatchLinkFromCall(
     (isTicketDispatch ? 'ticket_dispatch' : 'ui_send_message');
   const title =
     asNullableString(resultObj?.title) ??
+    asNullableString(ticketObj?.title) ??
     asNullableString(args.title) ??
     (isTicketDispatch
       ? '跨项目派发工单'
@@ -1036,7 +1107,40 @@ function buildDispatchLinkFromCall(
         : '继续投递消息');
   const projectName =
     asNullableString(resultObj?.projectName) ??
+    asNullableString(projectObj?.name) ??
     (projectId ? resolveProjectName?.(projectId) ?? null : null);
+
+  const errorText = extractDispatchErrorText(resultObj, rawResultContent);
+  let targetConversationId = rawTargetConvId;
+  let dispatchKind: DispatchLinkKind | null = null;
+  if (errorText) {
+    dispatchKind = 'failed';
+    if (!resultObj && !asNullableString(args.bindTicketId)) {
+      targetConversationId = asNullableString(args.targetConversationId) ?? null;
+    }
+  } else if (
+    resultObj?.queued === true ||
+    mode === 'queued' ||
+    (mode === 'shell_fallback' && !targetConversationId)
+  ) {
+    dispatchKind = 'queued';
+  } else if (
+    mode === 'bound' ||
+    (isTicketDispatch && Boolean(asNullableString(args.bindTicketId) && targetConversationId))
+  ) {
+    dispatchKind = 'bound';
+  } else if (
+    mode === 'sent_existing' ||
+    (isTicketDispatch && Boolean(asNullableString(args.targetConversationId)))
+  ) {
+    dispatchKind = 'reuse';
+  } else if (
+    targetConversationId ||
+    mode === 'direct_rpc' ||
+    mode === 'created_conversation'
+  ) {
+    dispatchKind = 'new';
+  }
 
   return {
     ticketId,
@@ -1047,6 +1151,9 @@ function buildDispatchLinkFromCall(
     mode,
     stepIndex: resultStepIndex,
     timestamp: resultTimestamp ?? pending.timestamp,
+    ...(assignmentId ? { assignmentId } : {}),
+    ...(dispatchKind ? { dispatchKind } : {}),
+    ...(errorText ? { error: errorText } : {}),
   };
 }
 
@@ -1163,6 +1270,7 @@ export function readConversationThreadMessages(
       `目标：${targetLabel}`,
       link.ticketId ? `工单：${link.ticketId}` : null,
       link.targetConversationId ? `会话：${link.targetConversationId.slice(0, 8)}` : null,
+      link.error ? `失败：${link.error}` : null,
     ].filter(Boolean);
     messages.push({
       id: `d-${link.stepIndex}-${dispatchLinks.length}`,
@@ -1291,6 +1399,7 @@ export function readConversationThreadMessages(
           step.stepIndex,
           step.createdAt || null,
           opts.resolveProjectName,
+          step.content,
         );
         pushDispatchLink(link);
       }

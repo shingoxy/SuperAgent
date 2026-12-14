@@ -247,6 +247,32 @@ describe('Project memory store, FTS5/2-gram recall, and cold-start sync', () => 
       const archived = store.updateMemoryStatus(cjkMem.id, 'archived');
       expect(archived?.status).toBe('archived');
       expect(store.searchMemories({ query: '板卡焊接', projectId: 'proj-1' })).toEqual([]);
+
+      // system:project_brief 更新采用原地覆盖，不产生 superseded 历史膨胀（同时剥离模板后缀不污染检索）
+      const brief1 = store.saveMemory({
+        projectId: 'proj-1',
+        projectName: 'OISCal',
+        kind: 'project_brief',
+        factKey: 'system:project_brief',
+        title: 'OISCal 项目记忆档案',
+        content: '累计索引会话: 1',
+        verificationTier: 'system_indexed',
+        sourceType: 'antigravity_conv',
+      });
+      const brief2 = store.saveMemory({
+        projectId: 'proj-1',
+        projectName: 'OISCal',
+        kind: 'project_brief',
+        factKey: 'system:project_brief',
+        title: 'OISCal 项目记忆档案',
+        content: '累计索引会话: 2\n新增关键约束',
+        verificationTier: 'system_indexed',
+        sourceType: 'antigravity_conv',
+      });
+      expect(brief2.id).toBe(brief1.id);
+      expect(
+        store.listMemories({ projectId: 'proj-1', kind: 'project_brief', status: 'superseded' }),
+      ).toHaveLength(0);
     } finally {
       store.close();
     }

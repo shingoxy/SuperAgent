@@ -16,6 +16,34 @@ export interface SearchFtsOptions {
   readonly limit?: number;
 }
 
+export type ConversationExistenceStatus = 'exists' | 'not_found' | 'read_error';
+
+// 只读核验指定会话 ID 是否存在于 Antigravity 摘要库，严格区分读取异常与明确不存在
+export function checkConversationExistsInSummaries(
+  dbPath: string,
+  conversationId: string,
+): ConversationExistenceStatus {
+  const cleanId = conversationId.trim();
+  if (!cleanId) return 'not_found';
+  if (!fs.existsSync(dbPath)) return 'read_error';
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    const row = db
+      .prepare('SELECT 1 AS ok FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+      .get(cleanId) as { ok?: number } | undefined;
+    return row ? 'exists' : 'not_found';
+  } catch {
+    return 'read_error';
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 忽略关闭异常
+    }
+  }
+}
+
 function parseWorkspaceUris(raw: unknown): readonly string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
   try {

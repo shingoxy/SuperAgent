@@ -21,6 +21,9 @@ export interface ProjectCardProps {
   readonly surface: DeckSurface;
   readonly capabilities: HostCapabilitiesSummary;
   readonly selected: boolean;
+  readonly located?: boolean;
+  readonly locatedConversationId?: string | null;
+  readonly controlBusy?: boolean;
   readonly compact?: boolean;
   readonly branchColor?: string;
   readonly threadLinked?: boolean;
@@ -41,6 +44,7 @@ export interface ProjectCardProps {
     card: ProjectDeckCard,
     note?: string,
   ) => void;
+  readonly onDeepAudit?: (card: ProjectDeckCard, conversationId?: string) => void;
   readonly onSendMessage: (text: string) => void;
   readonly onAttachContext: (label: string, text: string) => void;
   readonly onOpenWorkspace: (localPath: string) => void;
@@ -311,7 +315,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       key: `sum_${card.project.id}`,
       badge: 'AG / 01',
       title: card.summaryPacket.title || recent?.title || `${card.project.name} 主执行`,
-      summary: card.summaryPacket.summary || recent?.preview || '等待子 Agent 汇报',
+      summary: card.summaryPacket.summary || recent?.preview || '等待首次上报',
       workerStatus: card.status,
       stateLabel: meta.label,
       stateTone: meta.tone,
@@ -335,6 +339,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   surface,
   capabilities,
   selected,
+  located = false,
+  locatedConversationId = null,
+  controlBusy = false,
   compact = false,
   branchColor,
   threadLinked = false,
@@ -346,6 +353,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   onQuickReply,
   onSelect,
   onControl,
+  onDeepAudit,
   onSendMessage,
   onAttachContext,
   onOpenWorkspace,
@@ -454,11 +462,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
       <article
         className={`branch-project ${fxClass}${issueCls}${decisionCls}${highlightCls}${
           selected ? ' is-selected' : ''
-        }${threadLinked ? ' is-thread-linked' : ''}`}
+        }${located ? ' is-located' : ''}${threadLinked ? ' is-thread-linked' : ''}`}
         data-node-id={`proj-${project.id}`}
         data-project-id={project.id}
         data-status={status}
         data-highlighted={attentionAssessment.highlighted ? 'true' : 'false'}
+        data-located={located ? 'true' : 'false'}
         data-thread-linked={threadLinked ? 'true' : 'false'}
       >
         <div className="branch-title-row">
@@ -500,7 +509,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             ? summaryPacket.source === 'worker_report'
               ? '汇总就绪'
               : '自动汇总'
-            : '汇总未就绪'}
+            : !card.latestReport && !turnDigest && card.liveSnapshots.length === 0
+              ? '等待首次上报'
+              : '汇总未就绪'}
           {` · ${formatRelativeTime(card.lastActivityMs)}`}
         </div>
 
@@ -524,15 +535,52 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
         )}
 
         <div className="branch-verdict">
-          {latestAudit ? (
+          {card.deepAuditRunning ? (
+            <span data-testid="audit-verdict">◇ 独立二审进行中…</span>
+          ) : latestAudit ? (
             <span data-testid="audit-verdict">
-              ◇ {VERDICT_LABELS[latestAudit.verdict]} ·{' '}
-              {attentionAssessment.auditStageLabel ??
-                ((latestAudit.auditTier
-                  ? latestAudit.auditTier !== 'deep_ai'
-                  : latestAudit.notes.includes('[自动对拍'))
-                  ? 'Auditor 已自动对拍'
-                  : 'Auditor 已深度复核')}
+              ◇ {VERDICT_LABELS[latestAudit.verdict]}
+              {latestAudit.evidence?.modifiedFiles?.length > 0 &&
+              latestAudit.evidence.modifiedFiles.every((f) =>
+                /\.(md|mdx|txt|rst|adoc|png|jpe?g|webp|gif|svg|ico|log)$/i.test(f),
+              ) &&
+              latestAudit.verdict === 'info_only'
+                ? '（纯文档变更）'
+                : !latestAudit.evidence?.fileExists && latestAudit.verdict === 'incomplete'
+                  ? '（缺少轨迹证据）'
+                  : ''}{' '}
+              ·{' '}
+              {latestAudit.deepStatus === 'failed' ? (
+                <>
+                  <span style={{ color: 'var(--c-red)' }}>独立二审异常</span>
+                  {onDeepAudit && (
+                    <>
+                      {' '}
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid={`card-retry-audit-${project.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeepAudit(card, latestAudit.conversationId);
+                        }}
+                      >
+                        重试复核
+                      </button>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  {attentionAssessment.auditStageLabel ??
+                    ((latestAudit.auditTier
+                      ? latestAudit.auditTier !== 'deep_ai'
+                      : latestAudit.notes.includes('[自动对拍'))
+                      ? 'Auditor 已自动对拍'
+                      : 'Auditor 已深度复核')}
+                  {latestAudit.recommendation === 'approve' && '（二审建议放行）'}
+                </>
+              )}
             </span>
           ) : (
             <span data-testid="audit-verdict">
@@ -540,6 +588,26 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               {attentionAssessment.auditStageLabel ??
                 (summaryPacket.ready ? '待 Auditor 审核' : '未送审（执行中/门禁拦截）')}
             </span>
+          )}
+          {card.reviseStatus && (
+            <div style={{ marginTop: 4 }}>
+              <span
+                className={`stamp ${
+                  card.reviseStatus.status === 'sent'
+                    ? 'st-audit'
+                    : card.reviseStatus.status === 'failed'
+                      ? 'st-red'
+                      : 'st-amber'
+                }`}
+                data-testid="card-revise-status"
+              >
+                {card.reviseStatus.status === 'sent'
+                  ? `正在整改（第 ${card.reviseStatus.round}/${card.reviseStatus.maxRounds} 轮）`
+                  : card.reviseStatus.status === 'failed'
+                    ? `整改投递失败`
+                    : `整改待投递（第 ${card.reviseStatus.round}/${card.reviseStatus.maxRounds} 轮）`}
+              </span>
+            </div>
           )}
         </div>
 
@@ -576,6 +644,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               turnDigest && !turnDigest.acknowledged && idx === digestWorkerIdx,
             );
 
+            const isLocatedWorker = Boolean(
+              located &&
+                locatedConversationId &&
+                worker.conversationId === locatedConversationId,
+            );
             return (
               <article
                 key={worker.key}
@@ -585,10 +658,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                   worker.workerStatus === 'blocked' || worker.workerStatus === 'stalled'
                     ? ' is-issue'
                     : ''
-                }`}
-                data-node-id={`worker-${project.id}-${idx}`}
+                }${isLocatedWorker ? ' is-located' : ''}`}
+                data-node-id={`worker-${project.id}-${worker.key}`}
                 data-worker-conv-id={worker.conversationId ?? ''}
                 data-worker-status={worker.workerStatus}
+                data-located={isLocatedWorker ? 'true' : 'false'}
               >
                 <div className="worker-row">
                   <small className="worker-id">{worker.badge}</small>
@@ -798,6 +872,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                       <button
                         type="button"
                         className="btn btn-emerald"
+                        disabled={controlBusy}
                         onClick={() => onControl('approve', card, '看板验收通过')}
                       >
                         批准通过

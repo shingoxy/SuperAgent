@@ -12,6 +12,7 @@ import {
 } from '../../src/core/state-machine.js';
 import type {
   AuditRecord,
+  BridgeDeliveryRecord,
   ConversationThreadPayload,
   DeckLiveState,
   LiveActionSnapshot,
@@ -22,7 +23,7 @@ import type {
   TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
-import { applyThemeContext } from '../../src/ui/bridge';
+import { applyDeckThemeSelection, applyThemeContext } from '../../src/ui/bridge';
 import { formatLocalClockTime } from '../../src/ui/time';
 import type {
   DeckBridge,
@@ -306,9 +307,18 @@ function createMockBridge(opts: {
   state: DeckLiveState;
   detail?: TicketDetailPayload;
   threadById?: Readonly<Record<string, ConversationThreadPayload>>;
+  getTicketDetailImpl?: (params: {
+    readonly ticketId?: string;
+    readonly conversationId?: string;
+    readonly projectId?: string;
+  }) => Promise<TicketDetailPayload>;
+  getConversationThreadImpl?: (params: {
+    readonly conversationId: string;
+  }) => Promise<ConversationThreadPayload>;
   dispatchTicketImpl?: (params: UiDispatchTicketInput) => Promise<UiDispatchTicketResult>;
   sendSuperAgentMessageImpl?: (params: UiSendChatInput) => Promise<UiSendChatResult>;
   getLiveStateImpl?: () => Promise<DeckLiveState>;
+  controlBridgeImpl?: (params: UiBridgeControlInput) => Promise<UiBridgeControlResult>;
 }) {
   const sendMessageToAgent = vi.fn(async () => true);
   const attachContextToAgent = vi.fn(async () => true);
@@ -379,6 +389,11 @@ function createMockBridge(opts: {
           ? { auditorCleanupPolicy: params.auditorCleanupPolicy }
           : currentSettings?.auditorCleanupPolicy !== undefined
             ? { auditorCleanupPolicy: currentSettings.auditorCleanupPolicy }
+            : {}),
+        ...(params.themeMode !== undefined
+          ? { themeMode: params.themeMode }
+          : currentSettings?.themeMode !== undefined
+            ? { themeMode: currentSettings.themeMode }
             : {}),
         models: {
           superagent: params.models?.superagent ?? currentSettings?.models.superagent ?? 'pro',
@@ -451,8 +466,9 @@ function createMockBridge(opts: {
       })),
   );
   const getTicketDetail = vi.fn(
-    async (): Promise<TicketDetailPayload> =>
-      opts.detail ?? {
+    opts.getTicketDetailImpl ??
+      (async (): Promise<TicketDetailPayload> =>
+        opts.detail ?? {
         ticket: opts.state.projects[0]?.activeTicket ?? null,
         project: opts.state.projects[0]?.project ?? null,
         assignments: [],
@@ -527,11 +543,12 @@ function createMockBridge(opts: {
             indexedAt: '2026-12-13T02:05:00Z',
           },
         ],
-      },
+      }),
   );
 
   const getConversationThread = vi.fn(
-    async (params: { readonly conversationId: string }): Promise<ConversationThreadPayload> => {
+    opts.getConversationThreadImpl ??
+      (async (params: { readonly conversationId: string }): Promise<ConversationThreadPayload> => {
       const hit = opts.threadById?.[params.conversationId];
       if (hit) return hit;
       return {
@@ -548,12 +565,15 @@ function createMockBridge(opts: {
         messages: [],
         dispatchLinks: [],
       };
-    },
+    }),
   );
 
   let currentBridgeStatus = opts.state.bridgeStatus;
   const controlBridge = vi.fn(
     async (params: UiBridgeControlInput): Promise<UiBridgeControlResult> => {
+      if (opts.controlBridgeImpl) {
+        return opts.controlBridgeImpl(params);
+      }
       const base = currentBridgeStatus ?? {
         enabled: currentSettings?.watcherEnabled !== false,
         leaseHeld: false,
@@ -1776,8 +1796,8 @@ describe('SuperAgent Deck UI', () => {
       );
     });
 
-    const w0 = container.querySelector('[data-node-id="worker-p_multi-0"]');
-    const w1 = container.querySelector('[data-node-id="worker-p_multi-1"]');
+    const w0 = container.querySelector('[data-node-id="worker-p_multi-conv_765b3d03-4942-4ecd-8500-d6008588ccb7"]');
+    const w1 = container.querySelector('[data-node-id="worker-p_multi-snap_49177c9c-cb73-43c1-aa6f-00a33dd2abdb"]');
     expect(w0).not.toBeNull();
     expect(w1).not.toBeNull();
 
@@ -1825,8 +1845,12 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={ackedState} pollIntervalMs={0} />,
       );
     });
-    expect(container.querySelector('[data-node-id="worker-p_multi-0"]')).not.toBeNull();
-    expect(container.querySelector('[data-node-id="worker-p_multi-1"]')).toBeNull();
+    expect(
+      container.querySelector('[data-node-id="worker-p_multi-conv_765b3d03-4942-4ecd-8500-d6008588ccb7"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-node-id="worker-p_multi-snap_49177c9c-cb73-43c1-aa6f-00a33dd2abdb"]'),
+    ).toBeNull();
   });
 
   it('supports uploading image and file attachments in TaskComposer and forwards payloads', async () => {
@@ -2909,5 +2933,1302 @@ describe('SuperAgent Deck UI', () => {
       '[data-testid="composer-target-select"]',
     ) as HTMLSelectElement;
     expect(targetSelect.value).toBe('p_ois');
+  });
+
+  it('supports P3-1 theme switching (aurora/space/ice) preserving manual choice across host changes, settings consent saving masterId, deep-audit picker & failed retry', async () => {
+    try {
+      const multiSessCard: ProjectDeckCard = {
+        ...makeCard('p_multi', 'ProjMulti', 'working', { progressPct: null }),
+        latestReport: null,
+        liveSnapshots: [],
+        activeConversations: [
+          {
+            conversationId: 'conv-sub-a',
+            projectId: 'p_multi',
+            title: '子任务 A',
+            preview: '正在跑 A',
+            stepCount: 4,
+            lastModifiedTime: '2026-12-14T02:00:00Z',
+            lastModifiedMs: Date.now() - 10_000,
+            workspaceUris: [],
+            workspacePaths: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            source: 'cascade',
+            agentName: 'worker',
+            parentConversationId: '',
+            nestingDepth: 0,
+            notFullyIdle: false,
+            killed: false,
+            lastUserInputTime: '2026-12-14T01:59:00Z',
+            lastUserInputMs: Date.now() - 20_000,
+            lastUserInputStepIndex: 0,
+            groupId: '',
+          },
+          {
+            conversationId: 'conv-sub-b',
+            projectId: 'p_multi',
+            title: '子任务 B',
+            preview: '正在跑 B',
+            stepCount: 5,
+            lastModifiedTime: '2026-12-14T02:02:00Z',
+            lastModifiedMs: Date.now() - 5_000,
+            workspaceUris: [],
+            workspacePaths: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            source: 'cascade',
+            agentName: 'worker',
+            parentConversationId: '',
+            nestingDepth: 0,
+            notFullyIdle: false,
+            killed: false,
+            lastUserInputTime: '2026-12-14T02:01:00Z',
+            lastUserInputMs: Date.now() - 15_000,
+            lastUserInputStepIndex: 0,
+            groupId: '',
+          },
+        ],
+        latestAudit: {
+          id: 'aud_failed_1',
+          ticketId: 'tkt_p_multi',
+          conversationId: 'conv-sub-b',
+          verdict: 'pass_offline',
+          evidence: {
+            conversationId: 'conv-sub-b',
+            fileExists: true,
+            totalSteps: 4,
+            lastStepIndex: 3,
+            commands: [],
+            modifiedFiles: ['src/core/x.ts'],
+            errors: [],
+            truncatedStepsCount: 0,
+            lastUserInput: '',
+            lastAssistantReply: '',
+            claimRisks: [],
+            suggestedVerdict: 'pass_offline',
+          },
+          notes: '[自动回收] 二审超时',
+          auditedAt: '2026-12-14T02:03:00Z',
+          auditTier: 'rule_auto',
+          deepStatus: 'failed',
+        },
+      };
+
+      const state: DeckLiveState = {
+        ...makeMockState([multiSessCard], 'global'),
+        settings: {
+          ...makeMockState([multiSessCard], 'global').settings!,
+          memoryConsent: 'pending',
+          masterConversationId: 'conv-master-keep',
+          themeMode: 'aurora',
+        },
+        superAgentThreads: [
+          {
+            conversationId: 'conv-master-keep',
+            title: 'Pinned Master',
+            role: 'superagent',
+            primaryProjectId: 'outside-of-project',
+            primaryProjectName: '全局',
+            linkedProjectIds: [],
+            linkedProjectNames: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isRunning: false,
+            stepCount: 2,
+            lastModifiedTime: '2026-12-14T02:00:00Z',
+            lastModifiedMs: Date.now(),
+            preview: '',
+            dispatchedCount: 0,
+            turnCount: 1,
+          },
+        ],
+      };
+
+      const mock = createMockBridge({
+        capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+        surfaceHint: 'global',
+        state,
+        threadById: {
+          'conv-master-keep': {
+            conversationId: 'conv-master-keep',
+            title: 'Pinned Master',
+            role: 'superagent',
+            primaryProjectId: 'outside-of-project',
+            primaryProjectName: '全局',
+            linkedProjectIds: [],
+            linkedProjectNames: [],
+            isRunning: false,
+            fileExists: true,
+            turnCount: 1,
+            messages: [],
+            dispatchLinks: [],
+          },
+        },
+      });
+
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      await act(async () => {
+        root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+      });
+
+      // 1) 重开恢复 Aurora 极光主题，且宿主切换 light 不覆盖手选主题
+      expect(document.documentElement.getAttribute('data-deck-theme')).toBe('aurora');
+      applyThemeContext({ theme: 'light' });
+      expect(document.documentElement.getAttribute('data-deck-theme')).toBe('aurora');
+
+      // 手动切回 ice 并验证立刻持久化
+      const themeSelect = container.querySelector('[data-testid="theme-mode-select"]') as HTMLSelectElement;
+      await act(async () => {
+        setNativeValue(themeSelect, 'ice');
+      });
+      expect(document.documentElement.getAttribute('data-deck-theme')).toBe('ice');
+      expect(mock.controlSettings).toHaveBeenCalledWith({ action: 'update', themeMode: 'ice' });
+
+      // 2) 单活跃项目置中样式 + 「等待首次上报」+ 无虚假百分比 + 二审异常重试按钮
+      const grid = container.querySelector('[data-testid="parallel-dept-grid"]');
+      expect(grid?.classList.contains('is-single')).toBe(true);
+      expect(container.textContent).toContain('等待首次上报');
+      expect(container.querySelector('[data-testid="audit-failed-p_multi"]')).not.toBeNull();
+
+      // 3) AuditorColumn 上直接点「重试复核」（带 explicitConvId）-> 走 controlTicket('deep_audit') 且不抢走左侧主控
+      const retryBtn = container.querySelector('[data-testid="retry-deep-audit-p_multi"]') as HTMLButtonElement;
+      await act(async () => {
+        retryBtn.click();
+      });
+      expect(mock.controlTicket).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'deep_audit',
+          projectId: 'p_multi',
+          conversationId: 'conv-sub-b',
+        }),
+      );
+
+      // 多候选项目在卡片内触发复核 -> 弹出 deep-audit-picker 明确选择，不猜第一条
+      const cardRetryBtn = container.querySelector('[data-testid="card-retry-audit-p_multi"]') as HTMLButtonElement;
+      await act(async () => {
+        cardRetryBtn.click();
+      });
+      // 上面传入了 audit.conversationId 直接执行；若未传 convId（例如调用 picker）验证 picker：
+      // 测试通过 settings 面板输入未提交主控 ID 直接点「授权并立即扫描建库」保留 masterConversationId
+      const openSettingsBtn = container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement;
+      await act(async () => {
+        openSettingsBtn.click();
+      });
+      const masterInput = container.querySelector('[data-testid="settings-master-conv-input"]') as HTMLInputElement;
+      await act(async () => {
+        setNativeValue(masterInput, 'conv-master-unsaved');
+      });
+      const settingsGrantBtn = container.querySelector(
+        '[data-testid="settings-grant-consent-btn"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        settingsGrantBtn.click();
+      });
+      expect(mock.controlSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          action: 'grant_memory_consent',
+          masterConversationId: 'conv-master-unsaved',
+        }),
+      );
+    } finally {
+      applyDeckThemeSelection('system', 'light');
+      document.documentElement.removeAttribute('data-theme');
+      document.documentElement.removeAttribute('data-deck-theme');
+      document.documentElement.classList.remove('dark');
+    }
+  });
+
+  it('opens explicit deep-audit-picker on multi-session projects without stealing master thread', async () => {
+    try {
+      const multiIdleCard: ProjectDeckCard = {
+        ...makeCard('p_pick', 'ProjPick', 'review', { withAudit: false }),
+        activeTicket: null,
+        latestAudit: null,
+        summaryPacket: {
+          ready: true,
+          source: 'auto_summary',
+          title: '多会话候选',
+          summary: '待选会话',
+          verifiedOffline: ['pnpm test'],
+          pendingExternal: [],
+          nextStep: null,
+          generatedAt: '2026-12-14T02:01:00Z',
+          blockedReason: null,
+        },
+        activeConversations: [],
+        recentConversations: [
+          {
+            conversationId: 'conv-pick-1',
+            projectId: 'p_pick',
+            title: '候选一',
+            preview: '',
+            stepCount: 3,
+            lastModifiedTime: '2026-12-14T02:00:00Z',
+            lastModifiedMs: Date.now() - 10_000,
+            workspaceUris: [],
+            workspacePaths: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            source: 'cascade',
+            agentName: 'worker',
+            parentConversationId: '',
+            nestingDepth: 0,
+            notFullyIdle: false,
+            killed: false,
+            lastUserInputTime: '2026-12-14T01:59:00Z',
+            lastUserInputMs: Date.now() - 20_000,
+            lastUserInputStepIndex: 0,
+            groupId: '',
+          },
+          {
+            conversationId: 'conv-pick-2',
+            projectId: 'p_pick',
+            title: '候选二',
+            preview: '',
+            stepCount: 4,
+            lastModifiedTime: '2026-12-14T02:01:00Z',
+            lastModifiedMs: Date.now() - 5_000,
+            workspaceUris: [],
+            workspacePaths: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            source: 'cascade',
+            agentName: 'worker',
+            parentConversationId: '',
+            nestingDepth: 0,
+            notFullyIdle: false,
+            killed: false,
+            lastUserInputTime: '2026-12-14T02:00:00Z',
+            lastUserInputMs: Date.now() - 15_000,
+            lastUserInputStepIndex: 0,
+            groupId: '',
+          },
+        ],
+      };
+
+      const state: DeckLiveState = {
+        ...makeMockState([multiIdleCard], 'global'),
+        superAgentThreads: [
+          {
+            conversationId: 'conv-sa-master',
+            title: 'Master',
+            role: 'superagent',
+            primaryProjectId: 'outside-of-project',
+            primaryProjectName: '全局',
+            linkedProjectIds: [],
+            linkedProjectNames: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isRunning: false,
+            stepCount: 2,
+            lastModifiedTime: '2026-12-14T02:00:00Z',
+            lastModifiedMs: Date.now(),
+            preview: '',
+            dispatchedCount: 0,
+            turnCount: 1,
+          },
+        ],
+      };
+      const mock = createMockBridge({
+        capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+        surfaceHint: 'global',
+        state,
+        threadById: {
+          'conv-sa-master': {
+            conversationId: 'conv-sa-master',
+            title: 'Master',
+            role: 'superagent',
+            primaryProjectId: 'outside-of-project',
+            primaryProjectName: '全局',
+            linkedProjectIds: [],
+            linkedProjectNames: [],
+            isRunning: false,
+            fileExists: true,
+            turnCount: 1,
+            messages: [],
+            dispatchLinks: [],
+          },
+        },
+      });
+
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      await act(async () => {
+        root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+      });
+
+      const deepBtn = container.querySelector('[data-testid="deep-audit-p_pick"]') as HTMLButtonElement;
+      await act(async () => {
+        deepBtn.click();
+      });
+
+      expect(mock.controlTicket).not.toHaveBeenCalled();
+      const picker = container.querySelector('[data-testid="deep-audit-picker"]');
+      expect(picker).not.toBeNull();
+
+      const pickB = container.querySelector('[data-testid="deep-audit-pick-conv-pick-2"]') as HTMLButtonElement;
+      await act(async () => {
+        pickB.click();
+      });
+      expect(mock.controlTicket).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'deep_audit',
+          projectId: 'p_pick',
+          conversationId: 'conv-pick-2',
+        }),
+      );
+      expect(mock.sendSuperAgentMessage).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-testid="superagent-chat-pane"]')?.textContent).toContain('Master');
+    } finally {
+      applyDeckThemeSelection('system', 'light');
+      document.documentElement.removeAttribute('data-theme');
+      document.documentElement.removeAttribute('data-deck-theme');
+      document.documentElement.classList.remove('dark');
+    }
+  });
+
+  it('locates dispatch receipts without altering master recipient, supports follow-up tags, and restores focus on DetailDrawer Esc', async () => {
+    const idleCard = makeCard('p_idle_loc', 'IdleTarget', 'idle');
+    const alphaConvA = {
+      conversationId: 'conv-alpha-a',
+      projectId: 'p_alpha',
+      title: 'Worker A 主线修复',
+      preview: '执行中 A',
+      workspaceUris: [] as string[],
+      workspacePaths: [] as string[],
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      source: 'cascade',
+      agentName: 'worker',
+      parentConversationId: '',
+      nestingDepth: 0,
+      stepCount: 4,
+      lastModifiedTime: '2026-12-14T03:00:00Z',
+      lastModifiedMs: Date.now(),
+      notFullyIdle: true,
+      killed: false,
+      lastUserInputTime: '2026-12-14T03:00:00Z',
+      lastUserInputMs: Date.now(),
+      lastUserInputStepIndex: 0,
+      groupId: '',
+    };
+    const alphaConvB = {
+      conversationId: 'conv-alpha-b',
+      projectId: 'p_alpha',
+      title: 'Worker B 独立单测',
+      preview: '执行中 B',
+      workspaceUris: [] as string[],
+      workspacePaths: [] as string[],
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      source: 'cascade',
+      agentName: 'worker',
+      parentConversationId: '',
+      nestingDepth: 0,
+      stepCount: 5,
+      lastModifiedTime: '2026-12-14T03:01:00Z',
+      lastModifiedMs: Date.now(),
+      notFullyIdle: false,
+      killed: false,
+      lastUserInputTime: '2026-12-14T03:01:00Z',
+      lastUserInputMs: Date.now(),
+      lastUserInputStepIndex: 0,
+      groupId: '',
+    };
+    const alphaCard: ProjectDeckCard = {
+      ...makeCard('p_alpha', 'ProjAlpha', 'working'),
+      activeConversations: [alphaConvA, alphaConvB],
+    };
+
+    const state: DeckLiveState = {
+      ...makeMockState([alphaCard, idleCard], 'global'),
+      superAgentThreads: [
+        {
+          conversationId: 'conv-sa-master',
+          title: 'Master',
+          role: 'superagent',
+          primaryProjectId: 'outside-of-project',
+          primaryProjectName: '全局',
+          linkedProjectIds: ['p_alpha', 'p_idle_loc'],
+          linkedProjectNames: ['ProjAlpha', 'IdleTarget'],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 5,
+          lastModifiedTime: '2026-12-14T03:01:00Z',
+          lastModifiedMs: Date.now(),
+          preview: '',
+          dispatchedCount: 3,
+          turnCount: 2,
+        },
+      ],
+    };
+
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      getTicketDetailImpl: async ({ conversationId }) => ({
+        ticket: alphaCard.activeTicket ?? null,
+        project: alphaCard.project,
+        assignments: [],
+        reports: [],
+        attentions: [],
+        audits: [],
+        events: [],
+        liveSnapshots: [],
+        evidence: null,
+        conversations: [
+          conversationId === 'conv-alpha-b' ? alphaConvB : alphaConvA,
+        ],
+        summaryPacket: alphaCard.summaryPacket,
+        turnDigest: alphaCard.turnDigest,
+        memories: [],
+        catalogSessions: [],
+      }),
+      threadById: {
+        'conv-sa-master': {
+          conversationId: 'conv-sa-master',
+          title: 'Master',
+          role: 'superagent',
+          primaryProjectId: 'outside-of-project',
+          primaryProjectName: '全局',
+          linkedProjectIds: ['p_alpha', 'p_idle_loc'],
+          linkedProjectNames: ['ProjAlpha', 'IdleTarget'],
+          isRunning: false,
+          fileExists: true,
+          turnCount: 1,
+          dispatchLinks: [],
+          messages: [
+            {
+              id: 'd-1',
+              role: 'dispatch',
+              text: '新派发 B 会话',
+              stepIndex: 2,
+              timestamp: '2026-12-14T03:00:10Z',
+              dispatchLink: {
+                ticketId: 'tkt-b',
+                projectId: 'p_alpha',
+                projectName: 'ProjAlpha',
+                title: '补齐单测 B',
+                targetConversationId: 'conv-alpha-b',
+                assignmentId: 'asg-b-99',
+                dispatchKind: 'reuse',
+                sessionTitle: 'Worker B 独立单测',
+                auditStatus: 'pass_offline',
+                mode: 'direct_rpc',
+                stepIndex: 2,
+                timestamp: '2026-12-14T03:00:10Z',
+              },
+            },
+            {
+              id: 'd-2',
+              role: 'dispatch',
+              text: '部分派发失败',
+              stepIndex: 3,
+              timestamp: '2026-12-14T03:00:20Z',
+              dispatchLink: {
+                ticketId: null,
+                projectId: 'p_idle_loc',
+                projectName: 'IdleTarget',
+                title: '空闲项目重试',
+                targetConversationId: null,
+                dispatchKind: 'failed',
+                error: '目标会话正在执行中，派发已拦截',
+                mode: 'direct_rpc',
+                stepIndex: 3,
+                timestamp: '2026-12-14T03:00:20Z',
+              },
+            },
+          ],
+        },
+      },
+    });
+
+    const rootEl = document.createElement('div');
+    container = rootEl;
+    document.body.appendChild(rootEl);
+    root = createRoot(rootEl);
+
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+
+    // 1) 回执卡正确渲染 dispatchKind、assignmentId、sessionTitle、auditStatus 与失败原因
+    const receipts = rootEl.querySelectorAll('[data-testid="dispatch-link-card"]');
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]?.textContent).toContain('复用会话');
+    expect(receipts[0]?.textContent).toContain('asg-b-99');
+    expect(receipts[0]?.textContent).toContain('离线通过');
+    expect(receipts[1]?.querySelector('[data-testid="dispatch-link-error"]')?.textContent).toContain(
+      '目标会话正在执行中',
+    );
+
+    // 2) 点击第 1 条回执只高亮右栏 ProjAlpha & conv-alpha-b，发消息仍发到 Master
+    await act(async () => {
+      (receipts[0] as HTMLElement).click();
+    });
+    expect(
+      rootEl.querySelector('[data-node-id="proj-p_alpha"]')?.getAttribute('data-located'),
+    ).toBe('true');
+    expect(
+      rootEl.querySelector('[data-worker-conv-id="conv-alpha-b"]')?.getAttribute('data-located'),
+    ).toBe('true');
+    expect(
+      rootEl.querySelector('[data-worker-conv-id="conv-alpha-a"]')?.getAttribute('data-located'),
+    ).toBe('false');
+
+    // 点击第 2 条失败回执（归属空闲项目）会自动展开空闲组并高亮项目本身
+    await act(async () => {
+      (receipts[1] as HTMLElement).click();
+    });
+    expect(
+      rootEl.querySelector('[data-node-id="proj-p_idle_loc"]')?.getAttribute('data-located'),
+    ).toBe('true');
+
+    const input = rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeValue(input, '普通指令仍在主控');
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement).click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: 'conv-sa-master', message: '普通指令仍在主控' }),
+    );
+
+    // 3) DetailDrawer Esc 关闭并恢复触发按钮焦点；「让主控跟进」挂载可移除标签，收件人仍为主控
+    const detailBtn = rootEl.querySelector(
+      '[data-worker-conv-id="conv-alpha-a"] button.btn-primary',
+    ) as HTMLButtonElement | null;
+    expect(detailBtn).not.toBeNull();
+    detailBtn!.focus();
+    expect(document.activeElement).toBe(detailBtn);
+
+    await act(async () => {
+      detailBtn!.click();
+    });
+    expect(rootEl.querySelector('.detail-drawer')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(rootEl.querySelector('.detail-drawer')).toBeNull();
+    expect(document.activeElement).toBe(detailBtn);
+
+    // 再次打开详情点击「让主控跟进」，可移除，重新挂载后随消息一并发送给主控
+    await act(async () => {
+      detailBtn!.click();
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="drawer-follow-up-btn"]') as HTMLButtonElement).click();
+    });
+    expect(rootEl.querySelector('[data-testid="master-context-tag"]')?.textContent).toContain(
+      'ProjAlpha ›',
+    );
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="remove-master-context-btn"]') as HTMLButtonElement).click();
+    });
+    expect(rootEl.querySelector('[data-testid="master-context-tag"]')).toBeNull();
+
+    await act(async () => {
+      detailBtn!.click();
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="drawer-follow-up-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      setNativeValue(
+        rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement,
+        '请主控核查进展',
+      );
+    });
+    mock.sendSuperAgentMessage.mockClear();
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement).click();
+    });
+    expect(mock.sendSuperAgentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-sa-master',
+        message: expect.stringContaining('[跟进上下文：项目=ProjAlpha (p_alpha)'),
+      }),
+    );
+  });
+
+  it('isolates Worker direct chat drafts, guards busy & stale fetches, skips empty return sync, and deduplicates return summary sync', async () => {
+    const betaCard: ProjectDeckCard = {
+      ...makeCard('p_beta', 'ProjBeta', 'working'),
+      activeConversations: [
+        {
+          conversationId: 'conv-beta-a',
+          projectId: 'p_beta',
+          title: 'Worker A',
+          preview: '',
+          workspaceUris: [],
+          workspacePaths: [],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          source: 'cascade',
+          agentName: 'worker',
+          parentConversationId: '',
+          nestingDepth: 0,
+          stepCount: 3,
+          lastModifiedTime: '2026-12-14T03:10:00Z',
+          lastModifiedMs: Date.now(),
+          notFullyIdle: false,
+          killed: false,
+          lastUserInputTime: '2026-12-14T03:10:00Z',
+          lastUserInputMs: Date.now(),
+          lastUserInputStepIndex: 0,
+          groupId: '',
+        },
+        {
+          conversationId: 'conv-beta-b',
+          projectId: 'p_beta',
+          title: 'Worker B',
+          preview: '',
+          workspaceUris: [],
+          workspacePaths: [],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          source: 'cascade',
+          agentName: 'worker',
+          parentConversationId: '',
+          nestingDepth: 0,
+          stepCount: 4,
+          lastModifiedTime: '2026-12-14T03:11:00Z',
+          lastModifiedMs: Date.now(),
+          notFullyIdle: false,
+          killed: false,
+          lastUserInputTime: '2026-12-14T03:11:00Z',
+          lastUserInputMs: Date.now(),
+          lastUserInputStepIndex: 0,
+          groupId: '',
+        },
+      ],
+    };
+
+    const state: DeckLiveState = {
+      ...makeMockState([betaCard], 'global'),
+      superAgentThreads: [
+        {
+          conversationId: 'conv-master-b',
+          title: 'Master B',
+          role: 'superagent',
+          primaryProjectId: 'outside-of-project',
+          primaryProjectName: '全局',
+          linkedProjectIds: ['p_beta'],
+          linkedProjectNames: ['ProjBeta'],
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          isRunning: false,
+          stepCount: 2,
+          lastModifiedTime: '2026-12-14T03:11:00Z',
+          lastModifiedMs: Date.now(),
+          preview: '',
+          dispatchedCount: 0,
+          turnCount: 1,
+        },
+      ],
+    };
+
+    let resolveLateA: ((p: ConversationThreadPayload) => void) | null = null;
+    let sendCallSeq = 0;
+    const mock = createMockBridge({
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      surfaceHint: 'global',
+      state,
+      getTicketDetailImpl: async ({ conversationId }) => ({
+        ticket: betaCard.activeTicket ?? null,
+        project: betaCard.project,
+        assignments: [],
+        reports: [],
+        attentions: [],
+        audits: [],
+        events: [],
+        liveSnapshots: [],
+        evidence: null,
+        conversations: [
+          betaCard.activeConversations.find((c) => c.conversationId === conversationId) ??
+            betaCard.activeConversations[1]!,
+        ],
+        summaryPacket: betaCard.summaryPacket,
+        turnDigest: betaCard.turnDigest,
+        memories: [],
+        catalogSessions: [],
+      }),
+      getConversationThreadImpl: async ({ conversationId }) => {
+        if (conversationId === 'conv-beta-a') {
+          return await new Promise<ConversationThreadPayload>((resolve) => {
+            resolveLateA = resolve;
+          });
+        }
+        return {
+          conversationId,
+          title: conversationId === 'conv-beta-b' ? 'Worker B Thread' : 'Master B',
+          role: conversationId === 'conv-master-b' ? 'superagent' : 'project',
+          primaryProjectId: conversationId === 'conv-master-b' ? 'outside-of-project' : 'p_beta',
+          primaryProjectName: conversationId === 'conv-master-b' ? '全局' : 'ProjBeta',
+          linkedProjectIds: ['p_beta'],
+          linkedProjectNames: ['ProjBeta'],
+          isRunning: false,
+          fileExists: true,
+          turnCount: 1,
+          messages: [
+            {
+              id: `msg-${conversationId}`,
+              role: 'assistant',
+              text: conversationId === 'conv-beta-b' ? 'B 线程消息' : '主控消息',
+              stepIndex: 1,
+              timestamp: '2026-12-14T03:11:00Z',
+            },
+          ],
+          dispatchLinks: [],
+        };
+      },
+      sendSuperAgentMessageImpl: async (params): Promise<UiSendChatResult> => {
+        sendCallSeq += 1;
+        // 第 1 次直聊 B 模拟忙态拦截；第 2 次直聊 B 成功；返回同步第 1 次失败，第 2 次重试后入队成功
+        if (params.conversationId === 'conv-beta-b' && sendCallSeq === 1) {
+          return {
+            mode: 'busy',
+            conversationId: 'conv-beta-b',
+            delivered: false,
+            targetBusy: true,
+            targetRunState: 'RUNNING',
+            error: 'Worker B 正在执行中（未入队）',
+            lsSource: 'daemon_hub',
+          };
+        }
+        if (params.conversationId === 'conv-beta-b') {
+          return {
+            mode: 'sent_existing',
+            conversationId: 'conv-beta-b',
+            delivered: true,
+            lsSource: 'daemon_hub',
+          };
+        }
+        if (params.conversationId === 'conv-master-b' && sendCallSeq === 3) {
+          return {
+            mode: 'unavailable',
+            conversationId: 'conv-master-b',
+            delivered: false,
+            error: '主控网络暂时不可达',
+            lsSource: 'none',
+          };
+        }
+        return {
+          mode: 'busy',
+          conversationId: params.conversationId ?? null,
+          delivered: false,
+          queued: true,
+          targetBusy: true,
+          deliveryId: 'bdlv-sync-1',
+          lsSource: 'daemon_hub',
+        };
+      },
+    });
+
+    const rootEl = document.createElement('div');
+    container = rootEl;
+    document.body.appendChild(rootEl);
+    root = createRoot(rootEl);
+
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+
+    // 1) 在主控写一段未发送草稿与附件，随后打开 A 空直聊直接返回（空直聊不回传，主控草稿与附件保持完整）
+    const masterInput = rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeValue(masterInput, '主控未发完草稿');
+    });
+    const fileInput = rootEl.querySelector('[data-testid="composer-file-input"]') as HTMLInputElement;
+    const mockFile = new File([new Uint8Array([137, 80, 78, 71])], 'master-note.png', {
+      type: 'image/png',
+    });
+    Object.defineProperty(fileInput, 'files', { value: [mockFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(rootEl.querySelector('[data-testid="composer-attachments"]')?.textContent).toContain(
+      'master-note.png',
+    );
+
+    const workers = rootEl.querySelectorAll('[data-node-id^="worker-p_beta-"]');
+    expect(workers).toHaveLength(2);
+    await act(async () => {
+      (
+        rootEl.querySelector('[data-worker-conv-id="conv-beta-a"] button.btn-primary') as HTMLButtonElement
+      ).click();
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="drawer-direct-chat-btn"]') as HTMLButtonElement).click();
+    });
+    expect(rootEl.querySelector('[data-testid="direct-chat-banner"]')?.textContent).toContain(
+      'ProjBeta › Worker A',
+    );
+    expect(
+      (rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement).value,
+    ).toBe('');
+    expect(rootEl.querySelector('[data-testid="composer-attachments"]')).toBeNull();
+
+    // 空直聊点击返回：不发回传请求，且主控草稿和附件完整保留
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="return-to-master-btn"]') as HTMLButtonElement).click();
+    });
+    expect(mock.sendSuperAgentMessage).not.toHaveBeenCalled();
+    expect(
+      (rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement).value,
+    ).toBe('主控未发完草稿');
+    expect(rootEl.querySelector('[data-testid="composer-attachments"]')?.textContent).toContain(
+      'master-note.png',
+    );
+
+    // 2) 迟到响应防护：先切入 B（快速），再结算此前迟到的 A 响应，B 线程不被 A 覆盖
+    await act(async () => {
+      (
+        rootEl.querySelector('[data-testid="worker-inspect-btn-1"]') as HTMLButtonElement
+      ).click();
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="drawer-direct-chat-btn"]') as HTMLButtonElement).click();
+    });
+    expect(rootEl.querySelector('[data-testid="direct-chat-banner"]')?.textContent).toContain(
+      'Worker B',
+    );
+    expect(rootEl.textContent).toContain('B 线程消息');
+
+    await act(async () => {
+      resolveLateA?.({
+        conversationId: 'conv-beta-a',
+        title: 'Worker A 迟到',
+        role: 'project',
+        primaryProjectId: 'p_beta',
+        primaryProjectName: 'ProjBeta',
+        linkedProjectIds: ['p_beta'],
+        linkedProjectNames: ['ProjBeta'],
+        isRunning: false,
+        fileExists: true,
+        turnCount: 1,
+        messages: [
+          {
+            id: 'msg-late-a',
+            role: 'assistant',
+            text: '不该出现的迟到 A 消息',
+            stepIndex: 1,
+            timestamp: '2026-12-14T03:10:00Z',
+          },
+        ],
+        dispatchLinks: [],
+      });
+    });
+    expect(rootEl.textContent).not.toContain('不该出现的迟到 A 消息');
+    expect(rootEl.textContent).toContain('B 线程消息');
+
+    // 3) B 直聊遇忙保留草稿（且不宣称入队），再重发成功
+    const bInput = rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setNativeValue(bInput, '请补充空值单测');
+    });
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement).click();
+    });
+    expect(rootEl.textContent).toContain('Worker B 正在执行中（未入队）');
+    expect(
+      (rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement).value,
+    ).toBe('请补充空值单测');
+
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement).click();
+    });
+    expect(
+      (rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement).value,
+    ).toBe('');
+
+    // 4) 返回主控：恢复主控草稿；首次同步失败不显示已同步；点击重试后使用同 dedupeKey 入队
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="return-to-master-btn"]') as HTMLButtonElement).click();
+    });
+    expect(
+      (rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement).value,
+    ).toBe('主控未发完草稿');
+
+    const failBanner = rootEl.querySelector('[data-testid="return-sync-banner"]');
+    expect(failBanner?.getAttribute('data-sync-state')).toBe('failed');
+    expect(failBanner?.textContent).toContain('主控网络暂时不可达');
+    expect(failBanner?.textContent).not.toContain('已送达');
+
+    const retryBtn = rootEl.querySelector('[data-testid="retry-return-sync-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      retryBtn.click();
+    });
+    const queuedBanner = rootEl.querySelector('[data-testid="return-sync-banner"]');
+    expect(queuedBanner?.getAttribute('data-sync-state')).toBe('pending_busy');
+    expect(queuedBanner?.textContent).toContain('Outbox');
+
+    const syncCalls = mock.sendSuperAgentMessage.mock.calls.filter(
+      (c) => c[0]?.conversationId === 'conv-master-b',
+    );
+    expect(syncCalls).toHaveLength(2);
+    expect(syncCalls[0]?.[0]?.dedupeKey).toBe(syncCalls[1]?.[0]?.dedupeKey);
+    expect(syncCalls[0]?.[0]?.enqueueOnBusy).toBe(true);
+  });
+
+  it('distinguishes revise delivery state without premature status, enforces double-submit lock, and deduplicates event-driven SVG flows', async () => {
+    const revPendingCard: ProjectDeckCard = {
+      ...makeCard('p_rev', 'ProjRevise', 'review', { withAudit: true }),
+      latestAudit: {
+        ...makeCard('p_rev', 'ProjRevise', 'review', { withAudit: true }).latestAudit!,
+        auditTier: 'deep_ai',
+        deepStatus: 'completed',
+        recommendation: 'revise',
+        verdict: 'incomplete',
+      },
+      reviseStatus: {
+        deliveryId: 'bdlv-rev-1',
+        auditId: 'aud-rev-1',
+        status: 'pending',
+        round: 1,
+        maxRounds: 2,
+        lastError: 'target_busy:RUNNING',
+        updatedAt: '2026-12-14T04:00:00Z',
+      },
+    };
+    const appCard: ProjectDeckCard = {
+      ...makeCard('p_app', 'ProjApprove', 'review', { withAudit: true }),
+      latestAudit: {
+        ...makeCard('p_app', 'ProjApprove', 'review', { withAudit: true }).latestAudit!,
+        auditTier: 'deep_ai',
+        deepStatus: 'completed',
+        recommendation: 'approve',
+        verdict: 'pass_offline',
+      },
+    };
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains('tree-stage')) {
+          return { left: 0, top: 0, right: 900, bottom: 700, width: 900, height: 700, x: 0, y: 0, toJSON: () => ({}) };
+        }
+        const nid = this.getAttribute('data-node-id');
+        if (nid) {
+          const offset = nid.startsWith('audit') ? 600 : nid === 'hub' ? 300 : 120;
+          return { left: offset, top: 80, right: offset + 120, bottom: 160, width: 120, height: 80, x: offset, y: 80, toJSON: () => ({}) };
+        }
+        return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+      });
+
+    try {
+      const baseState: DeckLiveState = {
+        ...makeMockState([revPendingCard, appCard], 'global'),
+        recentEvents: [
+          {
+            id: 101,
+            conversationId: 'conv_p_rev',
+            projectId: 'p_rev',
+            eventType: 'audit',
+            payload: { verdict: 'incomplete', recommendation: 'revise' },
+            createdAt: '2026-12-14T04:00:00Z',
+          },
+        ],
+      };
+
+      let resolveCtrl: (() => void) | null = null;
+      let currentLive = baseState;
+      const mock = createMockBridge({
+        capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+        surfaceHint: 'global',
+        state: baseState,
+        getLiveStateImpl: async () => currentLive,
+      });
+      mock.controlTicket.mockImplementation(
+        async () =>
+          await new Promise<Record<string, unknown>>((resolve) => {
+            resolveCtrl = () => resolve({});
+          }),
+      );
+
+      const rootEl = document.createElement('div');
+      container = rootEl;
+      document.body.appendChild(rootEl);
+      root = createRoot(rootEl);
+
+      await act(async () => {
+        root!.render(<App bridgeFactory={() => mock.bridge} initialState={baseState} pollIntervalMs={0} />);
+      });
+
+      // 1) pending 整改不得显示「正在整改」，approve 明确标注「二审建议放行」，且首次加载基线事件不触发 .link-flow-once
+      const revBadge = rootEl.querySelector('[data-testid="revise-status-p_rev"]');
+      expect(revBadge?.textContent).toContain('整改待投递');
+      expect(revBadge?.textContent).not.toContain('正在整改');
+      expect(rootEl.querySelector('[data-testid="card-revise-status"]')?.textContent).not.toContain(
+        '正在整改',
+      );
+      expect(rootEl.querySelector('[data-testid="audit-approve-hint-p_app"]')?.textContent).toContain(
+        '二审建议放行',
+      );
+      expect(rootEl.querySelectorAll('[data-testid="event-flow-pulse"]')).toHaveLength(0);
+
+      // 2) 当投递变为 sent 时才显示「正在整改」/「已送达整改」，且仅对新增事件 ID 触发一次单次动画
+      const sentState: DeckLiveState = {
+        ...makeMockState(
+          [
+            {
+              ...revPendingCard,
+              reviseStatus: {
+                ...revPendingCard.reviseStatus!,
+                status: 'sent',
+                lastError: null,
+              },
+            },
+            appCard,
+          ],
+          'global',
+        ),
+        recentEvents: [
+          ...baseState.recentEvents,
+          {
+            id: 102,
+            conversationId: 'conv_p_rev',
+            projectId: 'p_rev',
+            eventType: 'audit',
+            payload: { verdict: 'incomplete', recommendation: 'revise' },
+            createdAt: '2026-12-14T04:01:00Z',
+          },
+        ],
+      };
+      currentLive = sentState;
+      await act(async () => {
+        (rootEl.querySelector('.tree-header button.btn-accent') as HTMLButtonElement).click();
+      });
+
+      expect(rootEl.querySelector('[data-testid="revise-status-p_rev"]')?.textContent).toContain(
+        '已送达整改',
+      );
+      expect(rootEl.querySelector('[data-testid="card-revise-status"]')?.textContent).toContain(
+        '正在整改',
+      );
+      const pulses = rootEl.querySelectorAll('[data-testid="event-flow-pulse"]');
+      expect(pulses).toHaveLength(1);
+      expect(pulses[0]?.getAttribute('data-event-key')).toBe('ev-102');
+      expect(pulses[0]?.getAttribute('data-variant')).toBe('revise');
+
+      // 3) 连续点击两次批准按钮：防重锁确保期间只发送一次 controlTicket 请求
+      const approveBtn = rootEl.querySelector(
+        '[data-testid="audit-ack-p_app"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        approveBtn.click();
+        approveBtn.click();
+      });
+      expect(mock.controlTicket).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        resolveCtrl?.();
+      });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+});
+
+describe('P3-4 Bridge Ops UI & top-bar alert', () => {
+  it('displays topbar-bridge-alert on pending/failed/circuitOpen and opens Bridge Ops with 5 statuses, retry lock, dirty-policy preservation, and error surfacing', async () => {
+    const caps: HostCapabilitiesSummary = {
+      canCallTools: true,
+      canMessage: false,
+      canUpdateContext: false,
+    };
+    const policy = {
+      notifyWorkerOnResolve: true,
+      wakeOnAttention: true,
+      wakeOnStalled: true,
+      wakeOnAuditHighRisk: true,
+      wakeOnWorkerReady: false,
+      wakeOnReportOverdue: false,
+      coalesceWindowSec: 10,
+      cooldownSec: 30,
+      maxWakeupsPerHour: 20,
+      pollIntervalSec: 4,
+    };
+    const deliveries: readonly BridgeDeliveryRecord[] = [
+      { id: 'd-pend', dedupeKey: 'k1', direction: 'to_commander', targetConversationId: 'conv-m-1111', sourceTicketId: 't-1', sourceConversationId: 'conv-w-1', triggerType: 'worker_attention', payloadText: '', payloadPreview: '待拍板', status: 'pending', attemptCount: 1, nextRetryAt: null, lastError: 'target_busy:RUNNING', createdAt: '2026-12-14T00:00:00Z', sentAt: null },
+      { id: 'd-sent', dedupeKey: 'k2', direction: 'to_worker', targetConversationId: 'conv-w-2222', sourceTicketId: 't-1', sourceConversationId: null, triggerType: 'attention_resolved', payloadText: '', payloadPreview: '已拍板', status: 'sent', attemptCount: 1, nextRetryAt: null, lastError: null, createdAt: '2026-12-14T00:00:00Z', sentAt: '2026-12-14T00:01:00Z' },
+      { id: 'd-fail', dedupeKey: 'k3', direction: 'to_commander', targetConversationId: 'conv-m-1111', sourceTicketId: 't-1', sourceConversationId: 'conv-w-2', triggerType: 'audit_high_risk', payloadText: '', payloadPreview: '高危告警', status: 'failed', attemptCount: 10, nextRetryAt: null, lastError: 'LS 503 unavailable', createdAt: '2026-12-14T00:02:00Z', sentAt: null },
+      { id: 'd-skip', dedupeKey: 'k4', direction: 'to_worker', targetConversationId: 'conv-w-2222', sourceTicketId: 't-1', sourceConversationId: null, triggerType: 'audit_revise', payloadText: '', payloadPreview: '退回整改', status: 'skipped', attemptCount: 1, nextRetryAt: null, lastError: 'no_session', createdAt: '2026-12-14T00:03:00Z', sentAt: null },
+      { id: 'd-supp', dedupeKey: 'k5', direction: 'to_commander', targetConversationId: 'conv-m-1111', sourceTicketId: 't-1', sourceConversationId: 'conv-w-3', triggerType: 'worker_stalled', payloadText: '', payloadPreview: '卡死压制', status: 'suppressed', attemptCount: 0, nextRetryAt: null, lastError: 'hourly_quota_exceeded', createdAt: '2026-12-14T00:04:00Z', sentAt: null },
+    ];
+
+    const baseState = makeMockState([makeCard('p1', 'ProjAlpha', 'idle')], 'global');
+    const cleanStatus = {
+      enabled: true,
+      leaseHeld: true,
+      masterConversationId: 'conv-m-1111',
+      pendingCount: 0,
+      failedCount: 0,
+      sentLastHour: 1,
+      maxWakeupsPerHour: 20,
+      circuitOpen: false,
+      lastError: null,
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    container = host;
+    const mountedRoot = createRoot(host);
+    root = mountedRoot;
+
+    const renderWithStatus = async (key: string, status: typeof cleanStatus) => {
+      const state: DeckLiveState = { ...baseState, bridgeStatus: status };
+      const b = createMockBridge({ state, capabilities: caps, surfaceHint: 'global' });
+      await act(async () => {
+        mountedRoot.render(
+          <App
+            key={key}
+            bridgeFactory={() => b.bridge}
+            initialState={state}
+            initialSurface="global"
+            initialCapabilities={caps}
+            pollIntervalMs={0}
+          />,
+        );
+      });
+    };
+
+    // 1. 无积压、无失败且未熔断时不展示顶栏告警
+    await renderWithStatus('clean', cleanStatus);
+    expect(host.querySelector('[data-testid="topbar-bridge-alert"]')).toBeNull();
+
+    // 2. pendingCount > 0 且 failedCount === 0 时提示“待补发”
+    await renderWithStatus('pending', { ...cleanStatus, pendingCount: 3, failedCount: 0 });
+    expect(host.querySelector('[data-testid="topbar-bridge-alert"]')?.textContent).toContain('待补发 3');
+
+    // 3. circuitOpen 时提示“事件桥已熔断”
+    await renderWithStatus('circuit', { ...cleanStatus, circuitOpen: true });
+    expect(host.querySelector('[data-testid="topbar-bridge-alert"]')?.textContent).toContain('事件桥已熔断');
+
+    // 4. 仅 failedCount > 0 且无 pending 积压时仍提示“投递失败 1”，点击打开 SettingsPanel Bridge Ops
+    let resolveRetry: (() => void) | null = null;
+    let shouldFailSave = false;
+    const stateFailedOnly: DeckLiveState = {
+      ...baseState,
+      bridgeStatus: { ...cleanStatus, pendingCount: 0, failedCount: 1, sentLastHour: 2 },
+    };
+    const b2 = createMockBridge({
+      state: stateFailedOnly,
+      capabilities: caps,
+      surfaceHint: 'global',
+      controlBridgeImpl: async (params: UiBridgeControlInput): Promise<UiBridgeControlResult> => {
+        if (params.action === 'retry') {
+          await new Promise<void>((r) => {
+            resolveRetry = r;
+          });
+        }
+        if (params.action === 'update_policy' && shouldFailSave) {
+          throw new Error('bridge_write_denied');
+        }
+        const nextPolicy =
+          params.action === 'update_policy' && params.policy ? { ...policy, ...params.policy } : policy;
+        return {
+          bridgeStatus: stateFailedOnly.bridgeStatus!,
+          policy: nextPolicy,
+          deliveries,
+        };
+      },
+    });
+    await act(async () => {
+      mountedRoot.render(
+        <App
+          key="failed-only"
+          bridgeFactory={() => b2.bridge}
+          initialState={stateFailedOnly}
+          initialSurface="global"
+          initialCapabilities={caps}
+          pollIntervalMs={0}
+        />,
+      );
+    });
+    const alertBtn = host.querySelector<HTMLButtonElement>('[data-testid="topbar-bridge-alert"]');
+    expect(alertBtn).not.toBeNull();
+    expect(alertBtn?.textContent).toContain('投递失败 1');
+
+    await act(async () => {
+      alertBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const listEl = host.querySelector('[data-testid="bridge-deliveries-list"]');
+    expect(listEl?.textContent).toContain('等待投递');
+    expect(listEl?.textContent).toContain('已发送');
+    expect(listEl?.textContent).toContain('投递失败');
+    expect(listEl?.textContent).toContain('已跳过');
+    expect(listEl?.textContent).toContain('策略压制');
+
+    // 验证单行重试期间按钮进入锁定文案“重试中...”
+    const retryBtn = host.querySelector<HTMLButtonElement>('[data-testid="bridge-retry-d-fail"]');
+    expect(retryBtn).not.toBeNull();
+    await act(async () => {
+      retryBtn?.click();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="bridge-retry-d-fail"]')?.textContent).toBe('重试中...');
+    expect(
+      host.querySelector<HTMLButtonElement>('[data-testid="bridge-retry-d-fail"]')?.disabled,
+    ).toBe(true);
+    await act(async () => {
+      resolveRetry?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 验证未保存政策字段在点击“刷新队列”时不被远端默认值覆盖
+    const pollInput = host.querySelector<HTMLInputElement>('[data-testid="bridge-policy-poll"]')!;
+    const readyToggle = host.querySelector<HTMLInputElement>(
+      '[data-testid="bridge-policy-wake-ready"]',
+    )!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(pollInput, '15');
+      pollInput.dispatchEvent(new Event('input', { bubbles: true }));
+      pollInput.dispatchEvent(new Event('change', { bubbles: true }));
+      readyToggle.click();
+    });
+    expect(pollInput.value).toBe('15');
+    expect(readyToggle.checked).toBe(true);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="settings-refresh-bridge-btn"]')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="bridge-policy-poll"]')?.value,
+    ).toBe('15');
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="bridge-policy-wake-ready"]')?.checked,
+    ).toBe(true);
+
+    // 验证保存桥接策略失败时弹出 bridge-ops-error，且成功后发出真实值
+    shouldFailSave = true;
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="settings-save-policy-btn"]')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="bridge-ops-error"]')?.textContent).toContain(
+      'bridge_write_denied',
+    );
+
+    shouldFailSave = false;
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="settings-save-policy-btn"]')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="bridge-ops-error"]')).toBeNull();
+    expect(b2.controlBridge).toHaveBeenLastCalledWith({
+      action: 'update_policy',
+      policy: expect.objectContaining({
+        pollIntervalSec: 15,
+        wakeOnWorkerReady: true,
+      }),
+    });
   });
 });

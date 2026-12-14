@@ -30,6 +30,7 @@ description: >-
 - Worker 阶段完工或受阻时，调用 `worker_report(kind="ready"|"blocked")` 提交汇总包，把离线命令验证结果填入 `verifiedOffline`，把硬件/真机/GPU/人工目视待验项填入 `pendingExternal`。
 
 ## 4. 先汇总、后独立二审与拍板收口
-- **一审（确定性初筛）**：受管工单进入 `ready`（`person/review`）或普通业务对话结束一轮时，控制面先执行零 Token 客观轨迹对拍（`[自动对拍]`），展示实际变更文件数、命令数与末条退出码，仅在检出「改后未重测 / 失败仍宣称完成」等硬风险时标红（不再因 `truncated_fields` 噪音误报）。
-- **二审（真·独立 LLM 核查并直报主控）**：开启 `autoLlmAudit` 且已授权记忆建库后，仅对**复杂或易错任务**（多文件代码改动、命中硬风险、报错或未验证改逻辑）在 `outside-of-project` 隔离拉起独立 `auditor` 会话核对需求对齐与测试真实性；纯问答、纯 `.md` 文档、纯样式或已验证单文件微调直接跳过（0 额外 Token）。审核员通过 `ticket_audit_evidence(..., verdict, recommendation, requirementSummary, notifyMaster: true)` 落盘 `[独立二审]` 结论并回传主控（遵守防打断门禁）。已完结的 `superagent-audit` 对话按默认清理策略先归档隐藏、超出最近 10 条或 24 小时后自动清理。
-- **主控裁决与收口**：主控收到独立二审回传后先自行研判（打回整改 / 提炼要点请用户拍板）；严禁把“离线构建/单测通过”表述为“真机/实机验收完成”；用户确认“OK/视为完成/已阅”后调用 `attention_resolve` 闭环清零。
+- **一审（确定性初筛）**：受管工单进入 `ready`（`person/review`）或普通业务对话结束一轮时，控制面先执行零 Token 客观轨迹对拍（`[自动对拍]`），展示实际变更文件数、命令数与末条退出码，仅在检出「改后未重测 / 失败仍宣称完成」等硬风险时标红（不再因 `truncated_fields` 或末尾仅写 `.md` 文档误报）。
+- **二审（真·独立 LLM 核查并直报主控）**：已授权记忆建库后按 `autoAuditPolicy`（推荐默认 `risk_based`，另有 `all_code_changes` / `off`）及 `maxAutoAuditsPerHour` 小时配额熔断（默认 `8/h`）调度；`risk_based` 下仅对高/中风险改动在 `outside-of-project` 隔离拉起独立 `auditor` 会话核对需求对齐与测试真实性，纯问答/纯文档/低风险变动自动跳过（0 额外 Token）。审核员通过 `ticket_audit_evidence(..., verdict, recommendation, requirementSummary, findings, notifyMaster: true)` 落盘 `[独立二审]` 结论、持久化状态并回传主控（通过事件桥 Outbox 遵守防打断与忙态补发）。已完结的 `superagent-audit` 对话按 `auditorCleanupPolicy` 清理。
+- **退回整改与人工验收闭环**：当独立二审给出 `recommendation="revise"` 时，系统自动写入 `direction="to_worker"` 的 `audit_revise` 投递（`dedupeKey="audit_revise:<auditId>"`），不受主控每小时唤醒熔断压制，将结构化 `findings` 与要求发回原 Worker 逐项评估整改并在 `worker_report(kind="ready")` 后复审；达到 `maxAutoReviseRounds` 上限（默认 `2`，范围 `1..5`）或原会话失效时自动停止并升级为人工 `attention`。当 `recommendation="approve"` 时仅展示「二审建议放行」，仍保留人工最终验收（`attention_resolve` / 看板批准）——严禁自动越过实机或人工门槛。
+- **主控裁决与收口**：主控收到独立二审回传后先自行研判或提炼要点请用户拍板（支持通过 `ui_bridge_control` 运维 Outbox 与唤醒策略）；严禁把“离线构建/单测通过”表述为“真机/实机验收完成”；用户确认“OK/视为完成/已阅”后调用 `attention_resolve` 闭环清零。

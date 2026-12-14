@@ -1,3 +1,4 @@
+import { getConversationSummary } from './antigravity-read.js';
 import { classifyModifiedFile, evaluateAuditRisk } from './audit-risk.js';
 import type { LedgerStore } from './db.js';
 import { getTranscriptPath } from './paths.js';
@@ -274,4 +275,106 @@ export function runAutoEvidenceAudit(
   });
 
   return { audit, evidence };
+}
+
+export const DEFAULT_STALE_DEEP_AUDIT_THRESHOLD_MS = 30 * 60 * 1000;
+export const DEFAULT_FINISHED_DEEP_AUDIT_GRACE_MS = 2 * 60 * 1000;
+
+export interface RecoverStaleAuditsOptions {
+  readonly nowMs?: number;
+  readonly staleThresholdMs?: number;
+  readonly finishedGraceMs?: number;
+}
+
+export interface RecoverStaleAuditsResult {
+  readonly completedCount: number;
+  readonly failedAuditIds: readonly string[];
+}
+
+// 回收已结束、被归档或超时的僵尸 deep_status='running'|'queued' 审核记录（绝不覆盖 completed）
+export function recoverStaleDeepAudits(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  opts: RecoverStaleAuditsOptions = {},
+): RecoverStaleAuditsResult {
+  const nowMs = opts.nowMs ?? Date.now();
+  const staleThresholdMs = Math.max(60_000, opts.staleThresholdMs ?? DEFAULT_STALE_DEEP_AUDIT_THRESHOLD_MS);
+  const finishedGraceMs = Math.max(15_000, opts.finishedGraceMs ?? DEFAULT_FINISHED_DEEP_AUDIT_GRACE_MS);
+
+  const pending = store.listAuditsByDeepStatus(['running', 'queued'], 50);
+  if (pending.length === 0) {
+    return { completedCount: 0, failedAuditIds: [] };
+  }
+
+  let completedCount = 0;
+  const failedAuditIds: string[] = [];
+
+  for (const aud of pending) {
+    const audMs = Date.parse(aud.auditedAt) || 0;
+    const convAudits = store.listAuditsByConversation(aud.conversationId, 10);
+    const newerCompleted = convAudits.find(
+      (other) =>
+        other.id !== aud.id &&
+        other.auditTier === 'deep_ai' &&
+        other.deepStatus === 'completed' &&
+        (Date.parse(other.auditedAt) || 0) >= audMs,
+    );
+    if (newerCompleted) {
+      completedCount += store.completeRunningAuditsForConversation(
+        aud.conversationId,
+        newerCompleted.auditorConversationId ?? aud.auditorConversationId,
+      );
+      continue;
+    }
+
+    const ageMs = audMs > 0 ? Math.max(0, nowMs - audMs) : 0;
+    let failReason: string | null = null;
+
+    if (ageMs >= staleThresholdMs) {
+      const mins = Math.max(1, Math.round(staleThresholdMs / 60_000));
+      failReason = `独立二审超时（超过 ${mins} 分钟未回写裁决），已自动回收为失败`;
+    } else if (aud.auditorConversationId) {
+      const auditorSummary = getConversationSummary(paths.summariesDbPath, aud.auditorConversationId);
+      if (auditorSummary) {
+        const stillRunning =
+          !auditorSummary.killed &&
+          (auditorSummary.notFullyIdle || auditorSummary.status === 'CASCADE_RUN_STATUS_RUNNING');
+        if (auditorSummary.killed) {
+          failReason = '独立二审会话已被终止且未提交裁决，已自动回收为失败';
+        } else if (!stillRunning && ageMs >= finishedGraceMs) {
+          failReason = '独立二审会话已结束但未提交裁决，已自动回收为失败';
+        }
+      } else if (
+        store.getMetaValue(`auditor_archived:${aud.auditorConversationId}`) ||
+        store.getMetaValue(`auditor_deleted:${aud.auditorConversationId}`)
+      ) {
+        failReason = '独立二审会话已归档或删除且未提交裁决，已自动回收为失败';
+      }
+    } else if (ageMs >= finishedGraceMs) {
+      failReason = '独立二审未成功绑定审核会话且超过等待期，已自动回收为失败';
+    }
+
+    if (!failReason) continue;
+
+    const failed = store.failStaleAuditIfRunning(aud.id, failReason);
+    if (!failed) continue;
+    failedAuditIds.push(failed.id);
+
+    const projectId =
+      (aud.ticketId ? store.getTicket(aud.ticketId)?.projectId : null) ??
+      getConversationSummary(paths.summariesDbPath, aud.conversationId)?.projectId ??
+      null;
+    store.insertActivityEvent(aud.conversationId, projectId, 'audit', {
+      auditId: failed.id,
+      ticketId: aud.ticketId,
+      verdict: failed.verdict,
+      auditTier: failed.auditTier,
+      deepStatus: 'failed',
+      auditStaleRecovered: true,
+      auditorConversationId: failed.auditorConversationId ?? null,
+      notes: `[自动回收] ${failReason}`,
+    });
+  }
+
+  return { completedCount, failedAuditIds };
 }

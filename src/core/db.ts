@@ -417,16 +417,28 @@ function mapSessionCatalogRow(row: Record<string, unknown>): SessionCatalogRecor
 }
 
 const CJK_STOP_WORDS = new Set([
-  '什么', '这个', '那个', '我们', '你们', '现在', '记得', '怎么', '可以', '一下',
-  '项目', '情况', '最近', '今天', '之前', '问题', '已经', '需要', '进行', '完成',
+  '什么', '这个', '那个', '我们', '你们', '现在', '记得', '怎么', '如何', '为什么',
+  '可以', '一下', '帮忙', '帮我', '看看', '检查', '修改', '项目', '情况', '最近',
+  '今天', '之前', '问题', '已经', '需要', '进行', '完成', '处理', '对比', '重新',
+  '生成', '相关', '所有', '全部', '汇总', '进度', '目前', '继续', '上次', '是否',
+  '哪个', '哪些', '以及', '还有', '这些', '那些', '关于', '方面', '档案', '记录',
+]);
+
+const ASCII_STOP_WORDS_DB = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'what', 'when',
+  'where', 'how', 'please', 'check', 'help', 'make', 'need', 'fix', 'bug',
+  'test', 'run', 'code', 'file', 'files', 'status', 'project', 'task',
 ]);
 
 // 抽取无停用词的中文 2-gram 与英文词元，供 FTS5 精确命中为空时的轻量语义/子串兜底检索
 function buildFallbackTokens(query: string): string[] {
   const lower = query.toLowerCase().trim();
   const terms = new Set<string>();
-  for (const word of lower.match(/[a-z0-9_.-]{2,}/g) ?? []) {
-    if (!CJK_STOP_WORDS.has(word)) terms.add(word);
+  for (const word of lower.match(/[a-z0-9][a-z0-9_.-]{1,}/g) ?? []) {
+    if (/^\d{1,2}$/.test(word) || CJK_STOP_WORDS.has(word) || ASCII_STOP_WORDS_DB.has(word)) {
+      continue;
+    }
+    terms.add(word);
   }
   for (const cjkSeg of lower.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
     if (cjkSeg.length <= 4 && !CJK_STOP_WORDS.has(cjkSeg)) {
@@ -437,7 +449,7 @@ function buildFallbackTokens(query: string): string[] {
       if (!CJK_STOP_WORDS.has(bi)) terms.add(bi);
     }
   }
-  return [...terms].slice(0, 24);
+  return [...terms].slice(0, 32);
 }
 
 export interface CreateTicketInput {
@@ -595,6 +607,7 @@ export interface LedgerStore {
     conversationId: string,
     auditorConversationId?: string | null,
   ): number;
+  failStaleAuditIfRunning(auditId: string, reasonNote: string): AuditRecord | null;
   listAuditsByDeepStatus(statuses: readonly DeepAuditStatus[], limit?: number): AuditRecord[];
   countAutoDeepAuditDispatchesSince(sinceIso: string): number;
   listAuditsByTicket(ticketId: string, limit?: number): AuditRecord[];
@@ -1135,6 +1148,24 @@ export function openLedgerDb(
       return Number(res.changes ?? 0);
     },
 
+    failStaleAuditIfRunning(auditId: string, reasonNote: string): AuditRecord | null {
+      const suffix = `[自动回收] ${reasonNote.trim()}`;
+      const res = db
+        .prepare(
+          `UPDATE audits
+           SET deep_status = 'failed',
+               notes = CASE
+                 WHEN notes = '' THEN ?
+                 WHEN instr(notes, ?) > 0 THEN notes
+                 ELSE notes || char(10) || ?
+               END
+           WHERE id = ?
+             AND deep_status IN ('queued', 'running')`,
+        )
+        .run(suffix, suffix, suffix, auditId);
+      return Number(res.changes ?? 0) > 0 ? this.getAudit(auditId) : null;
+    },
+
     listAuditsByDeepStatus(statuses: readonly DeepAuditStatus[], limit = 30): AuditRecord[] {
       if (statuses.length === 0) return [];
       const placeholders = statuses.map(() => '?').join(', ');
@@ -1302,6 +1333,42 @@ export function openLedgerDb(
             return getMemory(existing.id)!;
           }
 
+          if (factKey === 'system:project_brief') {
+            // 系统生成的项目摘要原地刷新并同步 FTS5，避免每次全量同步积累大量 superseded 历史行
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              db.prepare(
+                `UPDATE project_memories
+                 SET project_name = ?, kind = ?, title = ?, content = ?, verification_tier = ?,
+                     source_type = ?, source_conversation_id = ?, source_ref = ?, evidence = ?,
+                     status = 'active', updated_at = ?
+                 WHERE id = ?`,
+              ).run(
+                input.projectName,
+                input.kind,
+                title,
+                content,
+                verificationTier,
+                sourceType,
+                sourceConversationId,
+                sourceRef,
+                evidence,
+                now,
+                existing.id,
+              );
+              db.prepare('DELETE FROM project_memories_fts WHERE memory_id = ?').run(existing.id);
+              db.prepare(
+                `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
+                 VALUES (?, ?, ?, ?, ?)`,
+              ).run(existing.id, input.projectId, input.projectName, title, content);
+              db.exec('COMMIT');
+              return getMemory(existing.id)!;
+            } catch (err) {
+              db.exec('ROLLBACK');
+              throw err;
+            }
+          }
+
           const newId = input.id ?? createId('mem');
           db.exec('BEGIN IMMEDIATE');
           try {
@@ -1457,7 +1524,7 @@ export function openLedgerDb(
         }
       }
 
-      // 2) 中文 2-gram 与英文词元回退检索（零 LLM、零显存开销）
+      // 2) 中文 2-gram 与英文词元回退检索（结合词元 IDF、ASCII 精确词加权与长文长度归一化去噪）
       const tokens = buildFallbackTokens(query);
       if (tokens.length === 0) return [];
 
@@ -1481,22 +1548,55 @@ export function openLedgerDb(
           .all(...candParams) as Record<string, unknown>[]
       ).map(mapMemoryRow);
 
+      const prepared = candidates.map((mem) => {
+        // 剥离每条 project_brief 标题末尾相同的“项目记忆档案”模板词，防止无区分度词片污染打分
+        const effectiveTitle =
+          mem.kind === 'project_brief'
+            ? mem.title.replace(/\s*项目记忆档案\s*$/u, '').trim()
+            : mem.title;
+        return {
+          mem,
+          headText: `${mem.projectName} ${effectiveTitle}`.toLowerCase(),
+          bodyText: mem.content.toLowerCase(),
+        };
+      });
+
+      const docCount = Math.max(1, prepared.length);
+      const tokenWeights = tokens.map((tok) => {
+        let df = 0;
+        for (const item of prepared) {
+          if (item.headText.includes(tok) || item.bodyText.includes(tok)) {
+            df += 1;
+          }
+        }
+        const idf = df > 0 ? Math.log(1 + docCount / (1 + df)) : 0;
+        const isAscii = /[a-z0-9]/.test(tok);
+        const typeBoost = isAscii ? (tok.length >= 4 ? 2.2 : 1.5) : tok.length >= 3 ? 1.4 : 1.0;
+        return { tok, idf, typeBoost };
+      });
+
       const scored: Array<{ readonly mem: ProjectMemoryRecord; readonly score: number }> = [];
-      for (const mem of candidates) {
-        const headText = `${mem.projectName} ${mem.title}`.toLowerCase();
-        const bodyText = mem.content.toLowerCase();
+      for (const item of prepared) {
+        const longRolloutScale =
+          item.mem.kind === 'codex_rollout' && item.bodyText.length > 600
+            ? 1 / (1 + Math.log1p((item.bodyText.length - 600) / 800) * 0.45)
+            : 1;
         let score = 0;
-        for (const tok of tokens) {
-          if (headText.includes(tok)) score += 3;
-          else if (bodyText.includes(tok)) score += 1;
+        for (const { tok, idf, typeBoost } of tokenWeights) {
+          if (idf <= 0) continue;
+          if (item.headText.includes(tok)) {
+            score += 3 * idf * typeBoost;
+          } else if (item.bodyText.includes(tok)) {
+            score += 1 * idf * typeBoost * longRolloutScale;
+          }
         }
         if (score > 0) {
-          scored.push({ mem, score });
+          scored.push({ mem: item.mem, score });
         }
       }
 
       scored.sort((a, b) => {
-        if (a.score !== b.score) return b.score - a.score;
+        if (Math.abs(a.score - b.score) > 1e-6) return b.score - a.score;
         return b.mem.updatedAt.localeCompare(a.mem.updatedAt);
       });
       return scored.slice(0, limit).map((x) => x.mem);

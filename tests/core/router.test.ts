@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openLedgerDb, type LedgerStore } from '../../src/core/db.js';
-import { extractQueryMatchTerms, routeQueryAcrossProjects } from '../../src/core/router.js';
+import {
+  detectCrossProjectIntent,
+  extractQueryMatchTerms,
+  routeQueryAcrossProjects,
+} from '../../src/core/router.js';
 import type { ConversationSummary, ProjectInfo, ResolvedPaths } from '../../src/core/types.js';
 
 const tempDirs: string[] = [];
@@ -431,6 +435,104 @@ describe('router multi-signal deterministic cross-project scorer', () => {
       );
       expect(safeIdleRoute.confidence).toBe('high');
       expect(safeIdleRoute.safeIdleConversationId).toBe('11111111-aaaa-4bbb-8ccc-000000000001');
+
+      // 21) 跨项目意图识别：绝不返回 high，避免错误锁死单个项目
+      expect(detectCrossProjectIntent('所有 OISCal 相关项目进度汇总')).toBe(true);
+      expect(detectCrossProjectIntent('OISCal_2025 的 Stage 5 进度')).toBe(false);
+      const crossRoute = routeQueryAcrossProjects(store, paths, '汇总所有 AW86100 相关项目的进度', {
+        projects,
+        recentConvs,
+        nowMs,
+      });
+      expect(crossRoute.confidence).not.toBe('high');
+      expect(crossRoute.safeIdleConversationId).toBeNull();
+
+      // 22) 排除「深度审核 ·」衍生会话标题，防止审计会话干扰常规业务会话匹配
+      const auditTrapConvs: ConversationSummary[] = [
+        ...recentConvs,
+        makeConv({
+          conversationId: '77777777-eeee-4fff-8000-000000000007',
+          projectId: 'proj-macro',
+          title: '深度审核 · MobileHost 微信发布审核',
+          preview: '审核发布日志',
+          lastModifiedMs: nowMs - 60_000,
+          notFullyIdle: false,
+        }),
+      ];
+      const excludeAuditRoute = routeQueryAcrossProjects(store, paths, '微信小程序审核结论', {
+        projects,
+        recentConvs: auditTrapConvs,
+        nowMs,
+      });
+      expect(
+        excludeAuditRoute.candidates.some(
+          (c) =>
+            c.projectId === 'proj-macro' && c.reasons.some((r) => r.includes('深度审核')),
+        ),
+      ).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('ignores 1-2 digit numeric error codes when matching ISO date timestamps in unrelated rollouts', () => {
+    const { store, paths } = createRouterTestEnv();
+    try {
+      const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+      const projects: ProjectInfo[] = [
+        makeProject({ id: 'proj-ai', name: 'AI-GirlFriend', folderPaths: ['E:\\AI-GirlFriend'] }),
+        makeProject({ id: 'proj-aw008', name: 'AW86008外发资料', folderPaths: ['D:\\Projects\\AW86008外发资料'] }),
+      ];
+
+      store.saveMemory({
+        projectId: 'proj-ai',
+        projectName: 'AI-GirlFriend',
+        kind: 'codex_rollout',
+        factKey: 'codex:ai-upscaler',
+        title: 'comfyui minimax h3 upscaler guidance',
+        content: '[工作区: E:\\AI-GirlFriend | 更新时间: 2026-11-29T07:13:21]\n排查 ComfyUI 工作流报错问题。',
+      });
+      store.saveMemory({
+        projectId: 'proj-ai',
+        projectName: 'AI-GirlFriend',
+        kind: 'codex_rollout',
+        factKey: 'codex:ai-extra',
+        title: 'wallpaper workflow notes',
+        content: '完全无关的历史记录。',
+      });
+      store.saveMemory({
+        projectId: 'proj-aw008',
+        projectName: 'AW86008外发资料',
+        kind: 'codex_rollout',
+        factKey: 'codex:aw008-v174',
+        title: 'ezviz aw86008 v174 flash package',
+        content: '核对晨安 V1.7.4 烧录专用库、原理图确认与固件包校验。',
+      });
+
+      const recentConvs: ConversationSummary[] = [
+        makeConv({
+          conversationId: 'aaaa1111-0000-4000-8000-000000000001',
+          projectId: 'proj-ai',
+          title: '近期视觉生成会话',
+          lastModifiedMs: nowMs - 30 * 60 * 1000,
+        }),
+        makeConv({
+          conversationId: 'bbbb2222-0000-4000-8000-000000000002',
+          projectId: 'proj-aw008',
+          title: '萤石库',
+          lastModifiedMs: nowMs - 10 * 24 * 60 * 60 * 1000,
+        }),
+      ];
+
+      const { asciiTerms } = extractQueryMatchTerms('晨安原理图烧录报错 -29');
+      expect(asciiTerms).not.toContain('29');
+
+      const routed = routeQueryAcrossProjects(store, paths, '晨安原理图烧录报错 -29', {
+        projects,
+        recentConvs,
+        nowMs,
+      });
+      expect(routed.candidates[0]?.projectName).toBe('AW86008外发资料');
     } finally {
       store.close();
     }

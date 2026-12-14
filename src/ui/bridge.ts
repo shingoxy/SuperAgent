@@ -11,6 +11,7 @@ import type {
   ConversationThreadPayload,
   DeckBridgeStatus,
   DeckLiveState,
+  DeckThemeMode,
   DeckUserSettings,
   MemoryKind,
   MemoryStats,
@@ -70,6 +71,8 @@ export interface UiSendChatInput {
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
   readonly forceInterrupt?: boolean;
+  readonly dedupeKey?: string;
+  readonly enqueueOnBusy?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
@@ -77,6 +80,9 @@ export interface UiSendChatResult {
   readonly mode: 'created_conversation' | 'sent_existing' | 'busy' | 'unavailable';
   readonly conversationId: string | null;
   readonly delivered: boolean;
+  readonly queued?: boolean;
+  readonly deduplicated?: boolean;
+  readonly deliveryId?: string;
   readonly title?: string;
   readonly error?: string;
   readonly targetBusy?: boolean;
@@ -110,8 +116,10 @@ export interface UiSettingsControlInput {
   readonly autoLlmAudit?: boolean;
   readonly autoAuditPolicy?: AutoAuditPolicy;
   readonly maxAutoAuditsPerHour?: number;
+  readonly maxAutoReviseRounds?: number;
   readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
+  readonly themeMode?: DeckThemeMode;
   readonly models?: Partial<RoleModelSettings>;
   readonly includeCodex?: boolean;
 }
@@ -180,6 +188,7 @@ export interface DeckBridge {
   controlTicket(params: {
     readonly action: TicketControlAction;
     readonly ticketId?: string;
+    readonly projectId?: string;
     readonly conversationId?: string;
     readonly attentionId?: string;
     readonly note?: string;
@@ -222,6 +231,43 @@ function localPathToFileUri(localPath: string): string {
 
 const appliedHostVarKeys = new Set<string>();
 let currentAppliedTheme: 'light' | 'dark' | null = null;
+let currentDeckThemeMode: DeckThemeMode = 'system';
+let lastObservedHostTheme: 'light' | 'dark' = 'light';
+
+export function resolveEffectiveDeckTheme(
+  mode: DeckThemeMode,
+  hostTheme: 'light' | 'dark',
+): 'ice' | 'space' | 'aurora' {
+  if (mode === 'ice' || mode === 'space' || mode === 'aurora') return mode;
+  return hostTheme === 'dark' ? 'space' : 'ice';
+}
+
+// 应用 Deck 三主题选择：默认跟随宿主/系统明暗，手选主题优先且不被宿主变更事件覆盖
+export function applyDeckThemeSelection(
+  mode: DeckThemeMode,
+  overrideHostTheme?: 'light' | 'dark' | null,
+): 'ice' | 'space' | 'aurora' {
+  currentDeckThemeMode = mode;
+  if (overrideHostTheme === 'light' || overrideHostTheme === 'dark') {
+    lastObservedHostTheme = overrideHostTheme;
+  }
+  const effective = resolveEffectiveDeckTheme(mode, lastObservedHostTheme);
+  const docTheme: 'light' | 'dark' = effective === 'ice' ? 'light' : 'dark';
+  if (typeof document !== 'undefined') {
+    const docEl = document.documentElement;
+    if (mode !== 'system') {
+      clearAppliedHostVars(docEl);
+      docEl.setAttribute('data-deck-theme-lock', 'manual');
+    } else {
+      docEl.removeAttribute('data-deck-theme-lock');
+    }
+    applyDocumentTheme(docTheme);
+    docEl.classList.toggle('dark', docTheme === 'dark');
+    docEl.setAttribute('data-deck-theme', effective);
+  }
+  currentAppliedTheme = docTheme;
+  return effective;
+}
 
 // 解析宿主 CSS 颜色（#hex / rgb / rgba）的相对亮度 [0, 1]，用于自动识别暗/亮色主题
 export function parseCssColorLuminance(value: string): number | null {
@@ -302,11 +348,22 @@ export function applyThemeContext(
     currentAppliedTheme ?? (prevAttr === 'dark' || prevAttr === 'light' ? prevAttr : null);
 
   if (resolvedTheme) {
-    applyDocumentTheme(resolvedTheme);
-    docEl.classList.toggle('dark', resolvedTheme === 'dark');
-    if (prevTheme && resolvedTheme !== prevTheme && !vars) {
+    lastObservedHostTheme = resolvedTheme;
+  }
+
+  // 若用户已手动锁定主题（冰晶/深空/极光），记录宿主变化供切回“跟随系统”使用，但绝不覆盖手选配色
+  if (currentDeckThemeMode !== 'system') {
+    applyDeckThemeSelection(currentDeckThemeMode, lastObservedHostTheme);
+    return resolvedTheme ?? currentAppliedTheme;
+  }
+
+  if (resolvedTheme) {
+    if (prevTheme && resolvedTheme !== prevTheme) {
       clearAppliedHostVars(docEl);
     }
+    applyDocumentTheme(resolvedTheme);
+    docEl.classList.toggle('dark', resolvedTheme === 'dark');
+    docEl.setAttribute('data-deck-theme', resolvedTheme === 'dark' ? 'space' : 'ice');
     currentAppliedTheme = resolvedTheme;
   }
 
@@ -460,7 +517,11 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         arguments: { ...params },
       });
       if (res.isError) {
-        throw new Error('ui_ticket_control 操作失败');
+        const textMsg = res.content?.find(
+          (item): item is { type: 'text'; text: string } =>
+            item.type === 'text' && typeof (item as { text?: unknown }).text === 'string',
+        )?.text;
+        throw new Error(textMsg || 'ui_ticket_control 操作失败');
       }
       return (res.structuredContent ?? {}) as Record<string, unknown>;
     },

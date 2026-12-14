@@ -5,6 +5,7 @@ import {
 } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
 import {
+  recoverStaleDeepAudits,
   runAutoEvidenceAudit,
   shouldAutoAuditFinishedConversation,
   shouldAutoAuditReadyTicket,
@@ -12,6 +13,7 @@ import {
 import type { ResolvedLsEndpoint } from '../core/ls-discovery.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
+import { loadDeckSettings } from '../core/settings.js';
 import {
   assessProjectForSuperAgent,
   buildSuperAgentBrief,
@@ -36,6 +38,9 @@ import type {
   AttentionRecord,
   AuditEvidence,
   AuditRecord,
+  AuditReviseStatus,
+  BridgeDeliveryRecord,
+  ConversationDispatchLink,
   ConversationSummary,
   ConversationThreadPayload,
   ConversationThreadSummary,
@@ -451,6 +456,8 @@ export function buildLiveState(
     if (evMs > prev) llmAuditMaxMsByProj.set(ev.projectId, evMs);
   }
 
+  recoverStaleDeepAudits(store, paths, { nowMs });
+
   const auditorConvIds = new Set<string>();
   const auditingProjectIds = new Set<string>(opts.activeAuditProjectIds ?? []);
   for (const aud of store.listAuditsByDeepStatus(['running', 'queued'], 50)) {
@@ -548,6 +555,62 @@ export function buildLiveState(
       attentionByTicket.set(att.ticketId, att);
     }
   }
+
+  const maxReviseRounds = (opts.settings ?? loadDeckSettings(paths)).maxAutoReviseRounds ?? 2;
+  const workerReviseDeliveries = store
+    .listBridgeDeliveries({ direction: 'to_worker', limit: 100 })
+    .filter((d) => d.triggerType === 'audit_revise');
+
+  const resolveReviseStatus = (optsRev: {
+    readonly conversationId?: string | null;
+    readonly ticketId?: string | null;
+    readonly latestAudit?: AuditRecord | null;
+  }): AuditReviseStatus | null => {
+    if (
+      optsRev.latestAudit &&
+      optsRev.latestAudit.auditTier === 'deep_ai' &&
+      optsRev.latestAudit.recommendation &&
+      optsRev.latestAudit.recommendation !== 'revise'
+    ) {
+      return null;
+    }
+    const auditMatch = optsRev.latestAudit
+      ? workerReviseDeliveries.find((d) => d.dedupeKey === `audit_revise:${optsRev.latestAudit!.id}`)
+      : undefined;
+    const delivery =
+      auditMatch ??
+      workerReviseDeliveries.find(
+        (d) =>
+          (optsRev.conversationId && d.targetConversationId === optsRev.conversationId) ||
+          (optsRev.ticketId && d.sourceTicketId === optsRev.ticketId),
+      );
+    if (!delivery) return null;
+    const convId = optsRev.conversationId ?? delivery.targetConversationId;
+    const tktId = optsRev.ticketId ?? delivery.sourceTicketId;
+    const scope = tktId ? `tkt:${tktId}:${convId}` : `conv:${convId}`;
+    let round = 1;
+    const rawMeta = store.getMetaValue(`revise_round:${scope}`);
+    if (rawMeta) {
+      try {
+        const parsed = JSON.parse(rawMeta) as { round?: number };
+        if (typeof parsed.round === 'number' && parsed.round > 0) round = parsed.round;
+      } catch {
+        // 损坏计数忽略，回退第 1 轮
+      }
+    }
+    const auditId = delivery.dedupeKey.startsWith('audit_revise:')
+      ? delivery.dedupeKey.slice('audit_revise:'.length)
+      : null;
+    return {
+      deliveryId: delivery.id,
+      auditId,
+      status: delivery.status,
+      round,
+      maxRounds: maxReviseRounds,
+      lastError: delivery.lastError ?? null,
+      updatedAt: delivery.sentAt ?? delivery.createdAt ?? null,
+    };
+  };
 
   const cards: ProjectDeckCard[] = [];
   for (const project of projectMap.values()) {
@@ -781,12 +844,19 @@ export function buildLiveState(
     ];
     const lastActivityMs = activityTimes.length > 0 ? Math.max(...activityTimes) : 0;
 
+    const reviseStatus = resolveReviseStatus({
+      conversationId: primaryConversation?.conversationId ?? latestAudit?.conversationId ?? null,
+      ticketId: activeTicket?.id ?? null,
+      latestAudit,
+    });
+
     cards.push({
       project,
       status,
       pinned: projTickets.some((t) => t.pinned),
       activeTicket,
       ...(auditingProjectIds.has(project.id) ? { deepAuditRunning: true } : {}),
+      ...(reviseStatus ? { reviseStatus } : {}),
       tickets: projTickets,
       pendingAttention,
       latestReport,
@@ -1013,6 +1083,54 @@ export function buildTicketDetail(
         })()
       : null;
 
+  const latestDetailAudit = audits[0] ?? null;
+  let detailReviseStatus: AuditReviseStatus | null = null;
+  if (
+    !latestDetailAudit?.recommendation ||
+    latestDetailAudit.recommendation === 'revise'
+  ) {
+    const revList: BridgeDeliveryRecord[] = store
+      .listBridgeDeliveries({ direction: 'to_worker', limit: 60 })
+      .filter((d) => d.triggerType === 'audit_revise');
+    const matched =
+      (latestDetailAudit
+        ? revList.find((d) => d.dedupeKey === `audit_revise:${latestDetailAudit.id}`)
+        : undefined) ??
+      revList.find(
+        (d) =>
+          (primaryConvId && d.targetConversationId === primaryConvId) ||
+          (ticket && d.sourceTicketId === ticket.id),
+      );
+    if (matched) {
+      const convKey = primaryConvId ?? matched.targetConversationId;
+      const tktKey = ticket?.id ?? matched.sourceTicketId;
+      const scopeKey = tktKey ? `tkt:${tktKey}:${convKey}` : `conv:${convKey}`;
+      let round = 1;
+      const rawRound = store.getMetaValue(`revise_round:${scopeKey}`);
+      if (rawRound) {
+        try {
+          const parsed = JSON.parse(rawRound) as { round?: number };
+          if (typeof parsed.round === 'number' && parsed.round > 0) round = parsed.round;
+        } catch {
+          // 忽略损坏计数
+        }
+      }
+      const settingsMax = loadDeckSettings(paths).maxAutoReviseRounds ?? 2;
+      const auditId = matched.dedupeKey.startsWith('audit_revise:')
+        ? matched.dedupeKey.slice('audit_revise:'.length)
+        : null;
+      detailReviseStatus = {
+        deliveryId: matched.id,
+        auditId,
+        status: matched.status,
+        round,
+        maxRounds: settingsMax,
+        lastError: matched.lastError ?? null,
+        updatedAt: matched.sentAt ?? matched.createdAt ?? null,
+      };
+    }
+  }
+
   return {
     ticket,
     project,
@@ -1025,6 +1143,7 @@ export function buildTicketDetail(
     evidence,
     conversations,
     summaryPacket,
+    ...(detailReviseStatus ? { reviseStatus: detailReviseStatus } : {}),
     turnDigest,
     memories,
     catalogSessions,
@@ -1111,6 +1230,79 @@ export function buildConversationThread(
     ? resolveName(primaryProjectId) ?? primaryProjectId
     : null;
 
+  // 基于真实工单、指派和审计记录回填回执字段，严禁按标题或展示顺序猜测归属
+  const enrichDispatchLink = (link: ConversationDispatchLink): ConversationDispatchLink => {
+    const ticket = link.ticketId ? store.getTicket(link.ticketId) : null;
+    const projectId = link.projectId ?? ticket?.projectId ?? null;
+    const projectName =
+      link.projectName ??
+      ticket?.projectName ??
+      (projectId ? resolveName(projectId) ?? null : null);
+
+    let matchedAssignment: AssignmentRecord | null = null;
+    if (link.targetConversationId) {
+      const byConv = store.getAssignmentByConversation(link.targetConversationId);
+      if (byConv && (!ticket || byConv.ticketId === ticket.id)) {
+        matchedAssignment = byConv;
+      }
+    } else if (ticket) {
+      const candidates = store.listAssignmentsByTicket(ticket.id);
+      if (link.assignmentId) {
+        matchedAssignment = candidates.find((a) => a.id === link.assignmentId) ?? null;
+      } else if (candidates.length === 1) {
+        matchedAssignment = candidates[0] ?? null;
+      }
+    }
+
+    const assignmentId = link.assignmentId ?? matchedAssignment?.id ?? null;
+    const targetConversationId =
+      link.targetConversationId ?? matchedAssignment?.conversationId ?? null;
+    const convSummary = targetConversationId
+      ? getConversationSummary(paths.summariesDbPath, targetConversationId)
+      : null;
+    const sessionTitle = link.sessionTitle ?? convSummary?.title ?? null;
+
+    const audits = targetConversationId
+      ? store.listAuditsByConversation(targetConversationId, 5)
+      : ticket
+        ? store.listAuditsByTicket(ticket.id, 5)
+        : [];
+    const latestAudit = audits[0] ?? null;
+    const auditStatus =
+      link.auditStatus ??
+      (latestAudit
+        ? latestAudit.deepStatus === 'running'
+          ? 'running'
+          : latestAudit.deepStatus === 'queued'
+            ? 'queued'
+            : latestAudit.verdict
+        : null);
+
+    const dispatchKind =
+      link.dispatchKind ??
+      (link.error || matchedAssignment?.status === 'failed'
+        ? 'failed'
+        : ticket?.stage === 'working/queued'
+          ? 'queued'
+          : null);
+
+    return {
+      ...link,
+      projectId,
+      projectName,
+      targetConversationId,
+      ...(assignmentId ? { assignmentId } : {}),
+      ...(dispatchKind ? { dispatchKind } : {}),
+      ...(sessionTitle ? { sessionTitle } : {}),
+      ...(auditStatus ? { auditStatus } : {}),
+    };
+  };
+
+  const enrichedLinks = parsed.dispatchLinks.map(enrichDispatchLink);
+  const enrichedMessages = parsed.messages.map((msg) =>
+    msg.dispatchLink ? { ...msg, dispatchLink: enrichDispatchLink(msg.dispatchLink) } : msg,
+  );
+
   return {
     conversationId,
     title,
@@ -1124,7 +1316,7 @@ export function buildConversationThread(
     ),
     fileExists: parsed.fileExists,
     turnCount: parsed.turnCount,
-    messages: parsed.messages,
-    dispatchLinks: parsed.dispatchLinks,
+    messages: enrichedMessages,
+    dispatchLinks: enrichedLinks,
   };
 }

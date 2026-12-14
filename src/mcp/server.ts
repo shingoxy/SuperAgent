@@ -10,6 +10,7 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import {
+  checkConversationExistsInSummaries,
   getConversationSummary,
   listConversationSummaries,
   searchConversationsFts,
@@ -50,10 +51,13 @@ import type {
   AttentionRecord,
   AuditorCleanupPolicy,
   AuditFinding,
+  AuditRecord,
+  AuditRiskAssessment,
   AuditVerdict,
   AutoAuditPolicy,
   ConversationSummary,
   DeckBridgeStatus,
+  DeckThemeMode,
   DeckUserSettings,
   MemoryConsentStatus,
   MemoryKind,
@@ -163,6 +167,16 @@ function ensureTicketForConversation(
     if (t) return { ticket: t, assignmentId: existingAsg.id };
   }
 
+  const transcriptExists = fs.existsSync(getTranscriptPath(paths.brainDir, conversationId));
+  const summaryExistence = transcriptExists
+    ? 'exists'
+    : checkConversationExistsInSummaries(paths.summariesDbPath, conversationId);
+  if (!transcriptExists && summaryExistence === 'not_found') {
+    throw new Error(
+      `未找到会话 ${conversationId}（conversation_summaries.db 与 brain 目录均无记录），拒绝创建未绑定的工单`,
+    );
+  }
+
   const summary = getConversationSummary(paths.summariesDbPath, conversationId);
   const projectId = summary?.projectId || 'outside-of-project';
   const projects = loadProjects(paths.projectsDir);
@@ -257,6 +271,232 @@ export function createSuperAgentServer(
     trackBgTask(task);
   };
 
+  const isAuditorConv = (conversationId: string): boolean =>
+    store
+      .listActivityEvents({ conversationId, limit: 10 })
+      .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
+
+  // 统一自动化与手动「深度复核」调度入口：严格绑定工单与目标会话、并发/运行态去重、隔离派发不抢占左侧主控
+  const dispatchDeepAuditForConversation = (params: {
+    readonly mode: 'auto' | 'manual';
+    readonly projectId: string;
+    readonly projectName: string;
+    readonly conversationId: string;
+    readonly ticketId?: string | null;
+    readonly lsEndpoint: ResolvedLsEndpoint | null;
+    readonly currentSettings: DeckUserSettings;
+    readonly latestAudit?: AuditRecord | null;
+    readonly risk?: AuditRiskAssessment | null;
+    readonly userInstruction?: string;
+    readonly convLastModifiedMs?: number;
+    readonly nowMs?: number;
+  }): {
+    readonly triggered: boolean;
+    readonly reason?: string;
+    readonly audit: AuditRecord | null;
+    readonly ticketId: string | null;
+    readonly projectId: string;
+    readonly conversationId: string;
+  } => {
+    const convId = params.conversationId.trim();
+    const fallbackTicketId = params.ticketId ?? null;
+    if (isClosed || !params.lsEndpoint) {
+      return {
+        triggered: false,
+        reason: 'Language Server 未连接，无法启动独立二审',
+        audit: null,
+        ticketId: fallbackTicketId,
+        projectId: params.projectId,
+        conversationId: convId,
+      };
+    }
+    if (!convId || convId === params.currentSettings.masterConversationId || isAuditorConv(convId)) {
+      return {
+        triggered: false,
+        reason: '目标会话为主控或审计对话，不允许作为被审核目标',
+        audit: null,
+        ticketId: fallbackTicketId,
+        projectId: params.projectId,
+        conversationId: convId,
+      };
+    }
+    if (inFlightLlmAudits.has(convId)) {
+      return {
+        triggered: false,
+        reason: '该会话已有在途独立二审，跳过重复派发',
+        audit: null,
+        ticketId: fallbackTicketId,
+        projectId: params.projectId,
+        conversationId: convId,
+      };
+    }
+
+    const existingConvAudits = store.listAuditsByConversation(convId, 10);
+    const activeAudit = existingConvAudits.find(
+      (a) => a.deepStatus === 'running' || a.deepStatus === 'queued',
+    );
+    if (activeAudit) {
+      return {
+        triggered: false,
+        reason: '该会话已存在运行中或排队中的独立二审，请等待结果或超时回收后再重试',
+        audit: activeAudit,
+        ticketId: activeAudit.ticketId ?? fallbackTicketId,
+        projectId: params.projectId,
+        conversationId: convId,
+      };
+    }
+
+    const asg = store.getAssignmentByConversation(convId);
+    const resolvedTicketId = params.ticketId ?? asg?.ticketId ?? null;
+    let auditRecord: AuditRecord | null =
+      params.mode === 'auto'
+        ? params.latestAudit ?? existingConvAudits[0] ?? null
+        : (params.latestAudit &&
+          (params.latestAudit.deepStatus === 'none' || params.latestAudit.deepStatus === 'failed')
+            ? params.latestAudit
+            : existingConvAudits.find((a) => a.deepStatus === 'none' || a.deepStatus === 'failed') ??
+              null);
+
+    if (!auditRecord) {
+      const extractOpts =
+        asg && resolvedTicketId && asg.ticketId === resolvedTicketId && typeof asg.startStepIndex === 'number'
+          ? { sinceStepIndex: asg.startStepIndex }
+          : { latestTurnOnly: true };
+      const ev = extractAuditEvidence(
+        convId,
+        getTranscriptPath(paths.brainDir, convId),
+        extractOpts,
+      );
+      const riskEval = params.risk ?? evaluateAuditRisk(ev, { ticketId: resolvedTicketId });
+      auditRecord = store.insertAudit({
+        ticketId: resolvedTicketId,
+        conversationId: convId,
+        verdict: ev.suggestedVerdict,
+        evidence: ev,
+        notes: params.mode === 'manual' ? '[手动深审初取]' : '[自动对拍初取]',
+        auditTier: params.mode === 'manual' ? 'manual_rule' : 'rule_auto',
+        deepStatus: 'running',
+        riskLevel: riskEval.riskLevel,
+        riskScore: riskEval.riskScore,
+        riskReasons: riskEval.riskReasons,
+      });
+    } else {
+      auditRecord =
+        store.updateAuditDeepState(auditRecord.id, {
+          deepStatus: 'running',
+          ...(params.risk
+            ? {
+                riskLevel: params.risk.riskLevel,
+                riskScore: params.risk.riskScore,
+                riskReasons: params.risk.riskReasons,
+              }
+            : {}),
+        }) ?? auditRecord;
+    }
+
+    if (params.convLastModifiedMs && params.convLastModifiedMs > 0) {
+      store.setMetaValue(`llm_audit_dispatched:${convId}`, String(params.convLastModifiedMs));
+    }
+    inFlightLlmAudits.set(convId, params.projectId);
+    store.insertActivityEvent(convId, params.projectId, 'audit', {
+      autoDeepDispatch: params.mode === 'auto',
+      manualDeepDispatch: params.mode === 'manual',
+      auditId: auditRecord.id,
+      ticketId: resolvedTicketId,
+      verdict: auditRecord.verdict,
+      riskLevel: params.risk?.riskLevel ?? auditRecord.riskLevel ?? 'high',
+      riskScore: params.risk?.riskScore ?? auditRecord.riskScore ?? 0,
+      ...(params.userInstruction ? { notes: `[手动深度复核] ${params.userInstruction}` } : {}),
+    });
+
+    const promptText = buildAuditorReviewPrompt({
+      projectName: params.projectName,
+      projectId: params.projectId,
+      conversationId: convId,
+      ticketId: resolvedTicketId,
+      chosenModel: params.currentSettings.models.auditor,
+      firstPassAuditNotes: auditRecord.notes,
+      firstPassVerdict: auditRecord.verdict,
+      evidence: auditRecord.evidence,
+      userInstruction: params.userInstruction,
+    });
+
+    const targetAuditId = auditRecord.id;
+    const task = (async () => {
+      try {
+        if (isClosed) return;
+        const sendRes = await sendSuperAgentMessage(
+          store,
+          paths,
+          {
+            role: 'auditor',
+            projectId: params.projectId,
+            targetConversationId: convId,
+            model: params.currentSettings.models.auditor,
+            message: promptText,
+          },
+          {
+            env,
+            fetchImpl: options.fetchImpl,
+            defaultModels: params.currentSettings.models,
+            attachmentsDir: path.join(path.dirname(params.currentSettings.activeDbPath), 'attachments'),
+            masterConversationId: params.currentSettings.masterConversationId,
+          },
+        );
+        const latestState = store.getAudit(targetAuditId);
+        if (sendRes.delivered && sendRes.conversationId) {
+          if (latestState && latestState.deepStatus !== 'completed') {
+            store.updateAuditDeepState(targetAuditId, {
+              deepStatus: 'running',
+              auditorConversationId: sendRes.conversationId,
+            });
+          } else if (latestState && !latestState.auditorConversationId) {
+            store.updateAuditDeepState(targetAuditId, {
+              auditorConversationId: sendRes.conversationId,
+            });
+          }
+        } else if (!sendRes.delivered && latestState && latestState.deepStatus !== 'completed') {
+          store.updateAuditDeepState(targetAuditId, { deepStatus: 'failed' });
+          store.insertActivityEvent(convId, params.projectId, 'audit', {
+            auditId: targetAuditId,
+            ticketId: resolvedTicketId,
+            deepStatus: 'failed',
+            auditDispatchFailed: true,
+            notes: `[二审派发失败] ${sendRes.error ?? sendRes.mode}`,
+          });
+        }
+      } catch (err) {
+        const latestState = store.getAudit(targetAuditId);
+        if (latestState && latestState.deepStatus !== 'completed') {
+          store.updateAuditDeepState(targetAuditId, { deepStatus: 'failed' });
+          store.insertActivityEvent(convId, params.projectId, 'audit', {
+            auditId: targetAuditId,
+            ticketId: resolvedTicketId,
+            deepStatus: 'failed',
+            auditDispatchFailed: true,
+            notes: `[二审派发异常] ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        if (!isClosed) {
+          process.stderr.write(
+            `[superagent-deck] LLM audit failed: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      } finally {
+        inFlightLlmAudits.delete(convId);
+      }
+    })();
+    trackBgTask(task);
+
+    return {
+      triggered: true,
+      audit: auditRecord,
+      ticketId: resolvedTicketId,
+      projectId: params.projectId,
+      conversationId: convId,
+    };
+  };
+
   // 从实时状态卡片（含受管工单与普通会话）按风险分级与小时配额幂等拉起独立 LLM 二审，并把运行态持久化至 audits.deep_status
   const maybeTriggerAutoLlmAudit = (
     cards: readonly ProjectDeckCard[],
@@ -312,9 +552,6 @@ export function createSuperAgentServer(
           card.latestAudit && card.latestAudit.conversationId === targetConv.conversationId
             ? card.latestAudit
             : store.listAuditsByConversation(targetConv.conversationId, 1)[0] ?? null;
-        const isAuditorConversation = store
-          .listActivityEvents({ conversationId: targetConv.conversationId, limit: 10 })
-          .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
 
         const decision = evaluateAutoLlmAuditDecision({
           conv: targetConv,
@@ -324,7 +561,7 @@ export function createSuperAgentServer(
           ackMs,
           lastDispatchedMs,
           masterConversationId: currentSettings.masterConversationId,
-          isAuditorConversation,
+          isAuditorConversation: isAuditorConv(targetConv.conversationId),
           isInFlight: inFlightLlmAudits.has(targetConv.conversationId),
           hasLsEndpoint: Boolean(lsEndpoint),
           memoryConsent: currentSettings.memoryConsent,
@@ -354,85 +591,22 @@ export function createSuperAgentServer(
           continue;
         }
 
-        // 先同步落盘触发游标、audits.deep_status='running' 与在途锁，确保热重启与并发轮询均不重复派审
-        store.setMetaValue(
-          `llm_audit_dispatched:${targetConv.conversationId}`,
-          String(targetConv.lastModifiedMs),
-        );
-        if (latestAudit) {
-          store.updateAuditDeepState(latestAudit.id, {
-            deepStatus: 'running',
-            riskLevel: decision.risk?.riskLevel,
-            riskScore: decision.risk?.riskScore,
-            riskReasons: decision.risk?.riskReasons,
-          });
-          store.insertActivityEvent(targetConv.conversationId, card.project.id, 'audit', {
-            autoDeepDispatch: true,
-            auditId: latestAudit.id,
-            verdict: latestAudit.verdict,
-            riskLevel: decision.risk?.riskLevel ?? latestAudit.riskLevel ?? 'high',
-            riskScore: decision.risk?.riskScore ?? latestAudit.riskScore ?? 0,
-          });
-        }
-        inFlightLlmAudits.set(targetConv.conversationId, card.project.id);
-
-        const promptText = buildAuditorReviewPrompt({
-          projectName: card.project.name,
+        const dispatched = dispatchDeepAuditForConversation({
+          mode: 'auto',
           projectId: card.project.id,
+          projectName: card.project.name,
           conversationId: targetConv.conversationId,
           ticketId: card.activeTicket?.id ?? null,
-          chosenModel: currentSettings.models.auditor,
-          firstPassAuditNotes: latestAudit?.notes,
-          firstPassVerdict: latestAudit?.verdict,
-          evidence: latestAudit?.evidence,
+          lsEndpoint,
+          currentSettings,
+          latestAudit,
+          risk: decision.risk,
+          convLastModifiedMs: targetConv.lastModifiedMs,
+          nowMs,
         });
-
-        const task = (async () => {
-          try {
-            if (isClosed) return;
-            const sendRes = await sendSuperAgentMessage(
-              store,
-              paths,
-              {
-                role: 'auditor',
-                projectId: card.project.id,
-                targetConversationId: targetConv.conversationId,
-                model: currentSettings.models.auditor,
-                message: promptText,
-              },
-              {
-                env,
-                fetchImpl: options.fetchImpl,
-                defaultModels: currentSettings.models,
-                attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
-                masterConversationId: currentSettings.masterConversationId,
-              },
-            );
-            if (latestAudit) {
-              if (sendRes.delivered && sendRes.conversationId) {
-                store.updateAuditDeepState(latestAudit.id, {
-                  deepStatus: 'running',
-                  auditorConversationId: sendRes.conversationId,
-                });
-              } else if (!sendRes.delivered) {
-                store.updateAuditDeepState(latestAudit.id, { deepStatus: 'failed' });
-              }
-            }
-          } catch (err) {
-            if (latestAudit) {
-              store.updateAuditDeepState(latestAudit.id, { deepStatus: 'failed' });
-            }
-            if (!isClosed) {
-              process.stderr.write(
-                `[superagent-deck] auto LLM audit failed: ${err instanceof Error ? err.message : String(err)}\n`,
-              );
-            }
-          } finally {
-            inFlightLlmAudits.delete(targetConv.conversationId);
-          }
-        })();
-        trackBgTask(task);
-        return card.project.id;
+        if (dispatched.triggered) {
+          return card.project.id;
+        }
       }
     }
     return null;
@@ -957,6 +1131,8 @@ export function createSuperAgentServer(
 
       let auditRecord = null;
       let masterDelivery: Record<string, unknown> | null = null;
+      let reviseDelivery: Record<string, unknown> | null = null;
+      let reviseEscalation: Record<string, unknown> | null = null;
       if (saveAudit) {
         const rawCustomNotes = args.notes?.trim() ?? '';
         let notes: string;
@@ -1088,12 +1264,163 @@ export function createSuperAgentServer(
             };
           }
         }
+
+        // 仅当独立二审给出明确 revise（退回整改）建议时，受控自动退回原 Worker（有轮次上限并校验原会话有效性）
+        if (hasLlmVerdict && args.recommendation === 'revise' && auditRecord) {
+          const currentSettings = loadDeckSettings(paths);
+          const maxRounds = currentSettings.maxAutoReviseRounds ?? 2;
+          const reviseScope = ticketId ? `tkt:${ticketId}:${convId}` : `conv:${convId}`;
+          const metaKey = `revise_round:${reviseScope}`;
+          let prevRound = 0;
+          let seenAuditIds: string[] = [];
+          const rawRoundMeta = store.getMetaValue(metaKey);
+          if (rawRoundMeta) {
+            try {
+              const parsed = JSON.parse(rawRoundMeta) as {
+                round?: number;
+                seenAuditIds?: string[];
+              };
+              if (typeof parsed.round === 'number' && parsed.round >= 0) {
+                prevRound = parsed.round;
+              }
+              if (Array.isArray(parsed.seenAuditIds)) {
+                seenAuditIds = parsed.seenAuditIds.filter((s): s is string => typeof s === 'string');
+              }
+            } catch {
+              prevRound = 0;
+              seenAuditIds = [];
+            }
+          }
+          const alreadySeen = seenAuditIds.includes(auditRecord.id);
+          const nextRound = alreadySeen ? prevRound : prevRound + 1;
+          const convExists = checkConversationExistsInSummaries(paths.summariesDbPath, convId);
+          const hasTx = fs.existsSync(getTranscriptPath(paths.brainDir, convId));
+          const targetInvalid = convExists === 'not_found' && !hasTx;
+
+          if (targetInvalid || nextRound > maxRounds) {
+            const escReason = targetInvalid
+              ? 'target_conversation_invalid'
+              : 'max_revise_rounds_reached';
+            const loadedProjs = loadProjects(paths.projectsDir);
+            const escProjName =
+              (targetProjectId ? loadedProjs.find((p) => p.id === targetProjectId)?.name : null) ??
+              targetProjectId ??
+              '未归属项目';
+            let escTicketId = ticketId;
+            if (!escTicketId) {
+              const escTicket = store.createTicket({
+                projectId: targetProjectId ?? 'outside-of-project',
+                projectName: escProjName,
+                title: targetConvSummary?.title || `二审整改升级 · ${convId.slice(0, 8)}`,
+                goal: args.requirementSummary?.trim() || rawCustomNotes || notes,
+                stage: 'person/attention',
+              });
+              escTicketId = escTicket.id;
+            } else {
+              store.updateTicketStage(escTicketId, 'person/attention');
+            }
+            const escQuestion = targetInvalid
+              ? `独立二审裁决退回整改，但原 Worker 会话 (${convId.slice(0, 8)}) 已不存在或已失效，请人工接管：${rawCustomNotes || notes}`
+              : `独立二审连续退回整改将达上限（当前已完成 ${prevRound}/${maxRounds} 轮自动整改，第 ${nextRound} 次仍被退回），停止自动循环并转人工裁决：${rawCustomNotes || notes}`;
+            const att = store.createAttention({
+              ticketId: escTicketId,
+              conversationId: convId,
+              question: escQuestion.slice(0, 500),
+              options: ['人工介入接管', '手动重试整改', '驳回审核意见'],
+            });
+            store.insertActivityEvent(convId, targetProjectId, 'attention', {
+              attentionId: att.id,
+              ticketId: escTicketId,
+              reviseEscalated: true,
+              reason: escReason,
+              round: prevRound,
+              maxRounds,
+            });
+            reviseEscalation = {
+              escalated: true,
+              reason: escReason,
+              attentionId: att.id,
+              ticketId: escTicketId,
+              round: prevRound,
+              maxRounds,
+            };
+          } else {
+            if (!alreadySeen) {
+              store.setMetaValue(
+                metaKey,
+                JSON.stringify({
+                  round: nextRound,
+                  seenAuditIds: [...seenAuditIds.slice(-19), auditRecord.id],
+                }),
+              );
+            }
+            const findingsList = (args.findings ?? []) as readonly AuditFinding[];
+            const findingsLines =
+              findingsList.length > 0
+                ? findingsList
+                    .map(
+                      (f, idx) =>
+                        `  ${idx + 1}. [${f.severity}] ${f.title}${f.filePath ? ` (${f.filePath})` : ''}\n     - 证据：${f.evidence}${f.recommendation ? `\n     - 建议：${f.recommendation}` : ''}`,
+                    )
+                    .join('\n')
+                : `  1. [medium] ${rawCustomNotes || notes}`;
+            const revisePrompt = [
+              `[独立二审退回整改 · 第 ${nextRound}/${maxRounds} 轮]`,
+              `- 目标对话：${convId}${ticketId ? ` · 工单 ${ticketId}` : ''}`,
+              `- 二审结论：${finalVerdict}`,
+              ...(args.requirementSummary?.trim()
+                ? [`- 需求对齐摘要：${args.requirementSummary.trim()}`]
+                : []),
+              `- 审核发现（共 ${Math.max(1, findingsList.length)} 项）：`,
+              findingsLines,
+              ...(rawCustomNotes ? [`- 补充意见：${rawCustomNotes}`] : []),
+              ``,
+              `请逐项评估上述审核发现：`,
+              `1. 若问题成立，请直接修复并重新运行相关构建/测试验证；`,
+              `2. 若基于客观代码/日志证据不同意某条发现，请明确说明原因与依据；`,
+              `3. 完成后请再次调用 worker_report(conversationId="${convId}", kind="ready", ...) 提交新汇总，系统将按风险与配额进入复审。`,
+            ].join('\n');
+
+            const { record: revDelivery } = store.enqueueBridgeDelivery({
+              dedupeKey: `audit_revise:${auditRecord.id}`,
+              direction: 'to_worker',
+              targetConversationId: convId,
+              sourceTicketId: ticketId,
+              sourceConversationId: resolvedAuditorConvId,
+              triggerType: 'audit_revise',
+              payloadText: revisePrompt,
+              payloadPreview: `[退回整改 第${nextRound}/${maxRounds}轮] ${rawCustomNotes || notes}`,
+            });
+            const revOutcome = await attemptSingleBridgeDelivery(
+              {
+                store,
+                paths,
+                settings: currentSettings,
+                env,
+                fetchImpl: options.fetchImpl,
+              },
+              revDelivery,
+            );
+            reviseDelivery = {
+              deliveryId: revOutcome.delivery.id,
+              status: revOutcome.delivery.status,
+              delivered: revOutcome.delivered,
+              queued: !revOutcome.delivered && revOutcome.delivery.status === 'pending',
+              mode: revOutcome.mode,
+              round: nextRound,
+              maxRounds,
+              ...(revOutcome.error ? { error: revOutcome.error } : {}),
+            };
+          }
+        }
       }
 
       const payload = {
         evidence,
         audit: auditRecord,
         ...(masterDelivery ? { masterDelivery } : {}),
+        ...(reviseDelivery ? { reviseDelivery } : {}),
+        ...(reviseEscalation ? { reviseEscalation } : {}),
       };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
@@ -1315,66 +1642,73 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
-      const { ticket, assignmentId } = ensureTicketForConversation(
-        store,
-        paths,
-        args.conversationId,
-        args.ticketId,
-        args.summary.slice(0, 60),
-      );
-      const report = store.insertReport({
-        ticketId: ticket.id,
-        assignmentId,
-        conversationId: args.conversationId,
-        kind: args.kind,
-        summary: args.summary,
-        progressPct: args.progressPct ?? null,
-        nextStep: args.nextStep ?? null,
-        verifiedOffline: args.verifiedOffline ?? [],
-        pendingExternal: args.pendingExternal ?? [],
-        source: 'worker_tool',
-      });
+      try {
+        const { ticket, assignmentId } = ensureTicketForConversation(
+          store,
+          paths,
+          args.conversationId,
+          args.ticketId,
+          args.summary.slice(0, 60),
+        );
+        const report = store.insertReport({
+          ticketId: ticket.id,
+          assignmentId,
+          conversationId: args.conversationId,
+          kind: args.kind,
+          summary: args.summary,
+          progressPct: args.progressPct ?? null,
+          nextStep: args.nextStep ?? null,
+          verifiedOffline: args.verifiedOffline ?? [],
+          pendingExternal: args.pendingExternal ?? [],
+          source: 'worker_tool',
+        });
 
-      const nextStage = deriveStageFromReportKind(args.kind);
-      const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
-      store.updateAssignmentStatus(
-        args.conversationId,
-        args.kind === 'progress'
-          ? 'running'
-          : args.kind === 'failed'
-            ? 'failed'
-            : args.kind === 'ready' || args.kind === 'dropped'
-              ? 'ended'
-              : 'idle',
-        { ended: args.kind === 'ready' || args.kind === 'dropped' || args.kind === 'failed' },
-      );
+        const nextStage = deriveStageFromReportKind(args.kind);
+        const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
+        store.updateAssignmentStatus(
+          args.conversationId,
+          args.kind === 'progress'
+            ? 'running'
+            : args.kind === 'failed'
+              ? 'failed'
+              : args.kind === 'ready' || args.kind === 'dropped'
+                ? 'ended'
+                : 'idle',
+          { ended: args.kind === 'ready' || args.kind === 'dropped' || args.kind === 'failed' },
+        );
 
-      store.insertActivityEvent(args.conversationId, ticket.projectId, 'report', {
-        reportId: report.id,
-        ticketId: ticket.id,
-        kind: args.kind,
-      });
+        store.insertActivityEvent(args.conversationId, ticket.projectId, 'report', {
+          reportId: report.id,
+          ticketId: ticket.id,
+          kind: args.kind,
+        });
 
-      const autoAudit =
-        args.kind === 'ready'
-          ? runAutoEvidenceAudit(store, paths, {
-              ticketId: ticket.id,
-              projectId: ticket.projectId,
-              conversationId: args.conversationId,
-              trigger: 'worker_ready',
-              pendingExternal: args.pendingExternal,
-            }).audit
-          : null;
+        const autoAudit =
+          args.kind === 'ready'
+            ? runAutoEvidenceAudit(store, paths, {
+                ticketId: ticket.id,
+                projectId: ticket.projectId,
+                conversationId: args.conversationId,
+                trigger: 'worker_ready',
+                pendingExternal: args.pendingExternal,
+              }).audit
+            : null;
 
-      const payload = {
-        ticket: updatedTicket,
-        report,
-        ...(autoAudit ? { audit: autoAudit } : {}),
-      };
-      return {
-        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
-        structuredContent: payload as unknown as Record<string, unknown>,
-      };
+        const payload = {
+          ticket: updatedTicket,
+          report,
+          ...(autoAudit ? { audit: autoAudit } : {}),
+        };
+        return {
+          content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+        };
+      }
     },
   );
 
@@ -1395,32 +1729,39 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
-      const { ticket } = ensureTicketForConversation(
-        store,
-        paths,
-        args.conversationId,
-        args.ticketId,
-        args.question.slice(0, 60),
-      );
-      const attention = store.createAttention({
-        ticketId: ticket.id,
-        conversationId: args.conversationId,
-        question: args.question,
-        options: args.options ?? [],
-      });
-      const updatedTicket = store.updateTicketStage(ticket.id, 'person/attention');
-      store.updateAssignmentStatus(args.conversationId, 'idle');
-      store.insertActivityEvent(args.conversationId, ticket.projectId, 'attention', {
-        attentionId: attention.id,
-        ticketId: ticket.id,
-        question: args.question,
-      });
+      try {
+        const { ticket } = ensureTicketForConversation(
+          store,
+          paths,
+          args.conversationId,
+          args.ticketId,
+          args.question.slice(0, 60),
+        );
+        const attention = store.createAttention({
+          ticketId: ticket.id,
+          conversationId: args.conversationId,
+          question: args.question,
+          options: args.options ?? [],
+        });
+        const updatedTicket = store.updateTicketStage(ticket.id, 'person/attention');
+        store.updateAssignmentStatus(args.conversationId, 'idle');
+        store.insertActivityEvent(args.conversationId, ticket.projectId, 'attention', {
+          attentionId: attention.id,
+          ticketId: ticket.id,
+          question: args.question,
+        });
 
-      const payload = { ticket: updatedTicket, attention };
-      return {
-        content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
-        structuredContent: payload as unknown as Record<string, unknown>,
-      };
+        const payload = { ticket: updatedTicket, attention };
+        return {
+          content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+        };
+      }
     },
   );
 
@@ -1515,9 +1856,11 @@ export function createSuperAgentServer(
           'unpin',
           'delete',
           'reaudit',
+          'deep_audit',
           'ack',
         ]),
         ticketId: z.string().optional(),
+        projectId: z.string().optional(),
         conversationId: z.string().optional(),
         attentionId: z.string().optional(),
         note: z.string().optional(),
@@ -1612,6 +1955,85 @@ export function createSuperAgentServer(
         return {
           content: [{ type: 'text', text: 'acknowledged' }],
           structuredContent: { acknowledged: true, conversationId: convId, ackTs },
+        };
+      }
+
+      if (action === 'deep_audit') {
+        const currentSettings = loadDeckSettings(paths);
+        let convId = args.conversationId?.trim() || '';
+        if (!convId && ticket) {
+          const asgs = store.listAssignmentsByTicket(ticket.id);
+          if (asgs.length === 1) {
+            convId = asgs[0]!.conversationId;
+          } else if (asgs.length > 1) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: '该工单存在多个关联会话，请先明确选择要复核的具体会话 ID' }],
+            };
+          }
+        }
+        if (!convId && args.projectId?.trim()) {
+          const projConvs = listConversationSummaries(paths.summariesDbPath, {
+            projectId: args.projectId.trim(),
+            includeSubagents: false,
+            limit: 20,
+          }).filter(
+            (c) =>
+              c.conversationId !== currentSettings.masterConversationId &&
+              !isAuditorConv(c.conversationId),
+          );
+          if (projConvs.length === 1) {
+            convId = projConvs[0]!.conversationId;
+          } else if (projConvs.length > 1) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: '该项目包含多个会话，请明确指定 conversationId 后再发起深度复核' }],
+            };
+          }
+        }
+        if (!convId) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '缺少明确的目标 conversationId，拒绝从多会话中猜测触发深度复核' }],
+          };
+        }
+
+        const convSummary = getConversationSummary(paths.summariesDbPath, convId);
+        const resolvedProjectId =
+          ticket?.projectId ||
+          args.projectId?.trim() ||
+          convSummary?.projectId ||
+          'outside-of-project';
+        const resolvedProjectName =
+          ticket?.projectName ||
+          loadProjects(paths.projectsDir).find((p) => p.id === resolvedProjectId)?.name ||
+          (resolvedProjectId === 'outside-of-project' ? '未归属项目对话' : resolvedProjectId);
+        const lsEndpoint = await resolveLanguageServerEndpoint({
+          env,
+          daemonDir: paths.daemonDir,
+          fetchImpl: options.fetchImpl,
+        });
+        const dispatchRes = dispatchDeepAuditForConversation({
+          mode: 'manual',
+          projectId: resolvedProjectId,
+          projectName: resolvedProjectName,
+          conversationId: convId,
+          ticketId: ticket?.id ?? null,
+          lsEndpoint,
+          currentSettings,
+          userInstruction: args.note?.trim() || undefined,
+          convLastModifiedMs: convSummary?.lastModifiedMs,
+        });
+        if (!dispatchRes.triggered) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: dispatchRes.reason ?? '启动独立深度复核失败' }],
+            structuredContent: dispatchRes as unknown as Record<string, unknown>,
+          };
+        }
+        return {
+          content: [{ type: 'text', text: 'deep_audit_started' }],
+          structuredContent: dispatchRes as unknown as Record<string, unknown>,
         };
       }
 
@@ -1714,9 +2136,15 @@ export function createSuperAgentServer(
       description: 'App-only 自由消息发送接口，由 SuperAgent 自主判断是聊天、记录背景还是需要派单',
       inputSchema: {
         message: z.string().describe('用户消息内容'),
-        conversationId: z.string().optional().describe('可选既有对话 ID；省略时新建 SuperAgent 对话'),
+        conversationId: z
+          .string()
+          .optional()
+          .describe('消息实际接收方对话 ID（固定为收件方）；省略时新建 SuperAgent/Auditor 对话'),
         projectId: z.string().optional().describe('可选关联背景项目 ID'),
-        targetConversationId: z.string().optional().describe('独立审核场景下指向被审核的目标业务对话 ID'),
+        targetConversationId: z
+          .string()
+          .optional()
+          .describe('仅在 role="auditor" 时指向被审核的目标业务对话 ID（严禁作为收件方传入）'),
         model: z.string().optional().describe('可选模型档位或目录 ID'),
         role: z
           .enum(['superagent', 'auditor'])
@@ -1730,6 +2158,14 @@ export function createSuperAgentServer(
           .boolean()
           .optional()
           .describe('默认 false；仅在明确需要打断运行中会话时传 true'),
+        dedupeKey: z
+          .string()
+          .optional()
+          .describe('可选幂等去重键（例如直聊返回同步摘要的 dedupeKey），防止重复发送或重复入队'),
+        enqueueOnBusy: z
+          .boolean()
+          .optional()
+          .describe('默认 false；传 true 时若接收方忙碌则自动写入 Outbox 待空闲补发'),
         attachments: z
           .array(AttachmentInputSchema)
           .max(5)
@@ -2106,6 +2542,13 @@ export function createSuperAgentServer(
           .max(100)
           .optional()
           .describe('每小时自动触发独立 LLM 二审的最大次数配额（默认 8）'),
+        maxAutoReviseRounds: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .optional()
+          .describe('独立二审给出 revise 时自动退回原 Worker 的最大整改轮次（1-5，默认 2）'),
         watcherEnabled: z
           .boolean()
           .optional()
@@ -2114,6 +2557,10 @@ export function createSuperAgentServer(
           .enum(['archive_then_delete', 'archive_only', 'off'])
           .optional()
           .describe('独立 LLM 二审孤立对话的默认清理策略：先归档超限/24h删除、仅归档、关闭'),
+        themeMode: z
+          .enum(['system', 'ice', 'space', 'aurora'])
+          .optional()
+          .describe('Deck 主题模式：system（跟随宿主/系统）、ice（冰晶日间）、space（深空夜间）、aurora（极光自选）'),
         models: z
           .object({
             superagent: z.string().optional(),
@@ -2156,8 +2603,10 @@ export function createSuperAgentServer(
           autoLlmAudit?: boolean;
           autoAuditPolicy?: AutoAuditPolicy;
           maxAutoAuditsPerHour?: number;
+          maxAutoReviseRounds?: number;
           watcherEnabled?: boolean;
           auditorCleanupPolicy?: AuditorCleanupPolicy;
+          themeMode?: DeckThemeMode;
           models?: { superagent?: string; worker?: string; auditor?: string };
         } = {};
         if (args.action === 'grant_memory_consent') {
@@ -2180,11 +2629,17 @@ export function createSuperAgentServer(
         if (typeof args.maxAutoAuditsPerHour === 'number') {
           consentPatch.maxAutoAuditsPerHour = args.maxAutoAuditsPerHour;
         }
+        if (typeof args.maxAutoReviseRounds === 'number') {
+          consentPatch.maxAutoReviseRounds = args.maxAutoReviseRounds;
+        }
         if (typeof args.watcherEnabled === 'boolean') {
           consentPatch.watcherEnabled = args.watcherEnabled;
         }
         if (args.auditorCleanupPolicy !== undefined) {
           consentPatch.auditorCleanupPolicy = args.auditorCleanupPolicy;
+        }
+        if (args.themeMode !== undefined) {
+          consentPatch.themeMode = args.themeMode;
         }
         if (args.models) {
           consentPatch.models = args.models;

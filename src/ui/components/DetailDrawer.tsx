@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   MemoryKind,
   MessageAttachmentInput,
@@ -9,9 +9,25 @@ import type {
 import type { UiMemoryControlInput } from '../bridge.js';
 import { formatLocalClockTime } from '../time';
 
+export interface DrawerFollowUpInput {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly conversationId: string | null;
+  readonly ticketId: string | null;
+  readonly title: string;
+}
+
+export interface DrawerDirectChatInput {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly conversationId: string;
+  readonly title: string;
+}
+
 export interface DetailDrawerProps {
   readonly detail: TicketDetailPayload | null;
   readonly loading: boolean;
+  readonly controlBusy?: boolean;
   readonly assessment?: ProjectAttentionAssessment | null;
   readonly superagentModelLabel?: string;
   readonly auditorModelLabel?: string;
@@ -25,12 +41,15 @@ export interface DetailDrawerProps {
     attachments?: readonly MessageAttachmentInput[],
   ) => Promise<void>;
   readonly onSuperAgentTriage?: () => void;
-  readonly onDeepAudit?: () => void;
+  readonly onDeepAudit?: (conversationId?: string) => void;
+  readonly onFollowUpInMaster?: (payload: DrawerFollowUpInput) => void;
+  readonly onStartDirectChat?: (payload: DrawerDirectChatInput) => void;
 }
 
 export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   detail,
   loading,
+  controlBusy = false,
   assessment,
   superagentModelLabel,
   auditorModelLabel,
@@ -40,12 +59,39 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   onQuickReply,
   onSuperAgentTriage,
   onDeepAudit,
+  onFollowUpInMaster,
+  onStartDirectChat,
 }) => {
   const [memKind, setMemKind] = useState<MemoryKind>('user_note');
   const [memText, setMemText] = useState('');
   const [memBusy, setMemBusy] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [replyBusy, setReplyBusy] = useState(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // 抽屉挂载时记录原焦点并绑定 Esc 关闭，卸载时仅在原节点仍在文档中时恢复焦点
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    window.setTimeout(() => closeBtnRef.current?.focus?.(), 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, []);
 
   if (loading) {
     return (
@@ -57,7 +103,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
         >
           <div className="card-head">
             <strong>正在加载「汇总声明 vs 客观轨迹证据」对照视图...</strong>
-            <button type="button" className="btn" onClick={onClose}>
+            <button ref={closeBtnRef} type="button" className="btn" onClick={onClose}>
               关闭
             </button>
           </div>
@@ -82,6 +128,16 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     catalogSessions = [],
   } = detail;
   const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
+  const primaryConv = detail.conversations[0];
+  const directConvId =
+    primaryConv?.conversationId || detail.turnDigest?.conversationId || audits[0]?.conversationId || '';
+  const directConvTitle =
+    primaryConv?.title ||
+    detail.turnDigest?.title ||
+    ticket?.title ||
+    (directConvId ? `会话 ${directConvId.slice(0, 8)}` : '当前项目');
+  const followUpProjectId = project?.id ?? ticket?.projectId ?? 'outside-of-project';
+  const followUpProjectName = project?.name ?? ticket?.projectName ?? '全局';
 
   const handleDrawerQuickReply = async () => {
     const trimmed = replyText.trim();
@@ -141,37 +197,82 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
               <div className="card-meta mono">{project.folderPaths[0]}</div>
             )}
           </div>
-          <button type="button" className="btn" onClick={onClose}>
+          <button ref={closeBtnRef} type="button" className="btn" onClick={onClose}>
             关闭
           </button>
         </div>
 
-        {ticket && (
+        {(onFollowUpInMaster || onStartDirectChat || ticket) && (
           <div className="card-actions" style={{ marginTop: 10 }}>
-            <button
-              type="button"
-              className="btn btn-emerald"
-              onClick={() => onControl('approve', '抽屉验收通过')}
-            >
-              批准验收
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => onControl('stop', '抽屉手动暂停')}
-            >
-              暂停工单
-            </button>
-            <button type="button" className="btn btn-primary" onClick={() => onControl('reaudit')}>
-              重新对拍证据
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => onControl('delete')}
-            >
-              删除测试工单
-            </button>
+            {onFollowUpInMaster && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="drawer-follow-up-btn"
+                onClick={() =>
+                  onFollowUpInMaster({
+                    projectId: followUpProjectId,
+                    projectName: followUpProjectName,
+                    conversationId: directConvId || null,
+                    ticketId: ticket?.id ?? null,
+                    title: directConvTitle,
+                  })
+                }
+              >
+                🧭 让主控跟进
+              </button>
+            )}
+            {onStartDirectChat && (
+              <button
+                type="button"
+                className="btn btn-accent"
+                data-testid="drawer-direct-chat-btn"
+                disabled={!directConvId}
+                title={directConvId ? `进入临时直聊：${directConvTitle}` : '暂无可直聊的 Worker 会话 ID'}
+                onClick={() =>
+                  directConvId &&
+                  onStartDirectChat({
+                    projectId: followUpProjectId,
+                    projectName: followUpProjectName,
+                    conversationId: directConvId,
+                    title: directConvTitle,
+                  })
+                }
+              >
+                💬 直接对话
+              </button>
+            )}
+            {ticket && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-emerald"
+                  disabled={controlBusy}
+                  onClick={() => onControl('approve', '抽屉验收通过')}
+                >
+                  批准验收
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={controlBusy}
+                  onClick={() => onControl('stop', '抽屉手动暂停')}
+                >
+                  暂停工单
+                </button>
+                <button type="button" className="btn btn-primary" disabled={controlBusy} onClick={() => onControl('reaudit')}>
+                  重新对拍证据
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={controlBusy}
+                  onClick={() => onControl('delete')}
+                >
+                  删除测试工单
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -216,14 +317,42 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
               {audits.length > 0 ? (
                 <>
                   <strong>
-                    {(audits[0]!.auditTier
-                      ? audits[0]!.auditTier !== 'deep_ai'
-                      : audits[0]!.notes.includes('[自动对拍'))
-                      ? '已完成方案 A 自动对拍'
-                      : '已完成深度独立审核'}
+                    {audits[0]!.deepStatus === 'running' || audits[0]!.deepStatus === 'queued'
+                      ? '独立二审进行中'
+                      : audits[0]!.deepStatus === 'failed'
+                        ? '独立二审异常（保留 L1 结论）'
+                        : (audits[0]!.auditTier
+                            ? audits[0]!.auditTier !== 'deep_ai'
+                            : audits[0]!.notes.includes('[自动对拍'))
+                          ? '已完成方案 A 自动对拍'
+                          : '已完成深度独立审核'}
                   </strong>
                   {' · '}
                   {formatLocalClockTime(audits[0]!.auditedAt)} · 结论 {audits[0]!.verdict}
+                  {audits[0]!.recommendation === 'approve' && (
+                    <span className="stamp st-green" style={{ marginLeft: 6 }} data-testid="drawer-approve-hint">
+                      二审建议放行
+                    </span>
+                  )}
+                  {detail.reviseStatus && (
+                    <span
+                      className={`stamp ${
+                        detail.reviseStatus.status === 'sent'
+                          ? 'st-audit'
+                          : detail.reviseStatus.status === 'failed'
+                            ? 'st-red'
+                            : 'st-amber'
+                      }`}
+                      style={{ marginLeft: 6 }}
+                      data-testid="drawer-revise-status"
+                    >
+                      {detail.reviseStatus.status === 'sent'
+                        ? `正在整改 · 已送达第 ${detail.reviseStatus.round}/${detail.reviseStatus.maxRounds} 轮`
+                        : detail.reviseStatus.status === 'failed'
+                          ? `整改投递失败${detail.reviseStatus.lastError ? `：${detail.reviseStatus.lastError}` : ''}`
+                          : `整改待投递 · 第 ${detail.reviseStatus.round}/${detail.reviseStatus.maxRounds} 轮`}
+                    </span>
+                  )}
                   {audits[0]!.riskLevel ? ` · 风险=${audits[0]!.riskLevel}` : ''} ·{' '}
                   {audits[0]!.notes}
                   {audits[0]!.riskReasons && audits[0]!.riskReasons.length > 0 && (
@@ -263,9 +392,14 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                   type="button"
                   className="btn btn-compact"
                   data-testid="drawer-deep-audit-btn"
-                  onClick={onDeepAudit}
+                  disabled={audits[0]?.deepStatus === 'running' || audits[0]?.deepStatus === 'queued'}
+                  onClick={() => onDeepAudit(audits[0]?.conversationId)}
                 >
-                  用审核模型深度复核
+                  {audits[0]?.deepStatus === 'running' || audits[0]?.deepStatus === 'queued'
+                    ? '独立二审中…'
+                    : audits[0]?.deepStatus === 'failed'
+                      ? '重试深度复核'
+                      : '用审核模型深度复核'}
                 </button>
               )}
             </div>

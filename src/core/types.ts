@@ -130,7 +130,10 @@ export type TicketControlAction =
   | 'unpin'
   | 'delete'
   | 'reaudit'
+  | 'deep_audit'
   | 'ack';
+
+export type DeckThemeMode = 'system' | 'ice' | 'space' | 'aurora';
 
 export type MemoryConsentStatus = 'pending' | 'granted' | 'declined';
 
@@ -161,6 +164,8 @@ export interface DeckUserSettings {
   readonly maxAutoAuditsPerHour?: number;
   readonly watcherEnabled?: boolean;
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
+  readonly maxAutoReviseRounds?: number;
+  readonly themeMode?: DeckThemeMode;
   readonly models: RoleModelSettings;
 }
 
@@ -409,7 +414,23 @@ export type BridgeTriggerType =
   | 'audit_high_risk'
   | 'worker_ready'
   | 'report_overdue'
-  | 'deep_audit_dispatch';
+  | 'deep_audit_dispatch'
+  | 'direct_chat_sync'
+  | 'audit_revise';
+
+export interface AuditReviseStatus {
+  readonly deliveryId: string;
+  readonly auditId: string | null;
+  readonly status: BridgeDeliveryStatus;
+  readonly round: number;
+  readonly maxRounds: number;
+  readonly lastError: string | null;
+  readonly updatedAt: string | null;
+}
+
+export type DispatchLinkKind = 'new' | 'reuse' | 'queued' | 'bound' | 'failed';
+
+export type ChatReturnSyncState = 'idle' | 'syncing' | 'delivered' | 'pending_busy' | 'failed';
 
 export interface BridgeDeliveryRecord {
   readonly id: string;
@@ -557,6 +578,7 @@ export interface ProjectDeckCard {
   readonly pinned: boolean;
   readonly activeTicket: TicketRecord | null;
   readonly deepAuditRunning?: boolean;
+  readonly reviseStatus?: AuditReviseStatus | null;
   readonly tickets: readonly TicketRecord[];
   readonly pendingAttention: AttentionRecord | null;
   readonly latestReport: ReportRecord | null;
@@ -598,6 +620,11 @@ export interface ConversationDispatchLink {
   readonly mode: string | null;
   readonly stepIndex: number;
   readonly timestamp: string | null;
+  readonly assignmentId?: string | null;
+  readonly dispatchKind?: DispatchLinkKind | null;
+  readonly error?: string | null;
+  readonly sessionTitle?: string | null;
+  readonly auditStatus?: AuditVerdict | 'running' | 'queued' | null;
 }
 
 export interface ConversationThreadSummary {
@@ -733,6 +760,7 @@ export interface TicketDetailPayload {
   readonly evidence: AuditEvidence | null;
   readonly conversations: readonly ConversationSummary[];
   readonly summaryPacket: ProjectSummaryPacket | null;
+  readonly reviseStatus?: AuditReviseStatus | null;
   readonly turnDigest?: TurnDigest | null;
   readonly memories?: readonly ProjectMemoryRecord[];
   readonly catalogSessions?: readonly SessionCatalogRecord[];

@@ -12,6 +12,7 @@ export interface AuditorColumnProps {
   readonly blockedProjectNames: readonly string[];
   readonly capabilities: HostCapabilitiesSummary;
   readonly auditorModelLabel?: string;
+  readonly controlBusy?: boolean;
   readonly onSelect: (card: ProjectDeckCard) => void;
   readonly onControl: (
     action: TicketControlAction,
@@ -19,7 +20,7 @@ export interface AuditorColumnProps {
     note?: string,
   ) => void;
   readonly onSendMessage: (text: string) => void;
-  readonly onDeepAudit?: (card: ProjectDeckCard) => void;
+  readonly onDeepAudit?: (card: ProjectDeckCard, conversationId?: string) => void;
 }
 
 const VERDICT_META: Readonly<Record<AuditVerdict, { readonly label: string; readonly cls: string }>> = {
@@ -37,6 +38,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   blockedProjectNames,
   capabilities,
   auditorModelLabel,
+  controlBusy = false,
   onSelect,
   onControl,
   onSendMessage,
@@ -173,19 +175,52 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                     <span className="stamp st-audit" data-testid={`audit-running-${card.project.id}`}>
                       ● 二审中
                     </span>
+                  ) : audit.deepStatus === 'failed' ? (
+                    <span className="stamp st-red" data-testid={`audit-failed-${card.project.id}`}>
+                      ✕ 二审异常
+                    </span>
                   ) : (
                     <span className={`stamp ${meta.cls}`}>{meta.label}</span>
                   )}
                 </div>
+                {(audit.recommendation === 'approve' || card.reviseStatus) && (
+                  <div className="card-actions" style={{ marginTop: 4 }}>
+                    {audit.recommendation === 'approve' && (
+                      <span className="stamp st-green" data-testid={`audit-approve-hint-${card.project.id}`}>
+                        二审建议放行
+                      </span>
+                    )}
+                    {card.reviseStatus && (
+                      <span
+                        className={`stamp ${
+                          card.reviseStatus.status === 'sent'
+                            ? 'st-audit'
+                            : card.reviseStatus.status === 'failed'
+                              ? 'st-red'
+                              : 'st-amber'
+                        }`}
+                        data-testid={`revise-status-${card.project.id}`}
+                      >
+                        {card.reviseStatus.status === 'sent'
+                          ? `已送达整改 (${card.reviseStatus.round}/${card.reviseStatus.maxRounds}轮)`
+                          : card.reviseStatus.status === 'failed'
+                            ? `整改投递失败`
+                            : `整改待投递 (${card.reviseStatus.round}/${card.reviseStatus.maxRounds}轮)`}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="card-meta line-clamp-2" style={{ marginTop: 3 }}>
                   {formatLocalClockTime(audit.auditedAt)}
-                  {audit.auditTier === 'deep_ai'
-                    ? ' · 独立二审'
-                    : audit.riskLevel === 'high'
-                      ? ' · 高风险'
-                      : audit.riskLevel === 'low' || audit.riskLevel === 'none'
-                        ? ' · L1低风险免二审'
-                        : ''}{' '}
+                  {audit.deepStatus === 'failed'
+                    ? ' · 二审异常/超时'
+                    : audit.auditTier === 'deep_ai'
+                      ? ' · 独立二审'
+                      : audit.riskLevel === 'high'
+                        ? ' · 高风险'
+                        : audit.riskLevel === 'low' || audit.riskLevel === 'none'
+                          ? ' · L1低风险免二审'
+                          : ''}{' '}
                   · {audit.notes}
                 </div>
               </button>
@@ -194,20 +229,30 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
                   type="button"
                   className="btn btn-emerald btn-compact"
                   data-testid={`audit-ack-${card.project.id}`}
+                  disabled={controlBusy}
                   onClick={() =>
                     onControl(isManagedReview ? 'approve' : 'ack', card, '审核区已确认完成')
                   }
                 >
-                  ✓ 已确认
+                  {isManagedReview ? '✓ 批准通过' : '✓ 已确认'}
                 </button>
                 {onDeepAudit && (
                   <button
                     type="button"
                     className="btn btn-compact"
+                    data-testid={
+                      audit.deepStatus === 'failed'
+                        ? `retry-deep-audit-${card.project.id}`
+                        : `deep-audit-${card.project.id}`
+                    }
                     disabled={Boolean(card.deepAuditRunning)}
-                    onClick={() => onDeepAudit(card)}
+                    onClick={() => onDeepAudit(card, audit.deepStatus === 'failed' ? audit.conversationId : undefined)}
                   >
-                    {card.deepAuditRunning ? '二审中…' : '深度复核'}
+                    {card.deepAuditRunning
+                      ? '二审中…'
+                      : audit.deepStatus === 'failed'
+                        ? '重试复核'
+                        : '深度复核'}
                   </button>
                 )}
               </div>

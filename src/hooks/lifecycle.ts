@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { appendBridgeLog } from '../core/bridge-log.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import {
   getTranscriptPath,
@@ -212,6 +213,12 @@ export function handleHookEvent(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     appendHookLog(paths.hookLogPath, `Hook ${eventName} 失败已降级放行: ${msg}`);
+    appendBridgeLog(paths.dataDir, {
+      level: 'error',
+      source: 'hook',
+      event: `hook_${eventName}_fail_open`,
+      detail: msg,
+    });
     return {};
   } finally {
     try {
@@ -239,6 +246,12 @@ export function handleHookStdinText(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     appendHookLog(paths.hookLogPath, `Hook stdin JSON 解析失败: ${msg}`);
+    appendBridgeLog(paths.dataDir, {
+      level: 'warn',
+      source: 'hook',
+      event: 'hook_stdin_parse_fail_open',
+      detail: msg,
+    });
     return {};
   }
 }

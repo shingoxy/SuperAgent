@@ -15,6 +15,7 @@ import {
   DEFAULT_WATCHER_POLICY,
   flushPendingBridgeDeliveries,
   loadWatcherPolicy,
+  recoverStaleDeepAudits,
   runWatcherTick,
   saveWatcherPolicy,
 } from '../../src/core/watcher.js';
@@ -850,6 +851,204 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
       expect(sentPayloads[0]).toContain('选方案 X 还是 Y');
       expect(sentPayloads[0]).toContain('DemoTwo');
       expect(sentPayloads[0]).toContain('DemoThree');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('recovers stale or terminated deep audits without overwriting completed audits and preserves failure events', () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const emptyEvidence = {
+      conversationId: 'c',
+      fileExists: true,
+      totalSteps: 2,
+      lastStepIndex: 1,
+      commands: [],
+      modifiedFiles: ['src/a.ts'],
+      errors: [],
+      truncatedStepsCount: 0,
+      lastUserInput: 'do',
+      lastAssistantReply: 'done',
+      claimRisks: [],
+      suggestedVerdict: 'pass_offline' as const,
+    };
+
+    try {
+      // 1) 超过 30 分钟仍 running 的僵尸审核 -> 自动回收为 failed 并留存事件
+      const staleAud = store.insertAudit({
+        conversationId: 'conv-stale-1',
+        verdict: 'pass_offline',
+        evidence: { ...emptyEvidence, conversationId: 'conv-stale-1' },
+        notes: '[自动对拍]',
+        deepStatus: 'running',
+        auditorConversationId: 'conv-aud-timeout',
+      });
+      store.raw
+        .prepare('UPDATE audits SET audited_at = ? WHERE id = ?')
+        .run(new Date(nowMs - 35 * 60_000).toISOString(), staleAud.id);
+
+      // 2) 审计会话已被终止 (killed) 且无裁决 -> 立即回收为 failed
+      const killedAud = store.insertAudit({
+        conversationId: 'conv-killed-1',
+        verdict: 'pass_offline',
+        evidence: { ...emptyEvidence, conversationId: 'conv-killed-1' },
+        notes: '[自动对拍]',
+        deepStatus: 'running',
+        auditorConversationId: 'conv-aud-killed',
+      });
+      store.raw
+        .prepare('UPDATE audits SET audited_at = ? WHERE id = ?')
+        .run(new Date(nowMs - 30_000).toISOString(), killedAud.id);
+      insertSummaryRow(fx.paths.summariesDbPath, {
+        conversationId: 'conv-aud-killed',
+        title: '被终止的审计',
+        preview: '',
+        projectId: 'outside-of-project',
+        projectName: 'outside',
+        stepCount: 2,
+        notFullyIdle: false,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedIso: new Date(nowMs - 10_000).toISOString(),
+      });
+      const sumDb = new DatabaseSync(fx.paths.summariesDbPath);
+      try {
+        sumDb
+          .prepare('UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?')
+          .run('conv-aud-killed');
+      } finally {
+        sumDb.close();
+      }
+
+      // 3) 已有 newer completed 记录 -> 不得覆盖 completed，并将同会话残余 running 收口为 completed
+      const oldRunning = store.insertAudit({
+        conversationId: 'conv-done-1',
+        verdict: 'pass_offline',
+        evidence: { ...emptyEvidence, conversationId: 'conv-done-1' },
+        notes: '[自动对拍]',
+        deepStatus: 'running',
+      });
+      store.raw
+        .prepare('UPDATE audits SET audited_at = ? WHERE id = ?')
+        .run(new Date(nowMs - 40 * 60_000).toISOString(), oldRunning.id);
+      const completedAud = store.insertAudit({
+        conversationId: 'conv-done-1',
+        verdict: 'pass_offline',
+        evidence: { ...emptyEvidence, conversationId: 'conv-done-1' },
+        notes: '[独立二审] 通过',
+        auditTier: 'deep_ai',
+        deepStatus: 'completed',
+        auditorConversationId: 'conv-aud-done',
+      });
+      store.raw
+        .prepare('UPDATE audits SET audited_at = ? WHERE id = ?')
+        .run(new Date(nowMs - 5 * 60_000).toISOString(), completedAud.id);
+
+      const res = recoverStaleDeepAudits(store, fx.paths, { nowMs });
+      expect(res.failedAuditIds.slice().sort()).toEqual([killedAud.id, staleAud.id].sort());
+      expect(res.completedCount).toBe(1);
+      expect(store.getAudit(staleAud.id)?.deepStatus).toBe('failed');
+      expect(store.getAudit(staleAud.id)?.notes).toContain('[自动回收]');
+      expect(store.getAudit(killedAud.id)?.deepStatus).toBe('failed');
+      expect(store.getAudit(oldRunning.id)?.deepStatus).toBe('completed');
+      expect(store.getAudit(completedAud.id)?.deepStatus).toBe('completed');
+      expect(
+        store
+          .listActivityEvents({ conversationId: 'conv-stale-1', limit: 5 })
+          .some((e) => e.eventType === 'audit' && e.payload.auditStaleRecovered === true),
+      ).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('delivers to_worker audit_revise deliveries even when to_commander hourly circuit breaker is open', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    const nowMs = Date.now();
+    const workerReceived: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/product.v1.ConversationService/GetConversation')) {
+        return new Response(
+          JSON.stringify({ conversation: { id: body.conversationId, status: 'CASCADE_RUN_STATUS_IDLE' } }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
+        workerReceived.push(String(body.cascadeId ?? body.conversationId ?? ''));
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    try {
+      saveDeckSettings(fx.paths, { watcherEnabled: true, masterConversationId: 'conv-master-cb' });
+      saveWatcherPolicy(store, { maxWakeupsPerHour: 1, cooldownSec: 0, coalesceWindowSec: 0 });
+      insertSummaryRow(fx.paths.summariesDbPath, {
+        conversationId: 'conv-master-cb',
+        title: 'Master',
+        preview: '',
+        projectId: 'outside-of-project',
+        projectName: 'outside',
+        stepCount: 2,
+        notFullyIdle: false,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedIso: new Date(nowMs - 10_000).toISOString(),
+      });
+      insertSummaryRow(fx.paths.summariesDbPath, {
+        conversationId: 'conv-worker-revise',
+        title: 'Worker Revise',
+        preview: '',
+        projectId: 'proj-1',
+        projectName: 'DemoOne',
+        stepCount: 4,
+        notFullyIdle: false,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedIso: new Date(nowMs - 5_000).toISOString(),
+      });
+
+      // 消耗完 1/h 主控唤醒配额 -> 触发主控熔断
+      const { record: priorMaster } = store.enqueueBridgeDelivery({
+        dedupeKey: 'prior-master-1',
+        direction: 'to_commander',
+        targetConversationId: 'conv-master-cb',
+        triggerType: 'worker_ready',
+        payloadText: '已消耗配额',
+      });
+      store.updateBridgeDeliveryStatus(priorMaster.id, {
+        status: 'sent',
+        incrementAttempt: true,
+        sentAt: new Date(nowMs - 30_000).toISOString(),
+      });
+
+      const { record: cmdSuppressed } = store.enqueueBridgeDelivery({
+        dedupeKey: 'cmd-after-limit',
+        direction: 'to_commander',
+        targetConversationId: 'conv-master-cb',
+        triggerType: 'worker_ready',
+        payloadText: '应被主控熔断压制',
+      });
+      const { record: workerRevise } = store.enqueueBridgeDelivery({
+        dedupeKey: 'audit_revise:aud-cb-1',
+        direction: 'to_worker',
+        targetConversationId: 'conv-worker-revise',
+        triggerType: 'audit_revise',
+        payloadText: '[独立二审退回整改 · 第 1/2 轮] 请补充单测',
+      });
+
+      const flushRes = await flushPendingBridgeDeliveries(
+        { store, paths: fx.paths, env: fx.env, fetchImpl, nowMs },
+        { ignoreSchedule: true },
+      );
+
+      expect(flushRes.sentCount).toBe(1);
+      expect(flushRes.suppressedCount).toBe(1);
+      expect(workerReceived).toEqual(['conv-worker-revise']);
+      expect(store.getBridgeDelivery(workerRevise.id)?.status).toBe('sent');
+      expect(store.getBridgeDelivery(cmdSuppressed.id)?.status).toBe('suppressed');
     } finally {
       store.close();
     }

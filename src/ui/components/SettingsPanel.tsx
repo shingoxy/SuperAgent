@@ -1,15 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
+  BridgeDeliveryRecord,
+  BridgeDeliveryStatus,
   DeckBridgeStatus,
+  DeckThemeMode,
   DeckUserSettings,
   MemoryConsentStatus,
   MemoryStats,
   ModelOption,
   RoleModelSettings,
+  WatcherPolicy,
 } from '../../core/types.js';
-import type { UiSettingsControlInput } from '../bridge.js';
+import type {
+  UiBridgeControlInput,
+  UiBridgeControlResult,
+  UiSettingsControlInput,
+} from '../bridge.js';
 
 export interface MemoryConsentBannerProps {
   readonly settings: DeckUserSettings;
@@ -101,8 +109,33 @@ export interface SettingsModalProps {
   readonly busy: boolean;
   readonly onClose: () => void;
   readonly onSave: (params: UiSettingsControlInput) => Promise<void>;
+  readonly onThemeModeChange?: (mode: DeckThemeMode) => Promise<void>;
   readonly onFlushBridge?: () => Promise<void>;
+  readonly onBridgeControl?: (params: UiBridgeControlInput) => Promise<UiBridgeControlResult | void>;
 }
+
+const DELIVERY_STATUS_META: Readonly<
+  Record<BridgeDeliveryStatus, { readonly label: string; readonly cls: string }>
+> = {
+  pending: { label: '等待投递', cls: 'st-amber' },
+  sent: { label: '已发送', cls: 'st-green' },
+  failed: { label: '投递失败', cls: 'st-red' },
+  skipped: { label: '已跳过', cls: 'st-muted' },
+  suppressed: { label: '策略压制', cls: 'st-amber' },
+};
+
+const DEFAULT_LOCAL_POLICY: WatcherPolicy = {
+  notifyWorkerOnResolve: true,
+  wakeOnAttention: true,
+  wakeOnStalled: true,
+  wakeOnAuditHighRisk: true,
+  wakeOnWorkerReady: false,
+  wakeOnReportOverdue: false,
+  coalesceWindowSec: 10,
+  cooldownSec: 120,
+  maxWakeupsPerHour: 20,
+  pollIntervalSec: 4,
+};
 
 const CONSENT_LABELS: Record<MemoryConsentStatus, string> = {
   granted: '已授权并启用（已完成建库）',
@@ -139,7 +172,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   busy,
   onClose,
   onSave,
+  onThemeModeChange,
   onFlushBridge,
+  onBridgeControl,
 }) => {
   const [storageDir, setStorageDir] = useState(settings.memoryStorageDir ?? '');
   const [masterConvId, setMasterConvId] = useState(settings.masterConversationId ?? '');
@@ -149,14 +184,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [maxAutoAuditsPerHour, setMaxAutoAuditsPerHour] = useState<number>(
     settings.maxAutoAuditsPerHour ?? 8,
   );
+  const [maxAutoReviseRounds, setMaxAutoReviseRounds] = useState<number>(
+    settings.maxAutoReviseRounds ?? 2,
+  );
   const [watcherEnabled, setWatcherEnabled] = useState(settings.watcherEnabled !== false);
   const [auditorCleanupPolicy, setAuditorCleanupPolicy] = useState<AuditorCleanupPolicy>(
     settings.auditorCleanupPolicy ?? 'archive_then_delete',
   );
+  const [themeMode, setThemeMode] = useState<DeckThemeMode>(settings.themeMode ?? 'system');
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
+  const [liveBridgeStatus, setLiveBridgeStatus] = useState<DeckBridgeStatus | null>(
+    bridgeStatus ?? null,
+  );
+  const [deliveries, setDeliveries] = useState<readonly BridgeDeliveryRecord[]>([]);
+  const [policyForm, setPolicyForm] = useState<WatcherPolicy>(DEFAULT_LOCAL_POLICY);
+  const [policyDirty, setPolicyDirty] = useState(false);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [bridgeErr, setBridgeErr] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
+  const policyDirtyRef = useRef(false);
+  policyDirtyRef.current = policyDirty;
 
-  // 仅在弹窗从关闭切为打开时同步一次配置，防止后台 2s 轮询覆盖用户未保存的模型选择
+  const runBridgeAction = useCallback(
+    async (params: UiBridgeControlInput, opts: { readonly syncPolicy?: boolean } = {}) => {
+      if (!onBridgeControl) return;
+      setBridgeBusy(true);
+      setBridgeErr(null);
+      if (params.action === 'retry' && params.deliveryId) {
+        setRetryingId(params.deliveryId);
+      }
+      try {
+        const res = await onBridgeControl(params);
+        if (res) {
+          setLiveBridgeStatus(res.bridgeStatus);
+          setDeliveries(res.deliveries);
+          if (opts.syncPolicy || !policyDirtyRef.current) {
+            setPolicyForm(res.policy);
+            setPolicyDirty(false);
+          }
+          setWatcherEnabled(res.bridgeStatus.enabled);
+        }
+      } catch (err) {
+        setBridgeErr(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBridgeBusy(false);
+        setRetryingId(null);
+      }
+    },
+    [onBridgeControl],
+  );
+
+  // 仅在弹窗从关闭切为打开时同步一次配置，防止后台 2s 轮询覆盖用户未保存的模型与桥接策略选择
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setStorageDir(settings.memoryStorageDir ?? '');
@@ -165,12 +244,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         settings.autoAuditPolicy ?? (settings.autoLlmAudit === false ? 'off' : 'risk_based'),
       );
       setMaxAutoAuditsPerHour(settings.maxAutoAuditsPerHour ?? 8);
+      setMaxAutoReviseRounds(settings.maxAutoReviseRounds ?? 2);
       setWatcherEnabled(settings.watcherEnabled !== false);
       setAuditorCleanupPolicy(settings.auditorCleanupPolicy ?? 'archive_then_delete');
+      setThemeMode(settings.themeMode ?? 'system');
       setModels(settings.models);
+      setLiveBridgeStatus(bridgeStatus ?? null);
+      setPolicyDirty(false);
+      policyDirtyRef.current = false;
+      setBridgeErr(null);
+      if (onBridgeControl) {
+        void runBridgeAction({ action: 'list_deliveries', limit: 30 }, { syncPolicy: true });
+      }
     }
     wasOpenRef.current = open;
-  }, [open, settings]);
+  }, [bridgeStatus, onBridgeControl, open, runBridgeAction, settings]);
+
+  useEffect(() => {
+    if (open && bridgeStatus) {
+      setLiveBridgeStatus(bridgeStatus);
+    }
+  }, [bridgeStatus, open]);
 
   if (!open) return null;
 
@@ -301,6 +395,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }
               />
             </div>
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="settings-max-revise">退回整改自动循环上限（1-5 轮，默认 2）</label>
+              <input
+                id="settings-max-revise"
+                type="number"
+                min={1}
+                max={5}
+                className="composer-input"
+                data-testid="settings-max-revise-input"
+                value={maxAutoReviseRounds}
+                disabled={busy}
+                onChange={(e) =>
+                  setMaxAutoReviseRounds(Math.max(1, Math.min(5, Number(e.target.value) || 2)))
+                }
+              />
+            </div>
           </div>
           <div className="settings-field">
             <label htmlFor="settings-auditor-cleanup">独立二审孤立会话自动清理策略</label>
@@ -317,36 +427,252 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="off">关闭自动清理</option>
             </select>
           </div>
+          <div className="settings-field">
+            <label htmlFor="settings-theme-mode">界面配色主题（默认跟随宿主/系统，手选持久化）</label>
+            <select
+              id="settings-theme-mode"
+              className="tree-select"
+              data-testid="settings-theme-select"
+              value={themeMode}
+              disabled={busy}
+              onChange={(e) => {
+                const next = e.target.value as DeckThemeMode;
+                setThemeMode(next);
+                if (onThemeModeChange) {
+                  void onThemeModeChange(next);
+                }
+              }}
+            >
+              <option value="system">跟随系统 / 宿主明暗（亮色冰晶 · 暗色深空）</option>
+              <option value="ice">冰晶 · 日间（Ice）</option>
+              <option value="space">深空 · 夜间（Space）</option>
+              <option value="aurora">极光 · 自选（Aurora）</option>
+            </select>
+          </div>
           <label className="settings-check" style={{ marginTop: 6 }}>
             <input
               type="checkbox"
               data-testid="settings-watcher-checkbox"
               checked={watcherEnabled}
-              disabled={busy}
-              onChange={(e) => setWatcherEnabled(e.target.checked)}
+              disabled={busy || bridgeBusy}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setWatcherEnabled(checked);
+                if (onBridgeControl) {
+                  void runBridgeAction({ action: 'set_enabled', enabled: checked });
+                }
+              }}
             />
-            启用后台事件桥与自动唤醒（忙态排队补发 + 拍板回推 Worker + 异常唤醒）
+            启用后台事件桥与自动唤醒（忙态排队补发 + 拍板/整改回推 Worker + 异常唤醒）
           </label>
-          {bridgeStatus && (
-            <div className="card-meta" style={{ marginTop: 4, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }} data-testid="settings-bridge-status">
-              <span>
-                事件桥：待补发 <strong>{bridgeStatus.pendingCount}</strong> · 近1h唤醒{' '}
-                <strong>{bridgeStatus.sentLastHour}/{bridgeStatus.maxWakeupsPerHour}</strong>
-                {bridgeStatus.circuitOpen ? '（已熔断）' : ''}
-              </span>
-              {bridgeStatus.pendingCount > 0 && onFlushBridge && (
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  data-testid="settings-flush-bridge-btn"
-                  disabled={busy}
-                  onClick={() => void onFlushBridge()}
-                >
-                  立即补发
-                </button>
-              )}
-            </div>
-          )}
+          <div className="bridge-ops-box" data-testid="settings-bridge-ops">
+            {(liveBridgeStatus ?? bridgeStatus) && (
+              <div
+                className="card-meta"
+                style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+                data-testid="settings-bridge-status"
+              >
+                <span>
+                  事件桥：待补发 <strong>{(liveBridgeStatus ?? bridgeStatus)!.pendingCount}</strong> ·
+                  失败 <strong>{(liveBridgeStatus ?? bridgeStatus)!.failedCount}</strong> · 近1h唤醒{' '}
+                  <strong>
+                    {(liveBridgeStatus ?? bridgeStatus)!.sentLastHour}/
+                    {(liveBridgeStatus ?? bridgeStatus)!.maxWakeupsPerHour}
+                  </strong>
+                  {(liveBridgeStatus ?? bridgeStatus)!.circuitOpen ? '（已熔断）' : ''}
+                </span>
+                {(onBridgeControl || onFlushBridge) && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    data-testid="settings-flush-bridge-btn"
+                    disabled={busy || bridgeBusy}
+                    onClick={() =>
+                      onBridgeControl
+                        ? void runBridgeAction({ action: 'flush' })
+                        : void onFlushBridge?.()
+                    }
+                  >
+                    立即补发
+                  </button>
+                )}
+                {onBridgeControl && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    data-testid="settings-refresh-bridge-btn"
+                    disabled={busy || bridgeBusy}
+                    onClick={() => void runBridgeAction({ action: 'list_deliveries', limit: 30 })}
+                  >
+                    刷新队列
+                  </button>
+                )}
+              </div>
+            )}
+
+            {bridgeErr && (
+              <div className="risk-box" style={{ marginTop: 6 }} data-testid="bridge-ops-error" role="alert">
+                事件桥操作失败：{bridgeErr}
+              </div>
+            )}
+
+            {onBridgeControl && (
+              <>
+                <div className="bridge-policy-grid">
+                  <label className="settings-field">
+                    <span>合并窗口(秒)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      className="composer-input"
+                      data-testid="bridge-policy-coalesce"
+                      value={policyForm.coalesceWindowSec}
+                      disabled={bridgeBusy}
+                      onChange={(e) => {
+                        setPolicyDirty(true);
+                        setPolicyForm((p) => ({
+                          ...p,
+                          coalesceWindowSec: Math.max(0, Math.min(300, Number(e.target.value) || 0)),
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>冷却秒数(秒)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={600}
+                      className="composer-input"
+                      data-testid="bridge-policy-cooldown"
+                      value={policyForm.cooldownSec}
+                      disabled={bridgeBusy}
+                      onChange={(e) => {
+                        setPolicyDirty(true);
+                        setPolicyForm((p) => ({
+                          ...p,
+                          cooldownSec: Math.max(0, Math.min(600, Number(e.target.value) || 0)),
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>1h唤醒配额</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={200}
+                      className="composer-input"
+                      data-testid="bridge-policy-max-wakeups"
+                      value={policyForm.maxWakeupsPerHour}
+                      disabled={bridgeBusy}
+                      onChange={(e) => {
+                        setPolicyDirty(true);
+                        setPolicyForm((p) => ({
+                          ...p,
+                          maxWakeupsPerHour: Math.max(1, Math.min(200, Number(e.target.value) || 20)),
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>巡检周期(秒)</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={120}
+                      className="composer-input"
+                      data-testid="bridge-policy-poll"
+                      value={policyForm.pollIntervalSec}
+                      disabled={bridgeBusy}
+                      onChange={(e) => {
+                        setPolicyDirty(true);
+                        setPolicyForm((p) => ({
+                          ...p,
+                          pollIntervalSec: Math.max(2, Math.min(120, Number(e.target.value) || 4)),
+                        }));
+                      }}
+                    />
+                  </label>
+                </div>
+                <div className="bridge-policy-toggles" data-testid="bridge-policy-toggles">
+                  {(
+                    [
+                      ['notifyWorkerOnResolve', '拍板回推原 Worker', 'bridge-policy-notify-worker'],
+                      ['wakeOnAttention', '待拍板唤醒主控', 'bridge-policy-wake-attention'],
+                      ['wakeOnStalled', '卡死告警唤醒主控', 'bridge-policy-wake-stalled'],
+                      ['wakeOnAuditHighRisk', '高危二审唤醒主控', 'bridge-policy-wake-audit'],
+                      ['wakeOnWorkerReady', 'Worker 完工自动汇报', 'bridge-policy-wake-ready'],
+                      ['wakeOnReportOverdue', '进度逾期唤醒主控', 'bridge-policy-wake-overdue'],
+                    ] as const
+                  ).map(([field, label, testId]) => (
+                    <label key={field} className="bridge-policy-toggle">
+                      <input
+                        type="checkbox"
+                        data-testid={testId}
+                        checked={policyForm[field]}
+                        disabled={bridgeBusy}
+                        onChange={(e) => {
+                          setPolicyDirty(true);
+                          setPolicyForm((p) => ({ ...p, [field]: e.target.checked }));
+                        }}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="card-actions" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-primary"
+                    data-testid="settings-save-policy-btn"
+                    disabled={bridgeBusy}
+                    onClick={() => void runBridgeAction({ action: 'update_policy', policy: policyForm }, { syncPolicy: true })}
+                  >
+                    {bridgeBusy ? '保存中...' : '保存桥接策略'}
+                  </button>
+                </div>
+
+                {deliveries.length > 0 && (
+                  <div className="bridge-deliveries-list" data-testid="bridge-deliveries-list">
+                    {deliveries.slice(0, 12).map((d) => {
+                      const meta = DELIVERY_STATUS_META[d.status];
+                      return (
+                        <div key={d.id} className="bridge-delivery-row" data-testid={`bridge-row-${d.id}`}>
+                          <div className="bridge-delivery-main">
+                            <span className={`stamp ${meta.cls}`}>{meta.label}</span>
+                            <span className="stamp st-muted">
+                              {d.direction === 'to_worker' ? '→ Worker' : '→ 主控'}
+                            </span>
+                            <span className="mono card-meta">{d.triggerType}</span>
+                            <span className="mono card-meta">{d.targetConversationId.slice(0, 8)}</span>
+                            <span className="card-meta">尝试 {d.attemptCount}次</span>
+                          </div>
+                          {d.lastError && (
+                            <div className="card-meta" style={{ color: 'var(--c-red)' }}>
+                              {d.lastError}
+                            </div>
+                          )}
+                          {(d.status === 'failed' || d.status === 'pending' || d.status === 'suppressed') && (
+                            <button
+                              type="button"
+                              className="btn btn-compact"
+                              data-testid={`bridge-retry-${d.id}`}
+                              disabled={bridgeBusy || retryingId === d.id}
+                              onClick={() => void runBridgeAction({ action: 'retry', deliveryId: d.id })}
+                            >
+                              {retryingId === d.id ? '重试中...' : '重试'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </section>
 
         <section className="drawer-section" style={{ marginTop: 10 }}>
@@ -394,8 +720,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   autoLlmAudit: autoAuditPolicy !== 'off',
                   autoAuditPolicy,
                   maxAutoAuditsPerHour,
+                  maxAutoReviseRounds,
                   watcherEnabled,
                   auditorCleanupPolicy,
+                  themeMode,
                   models,
                 })
               }
@@ -412,11 +740,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   void onSave({
                     action: 'grant_memory_consent',
                     memoryStorageDir: storageDir.trim(),
+                    masterConversationId: masterConvId.trim() || null,
                     autoLlmAudit: autoAuditPolicy !== 'off',
                     autoAuditPolicy,
                     maxAutoAuditsPerHour,
+                    maxAutoReviseRounds,
                     watcherEnabled,
                     auditorCleanupPolicy,
+                    themeMode,
                     models,
                     includeCodex: true,
                   })

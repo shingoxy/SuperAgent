@@ -112,6 +112,7 @@ export function deriveStageFromControlAction(action: TicketControlAction): Ticke
     case 'unpin':
     case 'delete':
     case 'reaudit':
+    case 'deep_audit':
     case 'ack':
       return null;
   }

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DeckLiveState,
+  MessageAttachmentInput,
   ModelOption,
   ProjectDeckCard,
   RoleModelSettings,
@@ -23,6 +24,22 @@ import type {
 
 export type ComposerMode = 'chat' | 'dispatch';
 
+export interface MasterContextTag {
+  readonly id: string;
+  readonly label: string;
+  readonly contextText: string;
+}
+
+export interface DirectChatTarget {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly conversationId: string;
+  readonly title: string;
+  readonly enteredAtMs: number;
+  readonly sentTexts: readonly string[];
+  readonly syncKey: string;
+}
+
 export interface TaskComposerProps {
   readonly mode: ComposerMode;
   readonly onModeChange: (mode: ComposerMode) => void;
@@ -36,6 +53,13 @@ export interface TaskComposerProps {
   readonly advancedOpen?: boolean;
   readonly onAdvancedOpenChange?: (open: boolean) => void;
   readonly previousConversationIdForNew?: string | null;
+  readonly directChatTarget?: DirectChatTarget | null;
+  readonly onSendDirectChat?: (
+    text: string,
+    attachments?: readonly MessageAttachmentInput[],
+  ) => Promise<UiSendChatResult>;
+  readonly masterContextTag?: MasterContextTag | null;
+  readonly onClearMasterContextTag?: () => void;
   readonly runtimeEnv: DeckLiveState['runtimeEnv'];
   readonly availableModels?: readonly ModelOption[];
   readonly defaultModels?: RoleModelSettings;
@@ -82,6 +106,10 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   advancedOpen,
   onAdvancedOpenChange,
   previousConversationIdForNew,
+  directChatTarget = null,
+  onSendDirectChat,
+  masterContextTag = null,
+  onClearMasterContextTag,
   runtimeEnv,
   availableModels,
   defaultModels,
@@ -122,6 +150,40 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [routePreview, setRoutePreview] = useState<RoutePlanResult | null>(null);
   const routeSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const scopeKey = directChatTarget ? `worker:${directChatTarget.conversationId}` : '__master__';
+  const draftsByScopeRef = useRef<Map<string, string>>(new Map());
+  const attachmentsByScopeRef = useRef<Map<string, readonly UiAttachmentItem[]>>(new Map());
+  const scopeKeyRef = useRef<string>(scopeKey);
+  scopeKeyRef.current = scopeKey;
+
+  const updatePromptText = (next: string) => {
+    draftsByScopeRef.current.set(scopeKeyRef.current, next);
+    setPromptText(next);
+  };
+
+  const updateAttachments = (
+    updater:
+      | readonly UiAttachmentItem[]
+      | ((prev: readonly UiAttachmentItem[]) => readonly UiAttachmentItem[]),
+  ) => {
+    setAttachments((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      attachmentsByScopeRef.current.set(scopeKeyRef.current, next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    setPromptText(draftsByScopeRef.current.get(scopeKey) ?? '');
+    setAttachments(attachmentsByScopeRef.current.get(scopeKey) ?? []);
+    setErrorMsg(null);
+    setLastChatResult(null);
+    setLastDispatchResult(null);
+    setChatSent(false);
+    setCopyNotice(null);
+    setRoutePreview(null);
+  }, [scopeKey]);
+
   const isAdvancedOpen = embedded ? (advancedOpen ?? localAdvancedOpen) : true;
   const setAdvancedOpen = (next: boolean | ((prev: boolean) => boolean)) => {
     const val = typeof next === 'function' ? next(isAdvancedOpen) : next;
@@ -134,7 +196,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     try {
       const next = await readFilesToAttachments(files, attachments.length);
       if (next.length > 0) {
-        setAttachments((prev) => [...prev, ...next]);
+        updateAttachments((prev) => [...prev, ...next]);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -142,7 +204,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   };
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => prev.filter((item) => item.id !== id));
+    updateAttachments((prev) => prev.filter((item) => item.id !== id));
   };
 
   const { activeProjects, idleProjects, systemProjects } = useMemo(() => {
@@ -235,7 +297,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   }, [availableModels, model]);
 
   useEffect(() => {
-    if (!onPreviewRoute || mode !== 'chat' || selectedProjectId !== SUPERAGENT_TARGET_ID) {
+    if (directChatTarget || !onPreviewRoute || mode !== 'chat' || selectedProjectId !== SUPERAGENT_TARGET_ID) {
       setRoutePreview(null);
       return;
     }
@@ -253,7 +315,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       });
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [mode, onPreviewRoute, promptText, selectedProjectId]);
+  }, [directChatTarget, mode, onPreviewRoute, promptText, selectedProjectId]);
 
   const selectedProjectName = useMemo(() => {
     if (selectedProjectId === SUPERAGENT_TARGET_ID) return 'SuperAgent 总控';
@@ -292,11 +354,55 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     const goal = promptText.trim();
     if ((!goal && attachments.length === 0) || submitting) return;
 
+    const payloadAttachments =
+      attachments.length > 0 ? toAttachmentPayloads(attachments) : undefined;
+
+    // 临时直聊模式：固定发给直聊 Worker 会话；忙态或失效保留草稿与附件，不伪造入队承诺
+    if (directChatTarget && onSendDirectChat) {
+      const targetConv = directChatTarget.conversationId;
+      setSubmitting(true);
+      setErrorMsg(null);
+      setChatSent(false);
+      setCopyNotice(null);
+      setLastDispatchResult(null);
+      try {
+        const res = await onSendDirectChat(goal, payloadAttachments);
+        setLastChatResult(res);
+        if (res.delivered) {
+          draftsByScopeRef.current.set(`worker:${targetConv}`, '');
+          attachmentsByScopeRef.current.set(`worker:${targetConv}`, []);
+          if (scopeKeyRef.current === `worker:${targetConv}`) {
+            setPromptText('');
+            setAttachments([]);
+          }
+        } else {
+          setErrorMsg(
+            res.error ||
+              (res.mode === 'busy'
+                ? '目标 Worker 正在执行中，消息未投递且未入队，草稿与附件已保留。'
+                : '消息未送达目标 Worker，草稿与附件已保留。'),
+          );
+        }
+        onDispatched?.();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     const target = resolveSelectedConversationId();
     if (!target.ok) return;
 
-    const payloadAttachments =
-      attachments.length > 0 ? toAttachmentPayloads(attachments) : undefined;
+    const outgoingMessage =
+      masterContextTag && goal
+        ? `${masterContextTag.contextText}\n${goal}`
+        : masterContextTag
+          ? masterContextTag.contextText
+          : goal;
+
+    const submitScope = scopeKeyRef.current;
     setSubmitting(true);
     setErrorMsg(null);
     setChatSent(false);
@@ -304,7 +410,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     setLastDispatchResult(null);
     try {
       const res = await onSendSuperAgentChat({
-        message: goal,
+        message: outgoingMessage,
         ...(target.id ? { conversationId: target.id } : {}),
         ...(!target.id && previousConversationIdForNew
           ? { previousConversationId: previousConversationIdForNew }
@@ -323,10 +429,15 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
         onConversationSent?.(res.conversationId);
       }
       if (res.delivered) {
-        setPromptText('');
-        setTitleText('');
-        setCustomConvId('');
-        setAttachments([]);
+        draftsByScopeRef.current.set(submitScope, '');
+        attachmentsByScopeRef.current.set(submitScope, []);
+        if (scopeKeyRef.current === submitScope) {
+          setPromptText('');
+          setTitleText('');
+          setCustomConvId('');
+          setAttachments([]);
+        }
+        onClearMasterContextTag?.();
       }
       onDispatched?.();
     } catch (err) {
@@ -338,16 +449,18 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
 
   const handleDispatchSubmit = async () => {
     const goal = promptText.trim();
-    if ((!goal && attachments.length === 0) || submitting) return;
+    if ((!goal && attachments.length === 0) || submitting || directChatTarget) return;
 
     const target = resolveSelectedConversationId();
     if (!target.ok) return;
 
-    const effectiveGoal = goal || '请查看附带的图片/附件';
+    const baseGoal = goal || '请查看附带的图片/附件';
+    const effectiveGoal = masterContextTag ? `${masterContextTag.contextText}\n${baseGoal}` : baseGoal;
     const title = deriveTitle(titleText, goal || attachments[0]?.name || effectiveGoal);
     const isSuperAgent = selectedProjectId === SUPERAGENT_TARGET_ID;
     const payloadAttachments =
       attachments.length > 0 ? toAttachmentPayloads(attachments) : undefined;
+    const submitScope = scopeKeyRef.current;
     setSubmitting(true);
     setErrorMsg(null);
     setChatSent(false);
@@ -370,11 +483,16 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       if (result.conversationId) {
         onConversationSent?.(result.conversationId);
       }
-      setPromptText('');
-      setTitleText('');
-      setCustomConvId('');
-      setBindConvId('');
-      setAttachments([]);
+      draftsByScopeRef.current.set(submitScope, '');
+      attachmentsByScopeRef.current.set(submitScope, []);
+      if (scopeKeyRef.current === submitScope) {
+        setPromptText('');
+        setTitleText('');
+        setCustomConvId('');
+        setBindConvId('');
+        setAttachments([]);
+      }
+      onClearMasterContextTag?.();
       onDispatched?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -384,7 +502,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   };
 
   const handlePrimarySubmit = async () => {
-    if (mode === 'chat') {
+    if (directChatTarget || mode === 'chat') {
       await handleChatSubmit();
     } else {
       await handleDispatchSubmit();
@@ -471,7 +589,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const boundDeliveryFailed =
     lastDispatchResult?.mode === 'bound' && lastDispatchResult.deliveredToConversation !== true;
   const chatDeliveryFailed =
-    lastChatResult?.mode === 'unavailable' || lastChatResult?.mode === 'busy';
+    lastChatResult?.mode === 'unavailable' ||
+    (lastChatResult?.mode === 'busy' && lastChatResult?.queued !== true);
   const showWarnBanner = boundDeliveryFailed || chatDeliveryFailed;
 
   const showLastChatOption = Boolean(
@@ -523,7 +642,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             }
           }}
         >
-          {isAdvancedOpen && (
+          {!directChatTarget && isAdvancedOpen && (
             <div className="composer-advanced-box" data-testid="composer-advanced-panel">
               <div className="composer-modes" role="tablist" aria-label="交互模式">
                 <button
@@ -722,18 +841,44 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             </div>
           )}
 
+          {directChatTarget && (
+            <div className="composer-direct-recipient" data-testid="composer-direct-recipient">
+              <span>
+                当前直聊收件人：<strong>{directChatTarget.projectName} › {directChatTarget.title}</strong>
+              </span>
+              <span className="card-meta mono">{directChatTarget.conversationId.slice(0, 8)}</span>
+            </div>
+          )}
+
+          {!directChatTarget && masterContextTag && (
+            <div className="context-tag-chip" data-testid="master-context-tag">
+              <span>📌 跟进：{masterContextTag.label}（发给 SuperAgent 主控）</span>
+              <button
+                type="button"
+                className="context-tag-remove"
+                data-testid="remove-master-context-btn"
+                aria-label="移除跟进上下文"
+                onClick={() => onClearMasterContextTag?.()}
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             className="composer-textarea"
             data-testid="composer-prompt-input"
             rows={2}
             placeholder={
-              mode === 'chat'
-                ? '跟 SuperAgent 聊近况或派任务（贴图/拖拽，Ctrl+Enter 发送）'
-                : '写下工单目标与验收要求（贴图/拖拽，Ctrl+Enter 建单）'
+              directChatTarget
+                ? `向 ${directChatTarget.projectName} › ${directChatTarget.title} 发送直聊消息（返回主控时再同步一次摘要）`
+                : mode === 'chat'
+                  ? '跟 SuperAgent 聊近况或派任务（贴图/拖拽，Ctrl+Enter 发送）'
+                  : '写下工单目标与验收要求（贴图/拖拽，Ctrl+Enter 建单）'
             }
             value={promptText}
-            onChange={(e) => setPromptText(e.target.value)}
+            onChange={(e) => updatePromptText(e.target.value)}
             onPaste={(e) => {
               const files = extractFilesFromClipboard(e.clipboardData);
               if (files.length > 0) {
@@ -752,7 +897,13 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
           {routePreview && routePreview.confidence !== 'none' && routePreview.candidates.length > 0 && (
             <div className="card-actions" style={{ marginTop: 4 }} data-testid="route-preview-bar">
               <span className="card-meta">
-                路由识别[{routePreview.confidence === 'high' ? '高置信' : routePreview.confidence === 'ambiguous' ? '疑似歧义' : '候选'}]：
+                路由识别[
+                {routePreview.confidence === 'high'
+                  ? '高置信'
+                  : routePreview.confidence === 'ambiguous'
+                    ? '疑似歧义'
+                    : '候选'}
+                ] · 仅预览未派发（点芯片改选目标）：
               </span>
               {routePreview.candidates.map((cand) => (
                 <button
@@ -828,7 +979,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               📎 {embedded ? '附件' : '图片/附件'}
               {attachments.length > 0 ? ` (${attachments.length}/5)` : ''}
             </button>
-            {embedded && (
+            {embedded && !directChatTarget && (
               <button
                 type="button"
                 className="btn"
@@ -847,15 +998,17 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               onClick={() => void handlePrimarySubmit()}
             >
               {submitting
-                ? mode === 'chat'
+                ? directChatTarget || mode === 'chat'
                   ? '发送中...'
                   : '下达中...'
-                : mode === 'chat'
-                  ? '发送给 SuperAgent ↑'
-                  : '建单并下达 ↓'}
+                : directChatTarget
+                  ? '发给该 Worker ↑'
+                  : mode === 'chat'
+                    ? '发送给 SuperAgent ↑'
+                    : '建单并下达 ↓'}
             </button>
 
-            {capabilities.canMessage && (
+            {capabilities.canMessage && !directChatTarget && (
               <button
                 type="button"
                 className="btn btn-primary"

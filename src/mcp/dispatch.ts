@@ -864,6 +864,8 @@ export interface SendSuperAgentMessageInput {
   readonly role?: 'superagent' | 'auditor';
   readonly previousConversationId?: string;
   readonly forceInterrupt?: boolean;
+  readonly dedupeKey?: string;
+  readonly enqueueOnBusy?: boolean;
   readonly attachments?: readonly MessageAttachmentInput[];
 }
 
@@ -934,6 +936,7 @@ export function buildAuditorReviewPrompt(input: BuildAuditorReviewPromptInput): 
     `- \`verdict\`: 从 "pass_offline" | "pass_with_pending" | "incomplete" | "contradiction" | "failed" 中选一项`,
     `- \`recommendation\`: 从 "approve" | "revise" | "needs_human" 中选一项`,
     `- \`requirementSummary\`: 1-2 句概括需求完成度与是否一致`,
+    `- \`findings\`: 结构化发现数组（{ severity: "high"|"medium"|"low", title, filePath?, evidence, recommendation }）`,
     `- \`notes\`: 简明二审结论（列出关键依据、漏项或待人工拍板点）`,
     `- \`notifyMaster\`: true`,
   ].join('\n');
@@ -943,6 +946,9 @@ export interface SendSuperAgentMessageResult {
   readonly mode: 'created_conversation' | 'sent_existing' | 'busy' | 'unavailable';
   readonly conversationId: string | null;
   readonly delivered: boolean;
+  readonly queued?: boolean;
+  readonly deduplicated?: boolean;
+  readonly deliveryId?: string;
   readonly title?: string;
   readonly error?: string;
   readonly targetBusy?: boolean;
@@ -1175,6 +1181,49 @@ export async function sendSuperAgentMessage(
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchImpl ?? fetch;
+  if (input.targetConversationId?.trim() && input.role !== 'auditor') {
+    throw new Error(
+      'targetConversationId 仅用于 role="auditor" 的被审核目标；向指定会话发消息请传 conversationId',
+    );
+  }
+
+  const dedupeKey = input.dedupeKey?.trim() || '';
+  if (dedupeKey) {
+    const existingOutbox = store.getBridgeDeliveryByDedupeKey(dedupeKey);
+    if (existingOutbox && (existingOutbox.status === 'sent' || existingOutbox.status === 'pending')) {
+      return {
+        mode: existingOutbox.status === 'sent' ? 'sent_existing' : 'busy',
+        conversationId: existingOutbox.targetConversationId,
+        delivered: existingOutbox.status === 'sent',
+        ...(existingOutbox.status === 'pending' ? { queued: true, targetBusy: true } : {}),
+        deduplicated: true,
+        deliveryId: existingOutbox.id,
+        lsSource: 'none',
+      };
+    }
+    if (!existingOutbox) {
+      const cachedRaw = store.getMetaValue(`ui_send_dedupe:${dedupeKey}`);
+      if (cachedRaw) {
+        try {
+          const cached = JSON.parse(cachedRaw) as Partial<SendSuperAgentMessageResult>;
+          if (cached.delivered || cached.queued) {
+            return {
+              mode: cached.mode ?? 'sent_existing',
+              conversationId: cached.conversationId ?? null,
+              delivered: Boolean(cached.delivered),
+              ...(cached.queued ? { queued: true, targetBusy: cached.targetBusy } : {}),
+              ...(cached.deliveryId ? { deliveryId: cached.deliveryId } : {}),
+              deduplicated: true,
+              lsSource: 'none',
+            };
+          }
+        } catch {
+          // 损坏缓存忽略，重新执行发送
+        }
+      }
+    }
+  }
+
   const attachmentsDir = opts.attachmentsDir ?? path.join(paths.dataDir, 'attachments');
   const persisted = persistAttachments(attachmentsDir, input.attachments);
   const attachmentPaths = persisted.map((a) => a.localPath);
@@ -1193,9 +1242,98 @@ export async function sendSuperAgentMessage(
 
   const existingConvId = input.conversationId?.trim();
   if (existingConvId) {
+    const isMasterTargetBase =
+      input.role === 'superagent' ||
+      Boolean(opts.masterConversationId?.trim() && existingConvId === opts.masterConversationId.trim()) ||
+      store
+        .listActivityEvents({ conversationId: existingConvId, limit: 20 })
+        .some(
+          (e) =>
+            e.eventType === 'chat' &&
+            (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
+        );
+
     if (!input.forceInterrupt) {
       const busyInfo = await checkConversationBusy(paths, env, fetchFn, existingConvId);
       if (busyInfo.busy) {
+        const lsSourceBusy: 'env' | 'daemon_hub' | 'none' =
+          busyInfo.source === 'live_ls'
+            ? env.ANTIGRAVITY_LS_ADDRESS?.trim()
+              ? 'env'
+              : 'daemon_hub'
+            : 'none';
+        if (input.enqueueOnBusy) {
+          const direction = isMasterTargetBase ? 'to_commander' : 'to_worker';
+          const attachHint =
+            persisted.length > 0
+              ? `\n\n[附带图片/附件]\n${persisted.map((a) => `- ${a.localPath}`).join('\n')}`
+              : '';
+          const payloadText = `${
+            contextProject ? `[背景项目：${contextProject.name}]\n${message}` : message
+          }${attachHint}`;
+          const queueKey =
+            dedupeKey ||
+            `ui_send:${existingConvId}:${Date.now()}:${crypto.randomBytes(3).toString('hex')}`;
+          const existingFailed = dedupeKey ? store.getBridgeDeliveryByDedupeKey(queueKey) : null;
+          let deliveryRecordId: string;
+          let insertedNew = true;
+          if (existingFailed && existingFailed.status === 'failed') {
+            store.updateBridgeDeliveryStatus(existingFailed.id, {
+              status: 'pending',
+              nextRetryAt: null,
+              lastError: null,
+            });
+            deliveryRecordId = existingFailed.id;
+          } else {
+            const enqueued = store.enqueueBridgeDelivery({
+              dedupeKey: queueKey,
+              direction,
+              targetConversationId: existingConvId,
+              triggerType: 'direct_chat_sync',
+              payloadText,
+              payloadPreview: message,
+            });
+            deliveryRecordId = enqueued.record.id;
+            insertedNew = enqueued.inserted;
+          }
+          if (dedupeKey) {
+            store.setMetaValue(
+              `ui_send_dedupe:${dedupeKey}`,
+              JSON.stringify({
+                mode: 'busy',
+                conversationId: existingConvId,
+                delivered: false,
+                queued: true,
+                targetBusy: true,
+                deliveryId: deliveryRecordId,
+              }),
+            );
+          }
+          store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
+            mode: 'queued_on_busy',
+            role: input.role ?? (isMasterTargetBase ? 'superagent' : 'existing'),
+            delivered: false,
+            queued: true,
+            deduplicated: !insertedNew,
+            deliveryId: deliveryRecordId,
+            targetBusy: true,
+            targetRunState: busyInfo.runState,
+          });
+          return {
+            mode: 'busy',
+            conversationId: existingConvId,
+            delivered: false,
+            queued: true,
+            ...(insertedNew ? {} : { deduplicated: true }),
+            deliveryId: deliveryRecordId,
+            targetBusy: true,
+            targetRunState: busyInfo.runState,
+            error: `目标会话 (${existingConvId.slice(0, 8)}) 当前正在执行中（${busyInfo.runState}），已加入 Outbox 队列待空闲自动投递。`,
+            lsSource: lsSourceBusy,
+            ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
+          };
+        }
+
         const errMsg = `目标会话 (${existingConvId.slice(0, 8)}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请等本轮完成后再发，或点击「+ 新篇章」开启新会话。`;
         store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
           mode: 'busy_blocked',
@@ -1211,12 +1349,7 @@ export async function sendSuperAgentMessage(
           targetBusy: true,
           targetRunState: busyInfo.runState,
           error: errMsg,
-          lsSource:
-            busyInfo.source === 'live_ls'
-              ? env.ANTIGRAVITY_LS_ADDRESS?.trim()
-                ? 'env'
-                : 'daemon_hub'
-              : 'none',
+          lsSource: lsSourceBusy,
           ...(persisted.length > 0 ? { attachmentCount: persisted.length, attachmentPaths } : {}),
         };
       }
@@ -1225,15 +1358,7 @@ export async function sendSuperAgentMessage(
     const isMasterTarget =
       !opts.skipFollowUpContext &&
       input.role !== 'auditor' &&
-      (input.role === 'superagent' ||
-        Boolean(opts.masterConversationId?.trim() && existingConvId === opts.masterConversationId.trim()) ||
-        store
-          .listActivityEvents({ conversationId: existingConvId, limit: 20 })
-          .some(
-            (e) =>
-              e.eventType === 'chat' &&
-              (e.payload.isSuperAgentMain === true || e.payload.role === 'superagent'),
-          ));
+      isMasterTargetBase;
     const rawFollowUpText = contextProject
       ? `[背景项目：${contextProject.name}]\n${message}`
       : message;
@@ -1251,6 +1376,18 @@ export async function sendSuperAgentMessage(
       ? undefined
       : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
     const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
+
+    if (delivered && dedupeKey) {
+      store.setMetaValue(
+        `ui_send_dedupe:${dedupeKey}`,
+        JSON.stringify({
+          mode: 'sent_existing',
+          conversationId: existingConvId,
+          delivered: true,
+          queued: false,
+        }),
+      );
+    }
 
     store.insertActivityEvent(existingConvId, contextProject?.id ?? null, 'chat', {
       mode: 'sent_existing',
@@ -1404,6 +1541,17 @@ export async function sendSuperAgentMessage(
   const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
   if (outcome?.ok && outcome.value) {
     const { conversationId: convId, delivered, deliveryError } = outcome.value;
+    if (delivered && dedupeKey) {
+      store.setMetaValue(
+        `ui_send_dedupe:${dedupeKey}`,
+        JSON.stringify({
+          mode: 'created_conversation',
+          conversationId: convId,
+          delivered: true,
+          queued: false,
+        }),
+      );
+    }
     store.insertActivityEvent(convId, contextProject?.id ?? null, 'chat', {
       mode: 'created_conversation',
       role: isAuditorRole ? 'auditor' : 'superagent',
