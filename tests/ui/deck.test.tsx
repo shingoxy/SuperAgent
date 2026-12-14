@@ -916,8 +916,9 @@ describe('SuperAgent Deck UI', () => {
     });
     expect(pauseBtn.textContent).toBe('暂停');
 
-    // 默认折叠 20 个空闲项目为芯片
-    expect(container.querySelector('[data-testid="idle-chips-list"]')).not.toBeNull();
+    // 折叠时不渲染全部空闲项目，保留明确的展开入口。
+    expect(container.querySelector('.idle-chip')).toBeNull();
+    expect(container.querySelector('[data-testid="toggle-idle-btn"]')?.getAttribute('aria-expanded')).toBe('false');
     expect(container.querySelector('[data-testid="idle-expanded-grid"]')).toBeNull();
 
     const toggleBtn = container.querySelector('[data-testid="toggle-idle-btn"]') as HTMLButtonElement;
@@ -2429,6 +2430,8 @@ describe('SuperAgent Deck UI', () => {
     ) as HTMLButtonElement;
     expect(deepBtn.disabled).toBe(true);
     expect(deepBtn.textContent).toContain('二审中…');
+    expect(container.querySelector('.worker-state')?.textContent).toContain('独立复核中');
+    expect(container.querySelector('[data-testid="left-decision-card"]')).toBeNull();
     expect(container.querySelector('.chat-top-dock .chat-head-row')).not.toBeNull();
   });
 
@@ -3078,9 +3081,9 @@ describe('SuperAgent Deck UI', () => {
       expect(document.documentElement.getAttribute('data-deck-theme')).toBe('aurora');
 
       // 手动切回 ice 并验证立刻持久化
-      const themeSelect = container.querySelector('[data-testid="theme-mode-select"]') as HTMLSelectElement;
+    const iceButton = container.querySelector('[data-testid="theme-ice"]') as HTMLButtonElement;
       await act(async () => {
-        setNativeValue(themeSelect, 'ice');
+      iceButton.click();
       });
       expect(document.documentElement.getAttribute('data-deck-theme')).toBe('ice');
       expect(mock.controlSettings).toHaveBeenCalledWith({ action: 'update', themeMode: 'ice' });
@@ -3555,6 +3558,9 @@ describe('SuperAgent Deck UI', () => {
   it('isolates Worker direct chat drafts, guards busy & stale fetches, skips empty return sync, and deduplicates return summary sync', async () => {
     const betaCard: ProjectDeckCard = {
       ...makeCard('p_beta', 'ProjBeta', 'working'),
+      ticketConversations: [{ ticketId: 'tkt_p_beta', conversationId: 'conv-beta-a' }],
+      latestReport: null,
+      liveSnapshots: [],
       activeConversations: [
         {
           conversationId: 'conv-beta-a',
@@ -3642,10 +3648,9 @@ describe('SuperAgent Deck UI', () => {
         events: [],
         liveSnapshots: [],
         evidence: null,
-        conversations: [
-          betaCard.activeConversations.find((c) => c.conversationId === conversationId) ??
-            betaCard.activeConversations[1]!,
-        ],
+        // 项目会话按活跃时间返回，用户点选的会话不一定在第一位。
+        selectedConversationId: conversationId,
+        conversations: betaCard.activeConversations,
         summaryPacket: betaCard.summaryPacket,
         turnDigest: betaCard.turnDigest,
         memories: [],
@@ -3907,6 +3912,10 @@ describe('SuperAgent Deck UI', () => {
         if (this.classList.contains('tree-stage')) {
           return { left: 0, top: 0, right: 900, bottom: 700, width: 900, height: 700, x: 0, y: 0, toJSON: () => ({}) };
         }
+        if (this.classList.contains('project-glass')) {
+          const x = this.querySelector('[data-project-id="p_rev"]') ? 120 : 420;
+          return new DOMRect(x, 260, 260, 300);
+        }
         const nid = this.getAttribute('data-node-id');
         if (nid) {
           const offset = nid.startsWith('audit') ? 600 : nid === 'hub' ? 300 : 120;
@@ -4008,6 +4017,7 @@ describe('SuperAgent Deck UI', () => {
       const pulses = rootEl.querySelectorAll('[data-testid="event-flow-pulse"]');
       expect(pulses).toHaveLength(1);
       expect(pulses[0]?.getAttribute('data-event-key')).toBe('ev-102');
+      expect(pulses[0]?.getAttribute('d')).toBe('M660 160 C660 210 250 210 250 260');
       expect(pulses[0]?.getAttribute('data-variant')).toBe('revise');
 
       // 3) 连续点击两次批准按钮：防重锁确保期间只发送一次 controlTicket 请求

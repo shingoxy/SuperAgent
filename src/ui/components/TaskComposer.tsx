@@ -1,3 +1,4 @@
+import { Glyph } from './DeckArt';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DeckLiveState,
@@ -976,7 +977,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               disabled={submitting || attachments.length >= 5}
               onClick={() => fileInputRef.current?.click()}
             >
-              📎 {embedded ? '附件' : '图片/附件'}
+                <Glyph name="clip" /> {embedded ? '附件' : '图片/附件'}
               {attachments.length > 0 ? ` (${attachments.length}/5)` : ''}
             </button>
             {embedded && !directChatTarget && (
@@ -987,7 +988,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 aria-expanded={isAdvancedOpen}
                 onClick={() => setAdvancedOpen((prev) => !prev)}
               >
-                {isAdvancedOpen ? '收起手动派单' : '⚙ 手动派单/高级'}
+                  {isAdvancedOpen ? '收起手动派单' : '手动派单'}
               </button>
             )}
             <button
@@ -997,7 +998,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
               disabled={submitting || (!promptText.trim() && attachments.length === 0)}
               onClick={() => void handlePrimarySubmit()}
             >
-              {submitting
+                {embedded && <Glyph name="send" />}
+                <span>{submitting
                 ? directChatTarget || mode === 'chat'
                   ? '发送中...'
                   : '下达中...'
@@ -1005,7 +1007,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                   ? '发给该 Worker ↑'
                   : mode === 'chat'
                     ? '发送给 SuperAgent ↑'
-                    : '建单并下达 ↓'}
+                      : '建单并下达 ↓'}</span>
             </button>
 
             {capabilities.canMessage && !directChatTarget && (

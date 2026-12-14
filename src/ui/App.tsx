@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Atmosphere, Glyph, Spark } from './components/DeckArt';
 import type {
   AuditVerdict,
   ChatReturnSyncState,
@@ -366,10 +367,16 @@ export const App: React.FC<AppProps> = ({
     void loadConversationThread(activeThreadId, false);
   }, [activeThreadId, capabilities.canCallTools, loadConversationThread, surface]);
 
+  const detailRequest = useRef(0);
   const handleSelectCard = useCallback(async (card: ProjectDeckCard, overrideConvId?: string) => {
     const bridge = bridgeRef.current;
+    const request = ++detailRequest.current;
+    const binding = card.ticketConversations?.find((item) =>
+      overrideConvId ? item.conversationId === overrideConvId : item.ticketId === card.activeTicket?.id,
+    );
     const convId =
       overrideConvId?.trim() ||
+      binding?.conversationId ||
       card.activeConversations[0]?.conversationId ||
       card.recentConversations[0]?.conversationId;
     setSelectedCardKey(card.project.id);
@@ -377,15 +384,15 @@ export const App: React.FC<AppProps> = ({
     setDetailLoading(true);
     try {
       const data = await bridge.getTicketDetail({
-        ticketId: card.activeTicket?.id,
+        ticketId: overrideConvId ? binding?.ticketId : card.activeTicket?.id,
         conversationId: convId,
         projectId: card.project.id,
       });
-      setDetail(data);
+      if (request === detailRequest.current) setDetail(data);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (request === detailRequest.current) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   }, []);
 
@@ -400,15 +407,18 @@ export const App: React.FC<AppProps> = ({
       if (!bridge) return;
       const convId =
         overrideIds?.conversationId ??
+        (action === 'resume' ? card?.pendingAttention?.conversationId : undefined) ??
         (action === 'ack'
           ? card?.turnDigest?.conversationId ??
             card?.latestAudit?.conversationId ??
             detail?.turnDigest?.conversationId
           : undefined) ??
+        card?.ticketConversations?.find((item) => item.ticketId === card.activeTicket?.id)?.conversationId ??
         card?.activeConversations[0]?.conversationId ??
         card?.recentConversations[0]?.conversationId ??
         card?.turnDigest?.conversationId ??
         detail?.turnDigest?.conversationId ??
+        detail?.selectedConversationId ??
         detail?.conversations[0]?.conversationId;
       const ticketId = overrideIds?.ticketId ?? card?.activeTicket?.id ?? detail?.ticket?.id;
       const attentionId = overrideIds?.attentionId ?? card?.pendingAttention?.id;
@@ -488,6 +498,7 @@ export const App: React.FC<AppProps> = ({
         if (detail && (detail.project || detail.ticket)) {
           const refreshedDetail = await bridge.getTicketDetail({
             ticketId: detail.ticket?.id,
+            conversationId: detail.selectedConversationId ?? undefined,
             projectId: detail.project?.id ?? detail.ticket?.projectId,
           });
           setDetail(refreshedDetail);
@@ -541,6 +552,7 @@ export const App: React.FC<AppProps> = ({
         if (detail && (detail.project || detail.ticket)) {
           const refreshedDetail = await bridge.getTicketDetail({
             ticketId: detail.ticket?.id,
+            conversationId: detail.selectedConversationId ?? undefined,
             projectId: detail.project?.id ?? detail.ticket?.projectId,
           });
           setDetail(refreshedDetail);
@@ -742,11 +754,12 @@ export const App: React.FC<AppProps> = ({
       }
 
       const auditorModel = liveState?.settings?.models.auditor ?? 'pro';
+      const targetTicket = card.ticketConversations?.find((item) => item.conversationId === convId);
       try {
         await bridge.controlTicket({
           action: 'deep_audit',
           projectId: card.project.id,
-          ...(card.activeTicket ? { ticketId: card.activeTicket.id } : {}),
+          ...(targetTicket ? { ticketId: targetTicket.ticketId } : {}),
           conversationId: convId,
         });
         setDeepAuditPicker(null);
@@ -766,10 +779,12 @@ export const App: React.FC<AppProps> = ({
   );
 
   const handleSuperAgentTriage = useCallback(
-    async (card: ProjectDeckCard): Promise<void> => {
+    async (card: ProjectDeckCard, selectedId?: string): Promise<void> => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const convId =
+        selectedId ??
+        card.ticketConversations?.find((item) => item.ticketId === card.activeTicket?.id)?.conversationId ??
         card.activeConversations[0]?.conversationId ??
         card.recentConversations[0]?.conversationId ??
         card.turnDigest?.conversationId;
@@ -786,7 +801,7 @@ export const App: React.FC<AppProps> = ({
           projectId: card.project.id,
           model: superModel,
           message: `请研判项目「${card.project.name}」${
-            card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
+            selectedId ? `对话 ${selectedId}` : card.activeTicket ? `工单 ${card.activeTicket.id}` : convId ? `对话 ${convId}` : ''
           }：调 project_inspect / ticket_audit_evidence 核对进展，过滤已修报错，仅提炼待确认结论。`,
         });
         await refreshLiveState();
@@ -1143,6 +1158,7 @@ export const App: React.FC<AppProps> = ({
       setFilter('all');
       if (idleCards.some((c) => c.project.id === dl.projectId)) {
         setShowIdle(true);
+        setIdleSearch('');
       }
       setLocatedTarget({
         projectId: dl.projectId,
@@ -1166,6 +1182,7 @@ export const App: React.FC<AppProps> = ({
       setFilter('all');
       if (idleCards.some((c) => c.project.id === projectId)) {
         setShowIdle(true);
+        setIdleSearch('');
       }
       setSelectedCardKey(projectId);
       setLocatedTarget({ projectId, conversationId: null });
@@ -1223,6 +1240,7 @@ export const App: React.FC<AppProps> = ({
     if (!liveState) return [];
     return liveState.projects.filter((card) => {
       if (!card.attentionAssessment.highlighted) return false;
+      if (card.deepAuditRunning && card.status === 'review' && !card.pendingAttention) return false;
       if (
         primaryAttention &&
         (card.pendingAttention?.id === primaryAttention.id ||
@@ -1311,63 +1329,25 @@ export const App: React.FC<AppProps> = ({
 
   const treeEdges = useMemo<TreeEdge[]>(() => {
     const edges: TreeEdge[] = [];
-    const auditInboxCount = brief?.auditInboxCount ?? 0;
-    const hasAudited = Boolean(liveState?.projects.some((p) => Boolean(p.latestAudit)));
-
-    edges.push({
-      fromId: 'audit-queue',
-      toId: 'audit-head',
-      color: 'var(--c-audit)',
-      active: auditInboxCount > 0,
-    });
-    edges.push({
-      fromId: 'audit-head',
-      toId: 'hub',
-      color: 'var(--c-audit)',
-      active: auditInboxCount > 0 || hasAudited,
-    });
-
-    activeCards.forEach((card, idx) => {
-      const color = BRANCH_COLORS[idx % BRANCH_COLORS.length]!;
+    activeCards.forEach((card) => {
       const isAlert =
         card.status === 'attention' ||
         card.status === 'blocked' ||
         card.status === 'stalled' ||
         card.heartbeatOverdue;
-      const isFlow = card.status === 'working' || card.summaryPacket.ready;
       const projId = `proj-${card.project.id}`;
-
+      // 会话嵌在项目内，常驻连线只画到项目外沿，避免穿过正文。
       edges.push({
-        fromId: projId,
-        toId: 'hub',
-        color: isAlert ? (card.status === 'attention' ? 'var(--c-amber)' : 'var(--c-red)') : color,
-        active: isFlow,
+        fromId: 'hub',
+        toId: projId,
+        color: isAlert ? (card.status === 'attention' ? 'var(--c-amber)' : 'var(--c-red)') : 'var(--c-blue)',
+        active: card.status === 'working',
         alert: isAlert,
       });
-
       const workers = extractProjectWorkers(card);
-      workers.forEach((worker, wIdx) => {
-        const wk = `worker-${card.project.id}-${worker.key}`;
-        const workerAlert =
-          worker.workerStatus === 'attention' ||
-          worker.workerStatus === 'blocked' ||
-          worker.workerStatus === 'stalled' ||
-          (wIdx === 0 && card.heartbeatOverdue);
-        edges.push({
-          fromId: wk,
-          toId: projId,
-          color: workerAlert
-            ? worker.workerStatus === 'attention'
-              ? 'var(--c-amber)'
-              : 'var(--c-red)'
-            : color,
-          active: worker.workerStatus === 'working',
-          alert: workerAlert,
-        });
-      });
 
-      if (card.deepAuditRunning || card.reviseStatus) {
-        const targetConv = card.latestAudit?.conversationId ?? card.activeConversations[0]?.conversationId;
+      if (card.deepAuditRunning || card.reviseStatus || (card.summaryPacket.ready && !card.latestAudit)) {
+        const targetConv = card.latestAudit?.conversationId;
         const matched = targetConv ? workers.find((w) => w.conversationId === targetConv) : undefined;
         edges.push({
           fromId: 'audit-head',
@@ -1393,7 +1373,7 @@ export const App: React.FC<AppProps> = ({
     }
 
     return edges;
-  }, [activeCards, activeEventFlows, brief, liveState]);
+  }, [activeCards, activeEventFlows]);
 
   const feedItems = useMemo<FeedItem[]>(() => {
     if (!liveState) return [];
@@ -1497,47 +1477,25 @@ export const App: React.FC<AppProps> = ({
   const renderHeader = () => (
     <header className="tree-header">
       <div className="tree-brand">
-        <span className="tree-logo" aria-hidden="true">
-          ⑂
-        </span>
-        <strong>SuperAgent Deck</strong>
-        <span className="tree-subtitle">组织汇报树 / 实时控制面</span>
+        <Spark />
+        <strong>SuperAgent <span>Deck</span></strong>
       </div>
-
+      <nav className="theme-switch" aria-label="界面主题">
+        {([['system', '跟随系统'], ['ice', '冰晶'], ['space', '深空'], ['aurora', '极光']] as const).map(([mode, label]) => (
+          <button key={mode} type="button" data-testid={`theme-${mode}`}
+            aria-pressed={themeMode === mode} onClick={() => void handleThemeModeChange(mode)}>
+            <Glyph name={mode} />{label}
+          </button>
+        ))}
+      </nav>
       <div className="tree-controls">
-        <time className="tree-clock" title="最近同步时间">
-          {formatLocalClockTime(liveState?.generatedAt)}
-        </time>
-        <select
-          className="tree-select"
-          aria-label="刷新间隔"
-          value={refreshSec}
-          onChange={(e) => setRefreshSec(Number(e.target.value))}
-        >
-          <option value={2}>每 2 秒刷新</option>
-          <option value={5}>每 5 秒刷新</option>
-          <option value={15}>每 15 秒刷新</option>
-          <option value={30}>每 30 秒刷新</option>
-        </select>
-        <select
-          className="tree-select"
-          data-testid="theme-mode-select"
-          aria-label="界面主题"
-          value={themeMode}
-          onChange={(e) => void handleThemeModeChange(e.target.value as DeckThemeMode)}
-        >
-          <option value="system">主题 · 跟随系统</option>
-          <option value="ice">主题 · 冰晶</option>
-          <option value="space">主题 · 深空</option>
-          <option value="aurora">主题 · 极光</option>
-        </select>
         <button
           type="button"
           className="btn"
           data-testid="open-settings-btn"
           onClick={() => setSettingsOpen(true)}
         >
-          ⚙ 模型与记忆
+          模型与记忆
         </button>
         {liveState?.bridgeStatus &&
           (liveState.bridgeStatus.pendingCount > 0 ||
@@ -1565,14 +1523,33 @@ export const App: React.FC<AppProps> = ({
           className="btn btn-primary"
           onClick={() => handleOpenComposer()}
         >
-          + 对话 / 派活
+          ＋ 派活
         </button>
-        <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
-          {isPaused ? '继续' : '暂停'}
-        </button>
-        <button type="button" className="btn btn-accent" onClick={() => void refreshLiveState()}>
-          立即刷新 ↑
-        </button>
+        <details className="refresh-menu">
+          <summary aria-label="刷新设置">{isPaused ? '已暂停' : '刷新'} ⌄</summary>
+          <div className="refresh-options">
+            <time className="tree-clock" title="最近同步时间">
+              {formatLocalClockTime(liveState?.generatedAt)}
+            </time>
+            <select
+              className="tree-select"
+              aria-label="刷新间隔"
+              value={refreshSec}
+              onChange={(e) => setRefreshSec(Number(e.target.value))}
+            >
+              <option value={2}>每 2 秒刷新</option>
+              <option value={5}>每 5 秒刷新</option>
+              <option value={15}>每 15 秒刷新</option>
+              <option value={30}>每 30 秒刷新</option>
+            </select>
+            <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
+              {isPaused ? '继续' : '暂停'}
+            </button>
+            <button type="button" className="btn btn-accent" onClick={() => void refreshLiveState()}>
+              立即刷新 ↑
+            </button>
+          </div>
+        </details>
       </div>
     </header>
   );
@@ -1671,17 +1648,17 @@ export const App: React.FC<AppProps> = ({
     return (
       <section
         className="tree-hub"
-        data-node-id="hub"
+        data-node-id={isGlobal ? undefined : 'hub'}
         data-testid="superagent-hub"
         aria-label="SuperAgent 总控枢纽"
       >
         <div className="hub-title-row">
-          <strong className="hub-title">SuperAgent Deck</strong>
+          <strong className="hub-title">{isGlobal ? <><Glyph name="layers" /> 调度全景</> : 'SuperAgent Deck'}</strong>
           <div className="hub-meta-actions">
             <small className="card-meta" data-testid="hub-memory-stats" title={statsTitle}>
               {kpis
                 ? `${kpis.totalProjects} 项目${isGlobal ? '' : ` · 活跃 ${kpis.activeConversations}`}${
-                    mem ? ` · 🧠 记忆 ${mem.totalActiveMemories}` : ''
+                    mem ? ` · 记忆 ${mem.totalActiveMemories}` : ''
                   }`
                 : '连接中...'}
             </small>
@@ -1708,7 +1685,7 @@ export const App: React.FC<AppProps> = ({
                 aria-label={settings.memoryStorageDir ?? '默认目录'}
                 onClick={() => setSettingsOpen(true)}
               >
-                💾
+                存储
               </button>
             )}
             {surface !== 'inline' && (
@@ -1750,6 +1727,8 @@ export const App: React.FC<AppProps> = ({
                 key={id}
                 type="button"
                 className={`filter-pill${filter === id ? ' is-active' : ''}`}
+                data-filter={id}
+                aria-pressed={filter === id}
                 onClick={() => setFilter(id)}
               >
                 {label}
@@ -1824,27 +1803,19 @@ export const App: React.FC<AppProps> = ({
     idleCards.length > 0 ? (
       <div className="idle-index" aria-label="空闲项目索引表">
         <div className="card-head" style={{ alignItems: 'center' }}>
-          <strong style={{ fontSize: 12.5 }}>空闲项目 ({filteredIdleCards.length})</strong>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <input
-              type="search"
-              className="search-input"
-              placeholder="筛选项目..."
-              value={idleSearch}
-              onChange={(e) => setIdleSearch(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn"
-              data-testid="toggle-idle-btn"
-              onClick={() => setShowIdle((prev) => !prev)}
-            >
-              {showIdle ? '收起空闲项目' : `展开空闲项目 (${filteredIdleCards.length})`}
-            </button>
-          </div>
+          <button type="button" className="btn" data-testid="toggle-idle-btn"
+            aria-expanded={showIdle} onClick={() => setShowIdle((prev) => !prev)}>
+            {showIdle ? '▾ 收起' : '▸'} 空闲项目 ({idleCards.length})
+          </button>
+          {showIdle ? (
+            <input type="search" className="search-input" aria-label="筛选空闲项目"
+              placeholder="筛选项目…" value={idleSearch} onChange={(e) => setIdleSearch(e.target.value)} />
+          ) : (
+            <small className="card-meta">{kpis?.totalProjects} 个项目 · {kpis?.activeConversations} 个活跃会话</small>
+          )}
         </div>
-
-        {showIdle ? (
+        {showIdle && filteredIdleCards.length === 0 && <p>没有匹配的空闲项目</p>}
+        {showIdle && (
           <div
             className="project-branches-grid"
             data-testid="idle-expanded-grid"
@@ -1881,20 +1852,6 @@ export const App: React.FC<AppProps> = ({
               />
             ))}
           </div>
-        ) : (
-          <div className="idle-table" data-testid="idle-chips-list">
-            {filteredIdleCards.map((card) => (
-              <button
-                key={card.project.id}
-                type="button"
-                className={`idle-chip${card.project.isSystem ? ' is-sys' : ''}`}
-                onClick={() => void handleSelectCard(card)}
-              >
-                {card.project.name}
-                {card.project.isSystem ? ' · 系统' : ''}
-              </button>
-            ))}
-          </div>
         )}
       </div>
     ) : null;
@@ -1915,7 +1872,7 @@ export const App: React.FC<AppProps> = ({
       </div>
     ) : (
       <div
-        className={`project-branches-grid${activeCards.length === 1 ? ' is-single' : ''}`}
+        className={`project-branches-grid${activeCards.length === 1 ? ' is-single' : activeCards.length === 3 ? ' is-trio' : ''}`}
         data-testid="parallel-dept-grid"
       >
         {activeCards.map((card, idx) => (
@@ -2001,6 +1958,7 @@ export const App: React.FC<AppProps> = ({
 
   return (
     <div className={rootClass}>
+      {surface === 'global' && <Atmosphere />}
       {renderHeader()}
 
       {errorMsg && (
@@ -2092,9 +2050,18 @@ export const App: React.FC<AppProps> = ({
                 paused={isHidden || isPaused}
               />
               {renderHubNode()}
+              <div className="deck-leaders">
+                <div className="chief-node" data-node-id="hub">
+                  <Spark />
+                  <div><strong>SuperAgent</strong>
+                    <small>{!kpis ? '连接中…' : isPaused ? '已暂停刷新' :
+                      kpis.activeConversations ? `${kpis.activeConversations} 个活跃会话` : '随时待命'}</small>
+                  </div>
+                </div>
+                {renderAuditorBranch()}
+              </div>
               <section className="tree-branches">
                 {renderProjectBranches()}
-                {renderAuditorBranch()}
               </section>
               {renderIdleSection()}
             </div>
@@ -2185,14 +2152,18 @@ export const App: React.FC<AppProps> = ({
             liveState?.availableModels,
           )}
           onClose={() => {
+            detailRequest.current += 1;
+            setDetailLoading(false);
             setDetail(null);
             setSelectedCardKey(null);
           }}
-          onControl={(action, note) => void handleControl(action, null, note)}
+          onControl={(action, note) => void handleControl(action, null, note, {
+            conversationId: detail?.selectedConversationId ?? undefined,
+          })}
           onMemoryControl={handleMemoryControl}
           onQuickReply={handleQuickReply}
           onSuperAgentTriage={
-            selectedDetailCard ? () => void handleSuperAgentTriage(selectedDetailCard) : undefined
+            selectedDetailCard ? () => void handleSuperAgentTriage(selectedDetailCard, detail?.selectedConversationId ?? undefined) : undefined
           }
           onDeepAudit={
             selectedDetailCard

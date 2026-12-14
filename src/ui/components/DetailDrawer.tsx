@@ -128,9 +128,11 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     catalogSessions = [],
   } = detail;
   const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
-  const primaryConv = detail.conversations[0];
+  const primaryConv = detail.selectedConversationId
+    ? detail.conversations.find((c) => c.conversationId === detail.selectedConversationId)
+    : detail.conversations[0];
   const directConvId =
-    primaryConv?.conversationId || detail.turnDigest?.conversationId || audits[0]?.conversationId || '';
+    detail.selectedConversationId || primaryConv?.conversationId || detail.turnDigest?.conversationId || audits[0]?.conversationId || '';
   const directConvTitle =
     primaryConv?.title ||
     detail.turnDigest?.title ||
@@ -393,7 +395,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                   className="btn btn-compact"
                   data-testid="drawer-deep-audit-btn"
                   disabled={audits[0]?.deepStatus === 'running' || audits[0]?.deepStatus === 'queued'}
-                  onClick={() => onDeepAudit(audits[0]?.conversationId)}
+                  onClick={() => onDeepAudit(detail.selectedConversationId ?? audits[0]?.conversationId)}
                 >
                   {audits[0]?.deepStatus === 'running' || audits[0]?.deepStatus === 'queued'
                     ? '独立二审中…'

@@ -580,6 +580,8 @@ export interface ProjectDeckCard {
   readonly deepAuditRunning?: boolean;
   readonly reviseStatus?: AuditReviseStatus | null;
   readonly tickets: readonly TicketRecord[];
+  /** 当前派发关系，避免前端按不同列表的顺序猜测会话。 */
+  readonly ticketConversations?: readonly Pick<AssignmentRecord, 'ticketId' | 'conversationId'>[];
   readonly pendingAttention: AttentionRecord | null;
   readonly latestReport: ReportRecord | null;
   readonly latestAudit: AuditRecord | null;
@@ -749,6 +751,7 @@ export interface MemorySyncReport {
 }
 
 export interface TicketDetailPayload {
+  readonly selectedConversationId?: string | null;
   readonly ticket: TicketRecord | null;
   readonly project: ProjectInfo | null;
   readonly assignments: readonly AssignmentRecord[];

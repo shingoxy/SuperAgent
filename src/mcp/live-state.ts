@@ -637,9 +637,17 @@ export function buildLiveState(
         snapshots.push(snap);
       }
     }
+    const ticketConversations: Pick<AssignmentRecord, 'ticketId' | 'conversationId'>[] = [];
     for (const t of projTickets) {
       if (!isOpenStage(t.stage)) continue;
-      for (const asg of store.listAssignmentsByTicket(t.id)) {
+      const assignments = store.listAssignmentsByTicket(t.id);
+      const current = t.activeAssignmentId
+        ? assignments.find((a) => a.id === t.activeAssignmentId)
+        : assignments.length === 1 ? assignments[0] : undefined;
+      if (current?.conversationId) {
+        ticketConversations.push({ ticketId: t.id, conversationId: current.conversationId });
+      }
+      for (const asg of assignments) {
         const snap = targetSnapshots.get(asg.conversationId);
         if (snap && !seenSnap.has(asg.conversationId)) {
           seenSnap.add(asg.conversationId);
@@ -858,6 +866,7 @@ export function buildLiveState(
       ...(auditingProjectIds.has(project.id) ? { deepAuditRunning: true } : {}),
       ...(reviseStatus ? { reviseStatus } : {}),
       tickets: projTickets,
+      ticketConversations,
       pendingAttention,
       latestReport,
       latestAudit,
@@ -944,7 +953,8 @@ export function buildTicketDetail(
     if (asg) ticket = store.getTicket(asg.ticketId);
   }
 
-  if (!ticket && query.projectId) {
+  // 单独查看未受管会话时，不能借用同一项目另一张工单的操作权限与证据。
+  if (!ticket && query.projectId && !primaryConvId) {
     const projTickets = store.listTickets({ projectId: query.projectId });
     ticket = projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
   }
@@ -1132,6 +1142,7 @@ export function buildTicketDetail(
   }
 
   return {
+    selectedConversationId: primaryConvId,
     ticket,
     project,
     assignments,

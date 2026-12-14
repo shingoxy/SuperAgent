@@ -1,4 +1,5 @@
 import React from 'react';
+import { Glyph } from './DeckArt';
 import type {
   AuditVerdict,
   ProjectDeckCard,
@@ -48,33 +49,27 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   const inboxCards = trackedCards.filter((c) => c.summaryPacket.ready && !c.latestAudit);
   const auditedCards = trackedCards.filter((c) => Boolean(c.latestAudit));
   const trackingCards = trackedCards.filter((c) => !c.summaryPacket.ready && !c.latestAudit);
-  const topTarget = inboxCards[0] ?? auditedCards[0] ?? trackedCards[0] ?? null;
+  const running = trackedCards.filter((card) => card.deepAuditRunning).length;
+  const failed = trackedCards.filter((card) => card.latestAudit?.deepStatus === 'failed').length;
 
   return (
     <aside className="branch-col audit-branch" aria-label="独立审核 Agent" data-testid="auditor-column">
-      <div
-        className="branch-project audit-head"
-        data-node-id="audit-head"
-        onClick={() => topTarget && onSelect(topTarget)}
-        title={topTarget ? `查看 ${topTarget.project.name} 证据对照` : undefined}
-      >
-        <div className="branch-title-row">
-          <strong className="branch-name">◇ 独立审核 Agent</strong>
-          <small
-            className="card-meta"
-            title={auditorModelLabel ?? 'pro'}
-            style={{ maxWidth: 145, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-          >
-            AUDITOR · {auditorModelLabel ?? 'pro'}
-          </small>
-        </div>
-        <div className="branch-meta">核验证据 · 先汇总后审 · 直报主控</div>
-        <div className="branch-verdict">
-          {auditedCards.length} / {Math.max(1, trackedCards.length)} 已出结论 · 待审 {inboxCards.length} ↗
-        </div>
-      </div>
-
-      <div className="audit-queue" data-node-id="audit-queue">
+      <details className="audit-panel" onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.currentTarget.open = false;
+          e.currentTarget.querySelector('summary')?.focus();
+        }
+      }}>
+        <summary className="audit-head" data-node-id="audit-head" title={auditorModelLabel}>
+          <Glyph name="audit" />
+          <span><strong>Auditor</strong>
+            <small>{failed ? `复核异常 · ${failed}` : running ? `复核中 · ${running}` :
+              inboxCards.length ? `待审核 · ${inboxCards.length}` : `独立审核 · ${auditedCards.length} 已审`} ⌄</small>
+          </span>
+        </summary>
+        <div className="audit-queue" data-node-id="audit-queue">
+          <strong>AUDITOR · {auditorModelLabel ?? 'pro'}</strong>
+          <small>待审 {inboxCards.length} · 已出结论 {auditedCards.length} · 跟踪 {trackingCards.length}</small>
         <div className="hold-box" data-testid="audit-gate-notice">
           {blockedProjectNames.length > 0 ? (
             <>
@@ -276,7 +271,8 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
         {inboxCards.length === 0 && auditedCards.length === 0 && trackingCards.length === 0 && (
           <div className="card-meta">当前暂无待审或跟踪中的项目汇总。</div>
         )}
-      </div>
+        </div>
+      </details>
     </aside>
   );
 };

@@ -23,6 +23,7 @@ import type {
   TicketRecord,
 } from '../../src/core/types.js';
 import { App } from '../../src/ui/App';
+import { extractProjectWorkers } from '../../src/ui/components/ProjectCard';
 import { applyThemeContext } from '../../src/ui/bridge';
 import type {
   BridgeCallbacks,
@@ -567,6 +568,19 @@ function makeMasterThread(count: number): ConversationThreadPayload {
 }
 
 describe('P3-5 complex 24-project / 200+ session regression suite', () => {
+  it('binds tickets to their assigned session even if the active list and snapshots have different orders', () => {
+    const card = buildScaleCard({ id: 'parallel', name: 'OISCal', status: 'working', activeWorkerCount: 6 });
+    const selected = card.activeConversations[4]!.conversationId;
+    const workers = extractProjectWorkers({
+      ...card,
+      ticketConversations: [{ ticketId: card.activeTicket!.id, conversationId: selected }],
+      liveSnapshots: [...card.liveSnapshots].reverse(),
+    });
+    expect(workers[0]?.conversationId).toBe(selected);
+    expect(workers[0]?.summary).toBe('执行回归用例集 #5');
+    expect(new Set(workers.map((w) => w.conversationId)).size).toBe(6);
+  });
+
   it('handles 24 projects & 216 sessions across global, aux_pane, and inline surfaces with stacked attentions', async () => {
     const state = build24ProjectScaleState({ viewHint: 'global' });
     const totalSessions = state.projects.reduce((acc, c) => acc + c.recentConversations.length, 0);
@@ -683,13 +697,12 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
       );
     });
 
-    const themeSelect = container.querySelector<HTMLSelectElement>('[data-testid="theme-mode-select"]')!;
-    expect(themeSelect).not.toBeNull();
+    const selectTheme = (mode: string) => container!.querySelector<HTMLButtonElement>(`[data-testid="theme-${mode}"]`)!.click();
+    expect(container.querySelector('[data-testid="theme-system"]')?.getAttribute('aria-pressed')).toBe('true');
 
     // 切换为冰晶 (ice)
     await act(async () => {
-      themeSelect.value = 'ice';
-      themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      selectTheme('ice');
       await Promise.resolve();
     });
     expect(document.documentElement.getAttribute('data-deck-theme')).toBe('ice');
@@ -697,8 +710,7 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
 
     // 切换为深空 (space)，即使宿主后续推送 light 也不覆盖手动锁定
     await act(async () => {
-      themeSelect.value = 'space';
-      themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      selectTheme('space');
       await Promise.resolve();
     });
     expect(document.documentElement.getAttribute('data-deck-theme')).toBe('space');
@@ -708,8 +720,7 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
 
     // 切换为极光 (aurora)
     await act(async () => {
-      themeSelect.value = 'aurora';
-      themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      selectTheme('aurora');
       await Promise.resolve();
     });
     expect(document.documentElement.getAttribute('data-deck-theme')).toBe('aurora');
@@ -718,8 +729,7 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
 
     // 切换回 system 后重新跟随宿主明暗变化
     await act(async () => {
-      themeSelect.value = 'system';
-      themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      selectTheme('system');
       await Promise.resolve();
     });
     expect(document.documentElement.getAttribute('data-deck-theme-lock')).toBeNull();

@@ -1,3 +1,4 @@
+import { Glyph, Spark } from './DeckArt';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AttentionRecord,
@@ -173,6 +174,8 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   const stickToBottomByScopeRef = useRef<Map<string, boolean>>(new Map());
   const prevScopeRef = useRef<string>('__master__');
   const [expandedMsgs, setExpandedMsgs] = useState<Readonly<Record<string, boolean>>>({});
+  const [showDecisions, setShowDecisions] = useState(false);
+  const decisionCount = (primaryAttention ? 1 : 0) + decisionCards.length;
   const scopeKey = directChatTarget ? `worker:${directChatTarget.conversationId}` : '__master__';
 
   const projectMap = useMemo(() => {
@@ -229,7 +232,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
         <div className="chat-pane-head">
           <div className="chat-head-row">
             <strong className="chat-head-title">
-              {directChatTarget ? `💬 Worker 直聊 · ${directChatTarget.projectName}` : '🧭 SuperAgent 主控对话'}
+              <Glyph name="chat" /> {directChatTarget ? `Worker 直聊 · ${directChatTarget.projectName}` : '主控对话'}
             </strong>
             {!directChatTarget ? (
               <button
@@ -290,7 +293,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
               </>
             ) : (
               <span className="stamp st-muted" data-testid="new-master-badge">
-                ✨ 新建主控
+              新建主控
               </span>
             )}
             {activeThread?.isRunning && <span className="stamp st-blue">● 思考/协调中</span>}
@@ -427,7 +430,13 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
         {(primaryAttention || decisionCards.length > 0) && (
           <div className="left-decision-queue" data-testid="left-decision-queue">
             <div className="decision-queue-title">
-              ⚡ 待你裁决 ({(primaryAttention ? 1 : 0) + decisionCards.length})
+              待你拍板 · {decisionCount}
+              {decisionCount > 1 && (
+                <button type="button" className="btn-link-inline" aria-expanded={showDecisions}
+                  onClick={() => setShowDecisions((open) => !open)}>
+                  {showDecisions ? '仅显示首项' : '查看全部'}
+                </button>
+              )}
             </div>
             {primaryAttention && (
               <div className="hub-question" data-testid="hub-decision-box">
@@ -456,15 +465,16 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       className="btn btn-compact"
                       onClick={() => onSuperAgentTriage(attentionCard)}
                     >
-                      💬 交 SuperAgent 讨论
+                      交主控讨论
                     </button>
                   )}
                 </div>
               </div>
             )}
 
-            {decisionCards.map((card) => (
-              <div key={card.project.id} className="decision-card" data-testid="left-decision-card">
+            {decisionCards.map((card, index) => (
+              <div key={card.project.id} className="decision-card" data-testid="left-decision-card"
+                hidden={!showDecisions && (Boolean(primaryAttention) || index > 0)}>
                 <div className="decision-card-head">
                   <strong>{card.project.name}</strong>
                   <span className="stamp st-amber">{card.attentionAssessment.reasonLabel}</span>
@@ -500,7 +510,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       className="btn btn-primary btn-compact"
                       onClick={() => onSuperAgentTriage(card)}
                     >
-                      🧭 交 SuperAgent 处理
+                      交主控处理
                     </button>
                   )}
                   {onInspectCard && (
@@ -581,29 +591,16 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                   }}
                 >
                   <div className="chat-dispatch-head">
-                    <strong>
-                      {dl.dispatchKind === 'failed' ? '⚠ 派发异常' : '🚀 已派发至项目'} · {dl.title}
-                    </strong>
-                    <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
+                    <Glyph name="folder" />
+                    <strong>{dl.projectName || dl.projectId || '未关联项目'}</strong>
+                    <span className="dispatch-title" title={dl.title}>{dl.title}</span>
+                    {kindMeta && <span className={`stamp ${kindMeta.cls}`} data-testid="dispatch-kind-badge">
+                      {kindMeta.label}
+                    </span>}
+                    <span aria-hidden="true">›</span>
                   </div>
                   <div className="chat-dispatch-meta">
-                    {kindMeta && (
-                      <span className={`stamp ${kindMeta.cls}`} data-testid="dispatch-kind-badge">
-                        {kindMeta.label}
-                      </span>
-                    )}
-                    {dl.projectId && (
-                      <button
-                        type="button"
-                        className="chat-link-chip"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleLocate();
-                        }}
-                      >
-                        📁 {dl.projectName || dl.projectId}
-                      </button>
-                    )}
+                    <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
                     {dl.sessionTitle && (
                       <span className="stamp st-muted" title={dl.sessionTitle}>
                         {dl.sessionTitle.slice(0, 18)}
@@ -614,15 +611,9 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                         状态：{STATUS_BADGE[linkedCard.status]}
                       </span>
                     )}
-                    {dl.ticketId && <span className="stamp st-muted">📋 {dl.ticketId}</span>}
-                    {dl.assignmentId && (
-                      <span className="stamp st-muted mono">asg:{dl.assignmentId.slice(0, 10)}</span>
-                    )}
-                    {dl.targetConversationId && (
-                      <span className="stamp st-blue">
-                        💬 {dl.targetConversationId.slice(0, 8)}
-                      </span>
-                    )}
+                    {dl.ticketId && <span>工单 {dl.ticketId}</span>}
+                    {dl.assignmentId && <span>派发 {dl.assignmentId.slice(0, 10)}</span>}
+                    {dl.targetConversationId && <span>会话 {dl.targetConversationId.slice(0, 8)}</span>}
                     {auditLabel && <span className="stamp st-muted">🔎 {auditLabel}</span>}
                   </div>
                   {dl.error && (
@@ -650,7 +641,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
               >
                 <div className="chat-bubble-meta">
                   <div className="chat-bubble-who">
-                    <strong>{isUser ? '你' : '🧭 SuperAgent'}</strong>
+                      <strong>{isUser ? '你' : directChatTarget ? directChatTarget.title : <><Spark /> SuperAgent</>}</strong>
                     {msg.isIntermediate && <span className="stamp st-blue">思考中</span>}
                     {msg.projectTags?.map((tag) => (
                       <button

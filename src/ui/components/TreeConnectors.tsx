@@ -56,7 +56,7 @@ function samePaths(a: readonly ComputedPath[], b: readonly ComputedPath[]): bool
   return true;
 }
 
-// 计算并渲染组织汇报树节点之间的正交 SVG 连线（严格只读 DOM 几何，零 Canvas/WebGL）
+// 卡片内部的会话共用项目上沿的接入点。多行布局时裁掉经过卡片正文的路径。
 export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
   containerRef,
   edges,
@@ -64,6 +64,8 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
   paused,
 }) => {
   const [paths, setPaths] = useState<readonly ComputedPath[]>([]);
+  const clipId = React.useId();
+  const [clip, setClip] = useState('');
 
   const measure = useCallback(() => {
     const root = containerRef.current;
@@ -80,11 +82,20 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
     }
 
     const nodeRects = new Map<string, DOMRect>();
+    const panels = new Map<Element, DOMRect>();
     const nodes = root.querySelectorAll<HTMLElement>('[data-node-id]');
     for (const el of nodes) {
       const id = el.getAttribute('data-node-id');
-      if (id) nodeRects.set(id, el.getBoundingClientRect());
+      if (!id) continue;
+      const panel = el.closest('.project-glass');
+      const rect = (panel && panels.get(panel)) || (panel ?? el).getBoundingClientRect();
+      if (panel) panels.set(panel, rect);
+      nodeRects.set(id, rect);
     }
+    const cutouts = Array.from(panels.values(), (r) =>
+      `M${r.left - box.left} ${r.top - box.top}h${r.width}v${r.height}h${-r.width}Z`,
+    );
+    setClip(`M0 0H${box.width}V${box.height}H0Z${cutouts.join('')}`);
 
     const next: ComputedPath[] = [];
     for (const edge of edges) {
@@ -95,15 +106,17 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
       }
 
       const x = Math.round((from.left + from.width / 2 - box.left) * 10) / 10;
-      const y = Math.round((from.top - box.top) * 10) / 10;
-      const u = Math.round((to.left + to.width / 2 - box.left) * 10) / 10;
-      const v = Math.round((to.bottom - box.top) * 10) / 10;
+      // 派发与上报方向相反，端点始终选两节点相向的边缘。
+      const down = from.top < to.top;
+      const y = (down ? from.bottom : from.top) - box.top;
+      const u = to.left + to.width / 2 - box.left;
+      const v = (down ? to.top : to.bottom) - box.top;
       const midX = Math.round(((x + u) / 2) * 10) / 10;
       const midY = Math.round(((y + v) / 2) * 10) / 10;
 
       next.push({
         key: edge.eventKey ? `${edge.fromId}->${edge.toId}:${edge.eventKey}` : `${edge.fromId}->${edge.toId}`,
-        d: `M${x} ${y} V${midY} H${u} V${v}`,
+        d: `M${x} ${y} C${x} ${midY} ${u} ${midY} ${u} ${v}`,
         x,
         y,
         midX,
@@ -130,6 +143,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
     if (root && typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(() => measure());
       observer.observe(root);
+      root.querySelectorAll('[data-node-id], .project-glass').forEach((node) => observer?.observe(node));
     }
 
     return () => {
@@ -140,8 +154,11 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
 
   return (
     <svg className="tree-links" data-testid="org-tree-links" aria-hidden="true">
+      <defs>
+        <clipPath id={clipId}><path clipRule="evenodd" d={clip} /></clipPath>
+      </defs>
       {paths.map((p) => (
-        <g key={p.key}>
+        <g key={p.key} clipPath={`url(#${clipId})`}>
           <path
             d={p.d}
             stroke={p.color}
@@ -153,6 +170,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
           {p.active && !paused && p.eventKey && (
             <path
               key={p.eventKey}
+              pathLength={100}
               className="link-flow-once"
               data-testid="event-flow-pulse"
               data-event-key={p.eventKey}
@@ -177,6 +195,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
           )}
           {p.active && !paused && !p.eventKey && (
             <path
+              pathLength={100}
               className="link-flow"
               d={p.d}
               stroke={p.color}

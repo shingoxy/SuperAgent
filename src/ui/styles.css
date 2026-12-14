@@ -430,7 +430,8 @@ select {
   padding: 10px 12px;
 }
 
-.deck-paused * {
+.deck-paused *,
+.deck-paused *::before {
   animation-play-state: paused !important;
 }
 
@@ -461,19 +462,8 @@ select {
   gap: 8px;
 }
 
-.tree-logo {
-  color: var(--c-green);
-  font-size: 20px;
-  line-height: 1;
-}
-
 .tree-brand strong {
   font-size: 16.5px;
-}
-
-.tree-subtitle {
-  color: var(--ink-muted);
-  font-size: 12px;
 }
 
 .tree-controls {
@@ -597,30 +587,23 @@ select {
 }
 
 .link-flow {
-  stroke-dasharray: 6 10;
-  animation: link-flow-up 1.25s linear infinite;
+  stroke-linecap: round;
+  stroke-dasharray: 13 107;
+  animation: link-flow-up 3.8s linear infinite;
 }
 
 .link-flow-once {
-  stroke-dasharray: 10 8;
-  animation: link-flow-once 1.35s ease-out 1 forwards;
+  stroke-linecap: round;
+  stroke-dasharray: 13 107;
+  animation: link-flow-up 1.35s ease-in-out 1 forwards;
 }
 
 @keyframes link-flow-up {
   from {
-    stroke-dashoffset: 32;
+    stroke-dashoffset: 13;
   }
   to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes link-flow-once {
-  from {
-    stroke-dashoffset: 48;
-  }
-  to {
-    stroke-dashoffset: 0;
+    stroke-dashoffset: -107;
   }
 }
 
@@ -906,21 +889,11 @@ select {
   min-width: 180px;
 }
 
-/* 项目分支网格 + 右侧平行独立审核 Agent */
+/* 审核节点位于主控层，项目使用整行宽度。 */
 .tree-branches {
   position: relative;
   z-index: 1;
-  margin-top: 22px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(220px, 250px);
-  gap: 14px;
-  align-items: start;
-}
-
-@media (max-width: 980px) {
-  .tree-branches {
-    grid-template-columns: 1fr;
-  }
+  margin-bottom: 20px;
 }
 
 .project-branches-grid {
@@ -1482,35 +1455,6 @@ select {
   margin-top: 20px;
   padding-top: 14px;
   border-top: 1px solid var(--line);
-}
-
-.idle-table {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.idle-chip {
-  text-align: left;
-  padding: 5px 8px;
-  border-radius: 7px;
-  background: var(--node-bg);
-  border: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--ink-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.idle-chip:hover {
-  border-color: var(--c-blue);
-  color: var(--ink);
-}
-
-.idle-chip.is-sys {
-  border-style: dashed;
 }
 
 .search-input {
@@ -2365,9 +2309,6 @@ select {
 @media (max-width: 1050px) {
   .tree-links {
     display: none;
-  }
-  .tree-branches {
-    grid-template-columns: 1fr;
   }
 }
 

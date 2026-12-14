@@ -1,3 +1,4 @@
+import { Glyph } from './DeckArt';
 import React, { useRef, useState } from 'react';
 import type {
   AuditVerdict,
@@ -136,7 +137,6 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
   const usedConvIds = new Set<string>();
   const {
     heartbeatOverdue,
-    summaryPacket,
     latestReport,
     liveSnapshots,
     activeConversations,
@@ -144,16 +144,19 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
     turnDigest,
   } = card;
 
-  for (let i = 0; i < primaryTickets.length && workers.length < 4; i += 1) {
+  for (let i = 0; i < primaryTickets.length; i += 1) {
     const ticket = primaryTickets[i]!;
-    const snap = liveSnapshots[i] ?? (i === 0 ? liveSnapshots[0] : undefined);
-    const conv = activeConversations[i] ?? (i === 0 ? activeConversations[0] : undefined);
+    // 工单、活跃列表与快照的排序独立，不能按下标配对。
+    const report = latestReport?.ticketId === ticket.id ? latestReport : null;
     const convId =
-      conv?.conversationId ??
-      snap?.conversationId ??
-      (i === 0 ? latestReport?.conversationId ?? recentConversations[0]?.conversationId : undefined);
-    if (conv) usedConvIds.add(conv.conversationId);
-    if (snap) usedConvIds.add(snap.conversationId);
+      card.ticketConversations?.find((item) => item.ticketId === ticket.id)?.conversationId ??
+      (card.pendingAttention?.ticketId === ticket.id ? card.pendingAttention.conversationId : undefined) ??
+      (report && (!ticket.activeAssignmentId || report.assignmentId === ticket.activeAssignmentId)
+        ? report.conversationId : undefined) ??
+      (!card.ticketConversations && primaryTickets.length === 1 && activeConversations.length === 0 && liveSnapshots.length === 1
+        ? liveSnapshots[0]?.conversationId : undefined);
+    const snap = liveSnapshots.find((item) => item.conversationId === convId);
+    const conv = activeConversations.find((item) => item.conversationId === convId);
     if (convId) usedConvIds.add(convId);
 
     const st: ProjectStatus = snap?.isStalled
@@ -171,9 +174,10 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
 
     const summary = snap?.isStalled
       ? `静默超时 — 疑似等待人工工具审批或卡死 (${snap.silentSeconds}s)`
-      : i === 0 && latestReport?.nextStep
-        ? `${latestReport.summary} · 下一步：${latestReport.nextStep}`
-        : snap?.summary || summaryPacket.summary || ticket.goal || '等待子 Agent 汇报进展';
+      : snap?.summary && snap.lastStepMs > (report ? Date.parse(report.createdAt) : 0)
+        ? snap.summary
+        : (report?.conversationId === convId && report?.summary) ||
+          snap?.summary || conv?.preview || ticket.goal || '等待子 Agent 汇报进展';
 
     workers.push({
       key: `tkt_${ticket.id}`,
@@ -191,7 +195,6 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
   }
 
   for (const conv of activeConversations) {
-    if (workers.length >= 4) break;
     if (usedConvIds.has(conv.conversationId)) continue;
     usedConvIds.add(conv.conversationId);
 
@@ -217,7 +220,6 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
   }
 
   for (const snap of liveSnapshots) {
-    if (workers.length >= 4) break;
     if (usedConvIds.has(snap.conversationId)) continue;
     usedConvIds.add(snap.conversationId);
 
@@ -283,8 +285,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
   if (
     turnDigest &&
     !turnDigest.acknowledged &&
-    !usedConvIds.has(turnDigest.conversationId) &&
-    workers.length < 4
+    !usedConvIds.has(turnDigest.conversationId)
   ) {
     usedConvIds.add(turnDigest.conversationId);
     workers.push({
@@ -331,7 +332,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
 
 // 返回与 DOM data-node-id 完全一致的子节点标识列表，供 TreeConnectors 绘制连线
 export function getProjectWorkerKeys(card: ProjectDeckCard): string[] {
-  return extractProjectWorkers(card).map((_, idx) => `worker-${card.project.id}-${idx}`);
+  return extractProjectWorkers(card).map((worker) => `worker-${card.project.id}-${worker.key}`);
 }
 
 export const ProjectCard: React.FC<ProjectCardProps> = ({
@@ -416,10 +417,15 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   const fxClass = `fx-${status}`;
   const doneSteps = countDoneSteps(card);
   const workers = compact ? [] : extractProjectWorkers(card);
+  const [expanded, setExpanded] = useState(false);
+  const visibleWorkers = expanded ? workers : workers.filter((w, i) =>
+    i < 4 || (located && locatedConversationId && w.conversationId === locatedConversationId) ||
+    w.workerStatus === 'attention' || w.workerStatus === 'blocked' || w.workerStatus === 'stalled',
+  );
   const digestWorkerIdx = turnDigest
     ? (() => {
         const hit = workers.findIndex((w) => w.conversationId === turnDigest.conversationId);
-        return hit >= 0 ? hit : 0;
+        return hit;
       })()
     : -1;
 
@@ -455,12 +461,12 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
 
   return (
     <div
-      className="branch-col"
+      className={`branch-col${isSlimGlobal ? ' project-glass' : ''}`}
       style={branchColor ? ({ '--branch-c': branchColor } as React.CSSProperties) : undefined}
     >
       {/* 第 3 层：项目分支部门头 */}
       <article
-        className={`branch-project ${fxClass}${issueCls}${decisionCls}${highlightCls}${
+        className={`branch-project ${isSlimGlobal ? '' : fxClass}${issueCls}${decisionCls}${highlightCls}${
           selected ? ' is-selected' : ''
         }${located ? ' is-located' : ''}${threadLinked ? ' is-thread-linked' : ''}`}
         data-node-id={`proj-${project.id}`}
@@ -471,13 +477,15 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
         data-thread-linked={threadLinked ? 'true' : 'false'}
       >
         <div className="branch-title-row">
+            {isSlimGlobal && <Glyph name="folder" />}
           <strong className="branch-name">
             {card.pinned ? '★ ' : ''}
             {project.name}
           </strong>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <small className="card-meta">
-              {progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
+                {isSlimGlobal ? `${workers.length} 个会话` :
+                  progressPct !== null ? `${progressPct}%` : `${doneSteps} / 4 步`}
             </small>
             {!compact && onQuickAssign && (
               <button
@@ -499,12 +507,13 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             title={linkedThreadTitle ? `${linkedThreadTitle}（点击仅看相关对话）` : '点击仅看相关对话'}
             onClick={() => onToggleThreadFilter?.(project.id)}
           >
-            🔗 关联当前对话{threadFiltered ? ' · 已筛选 ×' : ''}
+              关联当前对话{threadFiltered ? ' · 已筛选 ×' : ''}
           </button>
         )}
 
-        <div className="branch-meta">
-          {heartbeatOverdue ? '汇报逾期' : STATUS_LABELS[status]} ·{' '}
+          {(!isSlimGlobal || heartbeatOverdue || !workers.length || (!card.latestReport && !turnDigest && !card.liveSnapshots.length)) && (
+          <div className="branch-meta">
+            {heartbeatOverdue ? '汇报逾期' : STATUS_LABELS[status]} ·{' '}
           {summaryPacket.ready
             ? summaryPacket.source === 'worker_report'
               ? '汇总就绪'
@@ -513,9 +522,9 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               ? '等待首次上报'
               : '汇总未就绪'}
           {` · ${formatRelativeTime(card.lastActivityMs)}`}
-        </div>
+          </div>)}
 
-        {attentionAssessment.highlighted ? (
+          {card.deepAuditRunning && status === 'review' && !pendingAttention ? null : attentionAssessment.highlighted ? (
           <div
             className={`action-alert${
               attentionAssessment.urgency === 'critical' ? ' is-critical' : ''
@@ -523,7 +532,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             data-testid="highlight-banner"
           >
             {isSlimGlobal
-              ? `⚡ ${attentionAssessment.reasonLabel} · 已汇流左侧待裁决`
+                ? attentionAssessment.reasonLabel
               : `需你处理（${attentionAssessment.reasonLabel}）：${attentionAssessment.actionPrompt}`}
           </div>
         ) : (
@@ -534,7 +543,8 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
           )
         )}
 
-        <div className="branch-verdict">
+          {(!isSlimGlobal || card.deepAuditRunning || latestAudit || summaryPacket.ready || card.reviseStatus) && (
+          <div className="branch-verdict">
           {card.deepAuditRunning ? (
             <span data-testid="audit-verdict">◇ 独立二审进行中…</span>
           ) : latestAudit ? (
@@ -609,7 +619,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               </span>
             </div>
           )}
-        </div>
+          </div>)}
 
         {compact && (
           <div className="card-meta" style={{ marginTop: 4 }}>
@@ -621,25 +631,17 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
       {/* 第 4 层：项目下辖 Child Worker 卡片 */}
       {workers.length > 0 && (
         <div className="branch-workers">
-          {workers.map((worker, idx) => {
-            const hasMatchingAudit = Boolean(
-              latestAudit &&
-                (!worker.conversationId || latestAudit.conversationId === worker.conversationId),
-            );
-            const workerSteps = worker.isFinished
-              ? {
-                  execute: 'done' as const,
-                  summarize: 'done' as const,
-                  auditSubmit: hasMatchingAudit ? ('done' as const) : ('active' as const),
-                  verified: hasMatchingAudit ? ('done' as const) : ('pending' as const),
-                }
-              : pipelineSteps;
-            const workerDoneSteps = worker.isFinished ? (hasMatchingAudit ? 4 : 2) : doneSteps;
-            const workerFx = worker.isFinished
-              ? ''
-              : idx === 0
-                ? fxClass
-                : `fx-${worker.workerStatus}`;
+          {visibleWorkers.map((worker) => {
+            const idx = workers.indexOf(worker);
+            const reviewing = card.deepAuditRunning && (latestAudit?.conversationId
+              ? latestAudit.conversationId === worker.conversationId
+              : workers.length === 1);
+            // 流水线来自项目主工单，不能把它复制给旁支会话。
+            const showPipeline = !worker.isFinished && !card.deepAuditRunning &&
+              (activeTicket ? worker.key === `tkt_${activeTicket.id}` : workers.length === 1) &&
+              (!latestAudit || latestAudit.conversationId === worker.conversationId) &&
+              (!card.latestReport || card.latestReport.conversationId === worker.conversationId);
+            const workerFx = worker.isFinished || reviewing ? 'fx-review' : `fx-${worker.workerStatus}`;
             const showDigestBox = Boolean(
               turnDigest && !turnDigest.acknowledged && idx === digestWorkerIdx,
             );
@@ -665,8 +667,10 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                 data-located={isLocatedWorker ? 'true' : 'false'}
               >
                 <div className="worker-row">
-                  <small className="worker-id">{worker.badge}</small>
-                  <span className={`worker-state ${worker.stateTone}`}>● {worker.stateLabel}</span>
+                  <span className={`worker-state ${reviewing ? 'auditing' : worker.stateTone}`}>
+                    ● {reviewing ? '独立复核中' : worker.stateLabel}
+                  </span>
+                  <small className="worker-id">{isSlimGlobal ? formatRelativeTime(worker.lastActivityMs) : worker.badge}</small>
                 </div>
 
                 <div className="worker-title">{worker.title}</div>
@@ -683,18 +687,19 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                   </p>
                 )}
 
-                <div className="step-track" aria-label="阶段进度轨道">
-                  <i className={stepSegClass(workerSteps.execute)} title="① 执行" />
-                  <i className={stepSegClass(workerSteps.summarize)} title="② 汇总" />
-                  <i className={stepSegClass(workerSteps.auditSubmit)} title="③ 送审" />
-                  <i className={stepSegClass(workerSteps.verified)} title="④ 核验" />
-                </div>
+                {showPipeline && (
+                  <div className="step-track" aria-label="阶段进度轨道">
+                    <i className={stepSegClass(pipelineSteps.execute)} title="① 执行" />
+                    <i className={stepSegClass(pipelineSteps.summarize)} title="② 汇总" />
+                    <i className={stepSegClass(pipelineSteps.auditSubmit)} title="③ 送审" />
+                    <i className={stepSegClass(pipelineSteps.verified)} title="④ 核验" />
+                  </div>
+                )}
 
                 <div className="worker-base">
-                  <span>
-                    {workerDoneSteps} / 4 步{worker.toolName ? ` · ${worker.toolName}` : ''}
-                  </span>
-                  {idx === 0 && secondsSinceWorkerReport !== null && (
+                  {showPipeline && <span>{doneSteps > 0 ? `已完成 ${doneSteps} / 4 步` : '等待首步完成'}</span>}
+                  {idx === 0 && secondsSinceWorkerReport !== null &&
+                    (!card.latestReport || card.latestReport.conversationId === worker.conversationId) && (
                     <span
                       data-testid="heartbeat-indicator"
                       style={{ color: heartbeatOverdue ? 'var(--c-red)' : undefined }}
@@ -704,7 +709,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                         : `上次汇报 ${Math.floor(secondsSinceWorkerReport / 60)}m 前`}
                     </span>
                   )}
-                  <span>{formatRelativeTime(worker.lastActivityMs)}</span>
+                  {!isSlimGlobal && <span>{formatRelativeTime(worker.lastActivityMs)}</span>}
                 </div>
 
                 {!isSlimGlobal && idx === 0 && pendingAttention && pendingAttention.options.length > 0 && (
@@ -948,6 +953,11 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               </article>
             );
           })}
+          {(expanded || visibleWorkers.length < workers.length) && (
+            <button type="button" className="btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? '收起其他会话' : `展开其他 ${workers.length - visibleWorkers.length} 个会话`}
+            </button>
+          )}
         </div>
       )}
     </div>
