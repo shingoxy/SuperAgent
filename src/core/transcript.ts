@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { mediaReply } from './media-links.js';
 import type {
   AuditEvidence,
   AuditVerdict,
@@ -1248,7 +1249,7 @@ export function readConversationThreadMessages(
     messages.push({
       id: `a-${pendingIntermediateReply.stepIndex}`,
       role: 'assistant',
-      text: pendingIntermediateReply.text.slice(0, 2400),
+      ...mediaReply(pendingIntermediateReply.text),
       stepIndex: pendingIntermediateReply.stepIndex,
       timestamp: pendingIntermediateReply.timestamp,
       isIntermediate: true,
@@ -1377,7 +1378,7 @@ export function readConversationThreadMessages(
         messages.push({
           id: `a-${step.stepIndex}`,
           role: 'assistant',
-          text: reply.slice(0, 2400),
+          ...mediaReply(reply),
           stepIndex: step.stepIndex,
           timestamp: step.createdAt || null,
           ...(turnToolCount > 0 ? { toolStepsCount: turnToolCount } : {}),

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia } from '../core/media.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -856,7 +857,7 @@ export function createSuperAgentServer(
       const limit = args.limit ?? 5;
       const filter = args.filter ?? 'all';
       const filteredProjects = live.projects.filter((card) => {
-        if (filter === 'all') return card.status !== 'idle';
+        if (filter === 'all') return card.status !== 'idle' || live.mediaPending?.some((m) => m.projectId === card.project.id);
         if (filter === 'blocked') return card.status === 'blocked' || card.status === 'stalled';
         return card.status === filter;
       });
@@ -865,12 +866,16 @@ export function createSuperAgentServer(
         `SuperAgent 纪要 | ${live.superAgentBrief.headline}`,
         `计数 | 需处理 ${live.kpis.needsMyAction} · 待拍板 ${live.kpis.attention} · 汇报逾期 ${live.kpis.reportOverdue} · 告警 ${live.kpis.blockedOrStalled} · 待审核 ${live.kpis.auditPending} · 执行中 ${live.kpis.working}`,
       ];
+      for (const m of (live.mediaPending ?? []).slice(0, limit)) {
+        const name = live.projects.find((p) => p.project.id === m.projectId)?.project.name ?? m.projectId;
+        lines.push(`- [待人工目视] ${name} · ${m.images} 张图片、${m.videos} 个视频 · 会话 ${m.conversationId}`);
+      }
       for (const card of topCards) {
         const ticketPart = card.activeTicket ? ` | ${card.activeTicket.title}` : '';
         const snapPart = card.liveSnapshots[0]?.summary ? ` | ${card.liveSnapshots[0].summary}` : '';
         lines.push(`- [${card.status}] ${card.project.name}${ticketPart}${snapPart}`);
       }
-      if (topCards.length === 0) {
+      if (topCards.length === 0 && !live.mediaPending?.length) {
         lines.push('- 当前没有待处理或运行中的项目。');
       }
       return {
@@ -1478,6 +1483,10 @@ export function createSuperAgentServer(
             null)
           : null;
 
+      const reviewTicketId = args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id;
+      if (reviewTicketId && ['approve', 'ack'].includes(args.decision) && hasPendingMedia(store, reviewTicketId)) {
+        return { isError: true, content: [{ type: 'text', text: '请先在成果审核中逐项处理图片或视频' }] };
+      }
       const wasAttentionPending = attention?.status === 'pending';
       const resolvedAttention = attention
         ? store.resolveAttention(
@@ -1633,6 +1642,15 @@ export function createSuperAgentServer(
         summary: z.string().describe('简明阶段总结'),
         progressPct: z.number().int().min(0).max(100).optional().describe('当前进度百分比 (0-100)'),
         nextStep: z.string().optional().describe('下一步计划或阻塞说明'),
+        artifacts: z.array(z.object({
+          path: z.string().trim().min(1).max(1024),
+          type: z.enum(['image','video']).optional(),
+          title: z.string().trim().min(1).max(120).optional(),
+          version: z.number().int().positive().optional(),
+          requiresReview: z.boolean().optional(),
+        })).max(12).optional().describe('图片或视频交付物，使用项目内真实路径，默认需人工审核；各版本保留不同文件'),
+        mediaAnalysis: z.object({ id: z.string().uuid(), summary: z.string().trim().min(1).max(1500) })
+          .optional().describe('只在收到视觉预审请求时单独回传成果 ID 和建议，不变更工单进度'),
         verifiedOffline: z.array(z.string()).optional().describe('已在本地离线验证通过的项目与命令'),
         pendingExternal: z.array(z.string()).optional().describe('仍待真机/硬件/GPU/人工目视验证的项目'),
         ticketId: z.string().optional().describe('可选关联工单 ID'),
@@ -1643,6 +1661,25 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
+        if (args.mediaAnalysis) {
+          if (args.artifacts?.length) throw new Error('预审建议与新成果必须分开上报');
+          const { id, summary } = args.mediaAnalysis;
+          const changed = store.raw.prepare(
+            "UPDATE media_reviews SET analysis=? WHERE id=? AND conversation_id=? AND state='pending' AND EXISTS (SELECT 1 FROM bridge_deliveries WHERE dedupe_key=? AND target_conversation_id=?)",
+          ).run(summary, id, args.conversationId, 'media:precheck:' + id, args.conversationId);
+          if (!changed.changes) throw new Error('未找到此会话的待审预审请求');
+          return { content: [{ type: 'text', text: '已保存预审建议，仍需人工确认' }] };
+        }
+        const artifacts = args.artifacts ?? [];
+        const bound = artifacts.length ? store.getAssignmentByConversation(args.conversationId) : null;
+        if (artifacts.length && args.ticketId && bound?.ticketId !== args.ticketId) {
+          throw new Error('提交成果前必须先绑定原工单');
+        }
+        const mediaProjectId = artifacts.length
+          ? bound?.projectId ?? getConversationSummary(paths.summariesDbPath, args.conversationId)?.projectId
+          : undefined;
+        const project = mediaProjectId ? loadProjects(paths.projectsDir).find((p) => p.id === mediaProjectId) : undefined;
+        const inputs = artifacts.map((a) => prepareMedia(project, a));
         const { ticket, assignmentId } = ensureTicketForConversation(
           store,
           paths,
@@ -1650,6 +1687,10 @@ export function createSuperAgentServer(
           args.ticketId,
           args.summary.slice(0, 60),
         );
+        if (artifacts.length && (ticket.projectId !== mediaProjectId ||
+            store.getAssignmentByConversation(args.conversationId)?.ticketId !== ticket.id)) {
+          throw new Error('上报会话不属于此工单');
+        }
         const report = store.insertReport({
           ticketId: ticket.id,
           assignmentId,
@@ -1659,10 +1700,12 @@ export function createSuperAgentServer(
           progressPct: args.progressPct ?? null,
           nextStep: args.nextStep ?? null,
           verifiedOffline: args.verifiedOffline ?? [],
-          pendingExternal: args.pendingExternal ?? [],
+          pendingExternal: [...(args.pendingExternal ?? []),
+            ...inputs.filter((i) => i.requiresReview).map((i) => '待人工目视：' + i.title)],
           source: 'worker_tool',
         });
 
+        const registered = inputs.map((input) => registerMedia(store, ticket, args.conversationId, input));
         const nextStage = deriveStageFromReportKind(args.kind);
         const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
         store.updateAssignmentStatus(
@@ -1690,13 +1733,14 @@ export function createSuperAgentServer(
                 projectId: ticket.projectId,
                 conversationId: args.conversationId,
                 trigger: 'worker_ready',
-                pendingExternal: args.pendingExternal,
+                pendingExternal: report.pendingExternal,
               }).audit
             : null;
 
         const payload = {
           ticket: updatedTicket,
           report,
+          ...(registered.length ? { artifacts: registered } : {}),
           ...(autoAudit ? { audit: autoAudit } : {}),
         };
         return {
@@ -1814,6 +1858,47 @@ export function createSuperAgentServer(
     },
   );
 
+  // 仅 App 可凭已登记的成果 ID 拉取受限分块，媒体内容不进入模型轨迹。
+  mcpServer.registerTool('ui_media_review', {
+    title: '成果审核',
+    inputSchema: {
+      action: z.enum(['list','read','thumbnail','frames','open','openChat','approve','revise','precheck','discover','adopt','dismiss']),
+      conversationId: z.string().regex(/^[\w-]+$/).optional(),
+      messageId: z.string().regex(/^a-\d+$/).optional(),
+      index: z.number().int().min(0).max(23).optional(),
+      name: z.string().max(260).optional(),
+      id: z.string().uuid().optional(),
+      offset: z.number().int().nonnegative().optional(),
+      pendingOnly: z.boolean().optional(),
+      projectId: z.string().optional(),
+      note: z.string().trim().max(2000).optional(),
+      seconds: z.number().finite().nonnegative().optional(),
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  }, async (args) => {
+    try {
+      const { action, id, offset = 0 } = args;
+      if (action === 'openChat') {
+        if (!args.conversationId || !args.messageId || args.index == null || !args.name) {
+          throw new Error('缺少原会话链接');
+        }
+        // 仅从原回复复原目标，不接受客户端指定的任意文件路径。
+        const thread = buildConversationThread(store, paths, args.conversationId, { maxMessages: 40 });
+        const link = thread.messages.find((m) => m.role === 'assistant' && m.id === args.messageId)
+          ?.localMedia?.[args.index];
+        if (!link?.file || link.name !== args.name) throw new Error('原消息已变化，请刷新后重试');
+        await openLocalMedia(link.file);
+        return { content: [{ type: 'text', text: 'ok' }], structuredContent: { opened: true } };
+      }
+      if (!id && action !== 'list' && action !== 'discover') throw new Error('缺少成果 ID');
+      const result = await mediaAction(store, action === 'list' ? [] : loadProjects(paths.projectsDir),
+        { ...args, id: id!, offset, note: args.note ?? '', action }, paths.brainDir);
+      return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ...result } };
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
+    }
+  });
+
   // 11. ui_get_ticket_detail — 纯前端详情抽屉拉取（visibility: ["app"]）
   mcpServer.registerTool(
     'ui_get_ticket_detail',
@@ -1877,6 +1962,9 @@ export function createSuperAgentServer(
         if (asg) ticket = store.getTicket(asg.ticketId);
       }
 
+      if (ticket && action === 'approve' && hasPendingMedia(store, ticket.id)) {
+        return { isError: true, content: [{ type: 'text', text: '请先在成果审核中处理全部待审图片和视频' }] };
+      }
       if (action === 'delete') {
         const deleted = ticket ? store.deleteTicket(ticket.id) : false;
         return {
@@ -2842,7 +2930,11 @@ export function createSuperAgentServer(
         });
         return {
           content: [{ type: 'text', text: 'ok' }],
-          structuredContent: thread as unknown as Record<string, unknown>,
+          structuredContent: {
+            ...thread,
+            messages: thread.messages.map((m) => m.localMedia
+              ? { ...m, localMedia: m.localMedia.map(({ name, kind }) => ({ name, kind })) } : m),
+          },
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

@@ -6,9 +6,21 @@
 
 ---
 
+## 图片与视频审核
+
+Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多少图片和视频待审。点击右侧项目卡上的缩略图，就能直接选中对应版本，无需切回原会话。
+
+- **按项目汇总**。同一项目下的不同会话共用一排缩略图，按登记时间从新到旧显示最多 4 项。视频带播放角标，超过 4 项时点击 `+N` 查看完整待审列表。
+- **控制预览**。主控对话只显示文字。项目卡和审核列表展示静态缩略图，视频不自动播放。点击「隐藏缩略图」可同时隐藏两处缩略图。使用「在 Deck 中预览」加载原件，或选择「用系统打开」。
+- **逐版反馈**。可以并排比较两个版本，在视频上标记时间点，把修改意见发回原 Worker。「通过此版本」只批准当前选中的成果。
+
+![成果审核窗口，左侧列出三个片头版本和一张参考图，右侧是当前版本的预览与审核操作](./docs/assets/media-review.png)
+
+普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
+
 ## 界面预览（三套主题 · 脱敏示例）
 
-> 以下截图均由真实单文件 UI 构建产物（`dist/deck.html`）加载完全脱敏的演示数据渲染，展示左侧 **SuperAgent 多篇章主控对话流 / 派发回执 / 待拍板队列 / 双模式输入区** 与右侧 **SVG 拓扑连线 / 状态流光项目矩阵 / 独立二审状态 / 底部上报时间线**。
+> 截图使用当前构建的 `dist/deck.html`、模拟会话与合成素材。三套主题展示同一个旅行短片项目，左侧是派活对话，右侧是待审的三个片头版本和一张构图参考图。
 
 ### Space · 深空夜间（暗色宿主默认）
 
@@ -57,8 +69,8 @@
 | 层级 / 模块 | 实现形态与规模说明 |
 | :--- | :--- |
 | **交互与表现层** | `agents/superagent.md`（`mainAgent`）、`agents/auditor.md`（只读 `subagent`）、`skills/superagent/SKILL.md`（`/superagent`）与单文件 MCP App UI `ui://superagent-deck/deck.html` |
-| **MCP 工具面** | 总计 **20 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **9 个纯前端零 Token 工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview` |
-| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v4`**，零 C++ 原生依赖）：<br>**11 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
+| **MCP 工具面** | 总计 **21 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **10 个纯前端零 Token 工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview`、`ui_media_review` |
+| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v5`**，零 C++ 原生依赖）：<br>**12 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
 | **生命周期 Hook** | `dist/hook-lifecycle.mjs`（仅挂载 `SessionStart` 与 `Stop`，异步写状态并 fail-open 退出） |
 
 ### 三目录严格分离约定
@@ -78,6 +90,7 @@
 - **Node.js** `>= 24`（需内置 `node:sqlite` `DatabaseSync`）
 - **pnpm**
 - **Antigravity**（含 `agy` CLI，用于插件校验与本地运行）
+- **可选的 FFmpeg 和 ffprobe**。将它们加入插件进程的 PATH，可生成静态缩略图并读取视频帧时间戳。缺少 FFmpeg 时仍可通过文字入口审核。
 
 ### 构建、测试与本地部署
 
@@ -108,7 +121,8 @@ pnpm run deploy:local
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [AGENTS.md](./AGENTS.md) | 技术栈基线、编码偏好、Antigravity 数据边界、UI 显存纪律与 MCP Apps 强制约束 |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v4`、20 个 MCP 工具契约与流光视觉规范 |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v5`、21 个 MCP 工具契约与流光视觉规范 |
+| [docs/MEDIA_REVIEW.md](./docs/MEDIA_REVIEW.md) | 图片与视频上报示例、版本对照、审核回传、历史候选及隐私边界 |
 | [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) / [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) | 第一阶段（M0–M5）实施拆解、成果清单与交接摘要 |
 | [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) / [PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md) | 第二阶段（内嵌 Outbox 事件桥、风险分级二审、`v4` Schema、多信号路由）计划与总结 |
 | [docs/PHASE3_PLAN.md](./docs/PHASE3_PLAN.md) / [MAIN_PHASE3_IMPLEMENTATION_PLAN.md](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md) | 第三阶段主实施计划（P3-1 ～ P3-5：降噪、多 Scope 联动、有界退回整改、运维队列与验收清单） |

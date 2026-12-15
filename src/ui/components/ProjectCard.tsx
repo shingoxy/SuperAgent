@@ -18,6 +18,7 @@ import {
 import type { DeckSurface, HostCapabilitiesSummary } from '../bridge.js';
 
 export interface ProjectCardProps {
+  readonly mediaNotice?: React.ReactNode;
   readonly card: ProjectDeckCard;
   readonly surface: DeckSurface;
   readonly capabilities: HostCapabilitiesSummary;
@@ -336,6 +337,7 @@ export function getProjectWorkerKeys(card: ProjectDeckCard): string[] {
 }
 
 export const ProjectCard: React.FC<ProjectCardProps> = ({
+  mediaNotice,
   card,
   surface,
   capabilities,
@@ -499,6 +501,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
           </div>
         </div>
 
+        {mediaNotice}
         {threadLinked && (
           <button
             type="button"

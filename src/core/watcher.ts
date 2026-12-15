@@ -296,6 +296,15 @@ export async function attemptSingleBridgeDelivery(
   const nowMs = ctx.nowMs ?? Date.now();
   const nowStr = new Date(nowMs).toISOString();
 
+  // 队列等待期间会话可能被改绑，不能把旧版本意见发给新的工单。
+  if (delivery.triggerType === 'media_review' &&
+      ctx.store.getAssignmentByConversation(delivery.targetConversationId)?.ticketId !== delivery.sourceTicketId) {
+    const skipped = ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+      status: 'skipped', lastError: '原会话已改绑，取消媒体审核投递',
+    }) ?? delivery;
+    return { delivery: skipped, delivered: false, mode: 'skipped' };
+  }
+
   // 严禁自唤醒：来源会话等于目标会话时直接跳过
   if (
     delivery.direction === 'to_commander' &&
@@ -846,8 +855,11 @@ function enqueueHighPriorityEvents(
       card.latestReport.conversationId !== masterConvId
     ) {
       const rpt = card.latestReport;
+      const media = live.mediaPending?.find((m) => m.conversationId === rpt.conversationId);
+      const review = media ? `待人工目视：${media.images} 张图片、${media.videos} 个视频，请在 Deck 成果待审中查看。` : '';
       const text = [
         `[SuperAgent Deck 完工汇总 · ${card.project.name}]`,
+        ...(review ? [review] : []),
         `- 工单：${card.activeTicket.id} (${card.activeTicket.title}) · 对话：${rpt.conversationId}`,
         `- 摘要：${rpt.summary}`,
       ].join('\n');
@@ -859,7 +871,7 @@ function enqueueHighPriorityEvents(
         sourceConversationId: rpt.conversationId,
         triggerType: 'worker_ready',
         payloadText: text,
-        payloadPreview: `${card.project.name} 已完工待验：${rpt.summary}`,
+        payloadPreview: `${card.project.name} 已完工待验：${review}${rpt.summary}`,
       });
       if (res.inserted) enqueued += 1;
     }

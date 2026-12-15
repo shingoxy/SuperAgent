@@ -159,6 +159,7 @@ export function buildWorkerDispatchPrompt(
     `1. 定时进度汇报：每完成一个关键子阶段或每隔约 ${heartbeatIntervalMin} 分钟，请主动调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 向 SuperAgent 上报阶段进展（逾期未报将被指挥台高亮告警）。`,
     '2. 人工拍板与交付汇总：遇到需人决断的分支时调用 `worker_ask_attention`（每次只问一个具体问题）；阶段完工/受阻时调用 `worker_report(kind="ready"|"blocked")` 提交完整交付汇总包，供平行独立审核官核验。',
     '3. 在 `worker_report` 与最终回复中，必须严格区分 `verifiedOffline`（已离线执行且看到通过的命令）与 `pendingExternal`（仍待真机/硬件/GPU/人工目视验收的项目），不得将离线构建或单测通过夸大为真机验收完成。',
+    '4. 交付图片或视频时用 worker_report 的 artifacts 数组上报，例如 [{"path":"output/shot-v2.mp4","title":"镜头一","version":2,"requiresReview":true}]。仅使用项目内成品，保留旧版，未通过人审不得称为已验收。',
   ].join('\n');
 }
 

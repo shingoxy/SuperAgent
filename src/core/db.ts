@@ -93,6 +93,27 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE INDEX IF NOT EXISTS idx_reports_ticket ON reports(ticket_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_conv ON reports(conversation_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS media_reviews (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  title TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  note TEXT,
+  seconds REAL,
+  analysis TEXT,
+  decided_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(ticket_id,conversation_id,file_path,fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_media_state ON media_reviews(state,created_at DESC);
+
 CREATE TABLE IF NOT EXISTS attentions (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -719,7 +740,7 @@ export function openLedgerDb(
   ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
   db.prepare(
     'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-  ).run('schema_version', '4');
+  ).run('schema_version', '5');
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db

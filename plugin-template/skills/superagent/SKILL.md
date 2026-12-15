@@ -25,6 +25,8 @@ description: >-
 3. 长任务建议配合 `schedule`（如每 5 分钟）巡检 `deck_overview`，识别并高亮汇报逾期（`reportOverdue`）或静默卡死的子 Agent。
 
 ## 3. Worker 定时进度汇报与汇总约定
+- 交付图片或视频时，在 `worker_report` 中添加 `artifacts: [{"path":"output/shot-v2.mp4","type":"video","title":"片头","version":2,"requiresReview":true}]`，每批最多 12 项。每版保留独立文件，路径必须在项目内。参考图可标 `requiresReview:false`。原件过大时提供审阅副本。
+- 仅当收到「请求视觉预审」时，使用获准的本地能力检查并单独回传 `worker_report(conversationId, kind="progress", summary="视觉预审", mediaAnalysis={id,summary})`。无法查看要说明，不能将建议当成人工批准。收到带时间点的修改意见时，按原作品和版本定位修改。
 - Worker 执行中应定时（或按里程碑）调用 `worker_report(conversationId, kind="progress", summary, progressPct, nextStep)` 上报进展。
 - Worker 遇到需要人工决策的分支时，调用 `worker_ask_attention` 提交唯一问题。
 - Worker 阶段完工或受阻时，调用 `worker_report(kind="ready"|"blocked")` 提交汇总包，把离线命令验证结果填入 `verifiedOffline`，把硬件/真机/GPU/人工目视待验项填入 `pendingExternal`。

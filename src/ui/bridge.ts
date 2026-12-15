@@ -170,6 +170,7 @@ export interface BridgeCallbacks {
 }
 
 export interface DeckBridge {
+  mediaReview?(input: import('../core/types.js').MediaRequest): Promise<import('../core/types.js').MediaResponse>;
   connect(): Promise<{
     readonly capabilities: HostCapabilitiesSummary;
     readonly surfaceHint: DeckSurface;
@@ -599,6 +600,17 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ui_bridge_control 操作失败');
       }
       return res.structuredContent as unknown as UiBridgeControlResult;
+    },
+
+    async mediaReview(input) {
+      // 部分宿主将 undefined 序列化成 null，导致可选参数校验失败。
+      const args = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+      const res = await app.callServerTool({ name: 'ui_media_review', arguments: args });
+      if (res.isError || !res.structuredContent) {
+        const part = res.content?.find((p) => p.type === 'text');
+        throw new Error(part?.type === 'text' ? String(part.text) : '无法读取成果');
+      }
+      return res.structuredContent;
     },
 
     async previewRoute(params: UiRoutePreviewInput): Promise<UiRoutePreviewResult> {

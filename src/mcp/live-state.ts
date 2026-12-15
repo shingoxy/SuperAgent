@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { pendingMedia } from '../core/media.js';
 import {
   getConversationSummary,
   listConversationSummaries,
@@ -927,6 +928,7 @@ export function buildLiveState(
     ...(opts.availableModels ? { availableModels: opts.availableModels } : {}),
     ...(opts.bridgeStatus ? { bridgeStatus: opts.bridgeStatus } : {}),
     attentionQueue: pendingAttentions,
+    mediaPending: pendingMedia(store),
     projects: cards,
     recentEvents: store.listActivityEvents({ limit: 30 }),
     superAgentThreads,

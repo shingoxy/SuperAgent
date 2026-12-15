@@ -407,6 +407,7 @@ export type BridgeDirection = 'to_commander' | 'to_worker' | 'to_auditor';
 export type BridgeDeliveryStatus = 'pending' | 'sent' | 'skipped' | 'suppressed' | 'failed';
 
 export type BridgeTriggerType =
+  | 'media_review'
   | 'audit_master_report'
   | 'attention_resolved'
   | 'worker_attention'
@@ -653,6 +654,7 @@ export interface ConversationProjectTag {
 }
 
 export interface ConversationMessageItem {
+  readonly localMedia?: readonly { name: string; file?: string; kind: '视频' | '图片' }[];
   readonly id: string;
   readonly role: 'user' | 'assistant' | 'dispatch';
   readonly text: string;
@@ -680,7 +682,54 @@ export interface ConversationThreadPayload {
   readonly dispatchLinks: readonly ConversationDispatchLink[];
 }
 
+export interface MediaItem {
+  readonly id: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly conversationId: string;
+  readonly ticketId: string;
+  readonly ticketTitle: string;
+  readonly title: string;
+  readonly mime: string;
+  readonly bytes: number;
+  readonly version: number;
+  readonly state: 'pending' | 'approved' | 'revise' | 'reference' | 'candidate';
+  readonly createdAt: string;
+  readonly decidedAt: string | null;
+  readonly seconds: number | null;
+  readonly note: string | null;
+  readonly analysis: string | null;
+  readonly delivery: BridgeDeliveryStatus | null;
+  readonly precheck: BridgeDeliveryStatus | null;
+}
+
+export type MediaRequest =
+  | { action: 'list'; offset?: number; pendingOnly?: boolean; projectId?: string }
+  | { action: 'discover' }
+  | { action: 'read'; id: string; offset: number }
+  | { action: 'openChat'; conversationId: string; messageId: string; index: number; name: string }
+  | { action: 'thumbnail' | 'frames' | 'open' | 'precheck' | 'adopt' | 'dismiss'; id: string }
+  | { action: 'approve' | 'revise'; id: string; note: string; seconds?: number };
+
+export interface MediaResponse {
+  readonly frames?: number[];
+  readonly items?: MediaItem[];
+  readonly more?: boolean;
+  readonly data?: string;
+  readonly delivery?: BridgeDeliveryStatus;
+  readonly discovered?: number;
+}
+
 export interface DeckLiveState {
+  readonly mediaPending?: {
+    projectId: string;
+    conversationId: string;
+    images: number;
+    videos: number;
+    firstId: string;
+    firstMime?: string;
+    covers?: { id: string; mime: string; order: number }[];
+  }[];
   readonly generatedAt: string;
   readonly viewHint?: 'global' | 'aux_pane' | 'inline';
   readonly runtimeEnv: {

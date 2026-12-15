@@ -40,6 +40,8 @@ import {
 import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { SuperAgentChatPane } from './components/SuperAgentChatPane';
+import { MediaNotice, MediaReview } from './components/MediaReview';
+import type { MediaRequest } from '../core/types.js';
 import {
   TaskComposer,
   type ComposerMode,
@@ -177,6 +179,19 @@ export const App: React.FC<AppProps> = ({
   const pendingThemeModeRef = useRef<DeckThemeMode | null>(null);
 
   const bridgeRef = useRef<DeckBridge | null>(null);
+  const [mediaProject, setMediaProject] = useState<string | null>(null);
+  const [mediaSelection, setMediaSelection] = useState<string>();
+  const [projectThumbnails, setProjectThumbnails] = useState(true);
+  const mediaCall = useCallback(async (input: MediaRequest) => {
+    const bridge = bridgeRef.current;
+    if (!bridge?.mediaReview) throw new Error('成果审核服务尚未连接');
+    return bridge.mediaReview(input);
+  }, []);
+  const pendingMedia = liveState?.mediaPending ?? [];
+  const mediaCount = pendingMedia.reduce((n, p) => n + p.images + p.videos, 0);
+  const mediaProjects = new Set(pendingMedia.map((m) => m.projectId));
+  const mediaLabel = mediaProjects.size > 1 ? `${mediaProjects.size} 个项目`
+    : liveState?.projects.find((c) => mediaProjects.has(c.project.id))?.project.name;
   const surfaceRef = useRef<DeckSurface>(surface);
   surfaceRef.current = surface;
   const activeThreadIdRef = useRef<string | null>(activeThreadId);
@@ -814,7 +829,7 @@ export const App: React.FC<AppProps> = ({
         }
         setNoticeMsg(
           res.delivered
-            ? `✓ 已在 SuperAgent 主对话 (${res.conversationId?.slice(0, 8) ?? ''}) 发起研判`
+            ? `✓ 已请 SuperAgent 研判「${card.project.name}」`
             : `拉起 SuperAgent 研判失败：${res.error ?? 'LS 未连接'}`,
         );
       } catch (err) {
@@ -877,8 +892,9 @@ export const App: React.FC<AppProps> = ({
     const idle: ProjectDeckCard[] = [];
 
     for (const card of all) {
+      const needsMedia = liveState?.mediaPending?.some((m) => m.projectId === card.project.id);
       if (filter === 'needs_action') {
-        if (card.attentionAssessment.highlighted) active.push(card);
+        if (card.attentionAssessment.highlighted || needsMedia) active.push(card);
       } else if (filter === 'blocked') {
         if (card.status === 'blocked' || card.status === 'stalled' || card.heartbeatOverdue) {
           active.push(card);
@@ -887,7 +903,7 @@ export const App: React.FC<AppProps> = ({
         if (card.summaryPacket.ready && card.status !== 'idle') active.push(card);
       } else if (filter === 'working') {
         if (card.status === 'working') active.push(card);
-      } else if (card.status === 'idle' && !card.attentionAssessment.highlighted) {
+      } else if (card.status === 'idle' && !card.attentionAssessment.highlighted && !needsMedia) {
         idle.push(card);
       } else {
         active.push(card);
@@ -1489,6 +1505,10 @@ export const App: React.FC<AppProps> = ({
         ))}
       </nav>
       <div className="tree-controls">
+        <button type="button" className={mediaCount ? 'btn topbar-alert-pill' : 'btn'}
+          onClick={() => setMediaProject('')}>
+          {mediaCount ? `成果待审 · ${mediaCount}` : '成果库'}
+        </button>
         <button
           type="button"
           className="btn"
@@ -1626,6 +1646,8 @@ export const App: React.FC<AppProps> = ({
     const mem = liveState?.memoryStats;
     const settings = liveState?.settings;
     const blockedCount = kpis ? kpis.blockedOrStalled + kpis.reportOverdue : 0;
+    const actionCount = liveState?.projects.filter((c) =>
+      c.attentionAssessment.highlighted || mediaProjects.has(c.project.id)).length ?? 0;
     const statsTitle = kpis
       ? `活跃对话 ${kpis.activeConversations}${
           mem ? ` · 记忆 ${mem.totalActiveMemories} · 会话 ${mem.indexedSessionsCount}` : ''
@@ -1637,7 +1659,7 @@ export const App: React.FC<AppProps> = ({
       ? (
           [
             ['all', `全部 (${kpis.totalProjects})`, kpis.totalProjects],
-            ['needs_action', `需处理 (${kpis.needsMyAction})`, kpis.needsMyAction],
+            ['needs_action', `需处理 (${actionCount})`, actionCount],
             ['blocked', `卡死/逾期 (${blockedCount})`, blockedCount],
             ['audit', `待审核 (${kpis.auditPending})`, kpis.auditPending],
             ['working', `执行中 (${kpis.working})`, kpis.working],
@@ -1879,6 +1901,9 @@ export const App: React.FC<AppProps> = ({
           <ProjectCard
             key={card.project.id}
             card={card}
+            mediaNotice={<MediaNotice pending={pendingMedia.filter((p) => p.projectId === card.project.id)}
+              thumbnailCall={projectThumbnails ? mediaCall : undefined}
+              open={(id) => { setMediaSelection(id); setMediaProject(card.project.id); }} />}
             surface={surface}
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
@@ -1930,6 +1955,9 @@ export const App: React.FC<AppProps> = ({
     return (
       <main className={rootClass}>
         {renderHubNode()}
+        <MediaNotice pending={pendingMedia} open={() => setMediaProject('')} />
+        {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject}
+          close={() => setMediaProject(null)} refresh={refreshLiveState} />}
         <div className="project-branches-grid" style={{ marginTop: 12 }}>
           {topInline.length === 0 ? (
             <div className="card-meta">当前所有项目均处于平稳空闲状态。</div>
@@ -1960,6 +1988,10 @@ export const App: React.FC<AppProps> = ({
     <div className={rootClass}>
       {surface === 'global' && <Atmosphere />}
       {renderHeader()}
+      {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject}
+        initialThumbnails={projectThumbnails} onThumbnailsChange={setProjectThumbnails}
+        initialId={mediaSelection}
+        close={() => { setMediaSelection(undefined); setMediaProject(null); }} refresh={refreshLiveState} />}
 
       {errorMsg && (
         <div className="risk-box" role="alert" style={{ margin: '8px 18px 0' }}>
@@ -1996,6 +2028,14 @@ export const App: React.FC<AppProps> = ({
           <section className="deck-left-col" aria-label="SuperAgent 对话工作台">
             {renderNoticeAndConsent()}
             <SuperAgentChatPane
+              mediaNotice={<MediaNotice pending={pendingMedia} projectName={mediaLabel} open={() => setMediaProject('')} />}
+              onOpenMedia={async (conversationId, messageId, index, name) => {
+                try {
+                  await mediaCall({ action: 'openChat', conversationId, messageId, index, name });
+                } catch (err) {
+                  setNoticeMsg(err instanceof Error ? err.message : '无法打开本地文件');
+                }
+              }}
               threads={liveState?.superAgentThreads ?? []}
               projects={liveState?.projects ?? []}
               activeThreadId={activeThreadId}

@@ -183,7 +183,87 @@ afterEach(() => {
 });
 
 describe('SuperAgent MCP Server', () => {
-  it('registers required UI resource and 11 tools with exact Antigravity _meta', async () => {
+  it('routes media review by registered version and rejects stale, outside and duplicate decisions', async () => {
+    const fx = createTestFixtureEnv();
+    const folder = path.join(fx.root, 'art');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(fx.projectsDir, 'proj-1.json'), JSON.stringify({
+      id: 'proj-1', name: 'Demo', projectResources: { resources: [{ folderUri: folder }] },
+    }));
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    for (const name of ['first.png', 'second.png', 'legacy.png', '../outside.png']) {
+      fs.writeFileSync(path.join(folder, name), image);
+    }
+    fs.writeFileSync(path.join(folder, 'invalid.png'), 'not an image');
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'media', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    const report = (files: string[], extra = {}) => client.callTool({
+      name: 'worker_report', arguments: { conversationId: 'conv-rpc-1', kind: 'progress',
+        summary: '输出 legacy.png', artifacts: files.map((file) => ({ path: file, title: '片头' })), ...extra },
+    });
+    const media = async (action: string, extra = {}) => {
+      const r = await client.callTool({ name: 'ui_media_review', arguments: { action, ...extra } });
+      return { isError: r.isError, structuredContent: r.structuredContent as Record<string, unknown> };
+    };
+    try {
+      for (const file of ['invalid.png', '../outside.png', 'missing.mp4']) {
+        expect((await report(['first.png', file])).isError).toBe(true);
+      }
+      expect((await media('list')).structuredContent?.items).toEqual([]);
+      const result = await report(['first.png', 'second.png']);
+      expect(result.isError).not.toBe(true);
+      await report(['second.png']);
+      const items = (await media('list')).structuredContent?.items as Array<{ id: string; ticketId: string; version: number }>;
+      expect(items.map((m) => m.version)).toEqual([2, 1]);
+      const { id, ticketId } = items[0]!;
+      const control = () => client.callTool({ name: 'ui_ticket_control', arguments: { action: 'approve', ticketId } });
+      expect((await control()).isError).toBe(true);
+      expect((await client.callTool({ name: 'attention_resolve', arguments: { ticketId, decision: 'approve' } })).isError).toBe(true);
+      const live = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
+      expect(live.structuredContent).toMatchObject({ mediaPending: [{
+        images: 2, videos: 0, conversationId: 'conv-rpc-1',
+        covers: items.map(({ id }, order) => ({ id, order, mime: 'image/png' })),
+      }] });
+      expect((await media('read', { id })).structuredContent?.data).toBe(image.toString('base64'));
+      expect((await media('read', { id, offset: image.length })).isError).toBe(true);
+      expect((await media('precheck', { id })).isError).not.toBe(true);
+      expect((await report([], { mediaAnalysis: { id, summary: '首帧清晰' } })).isError).not.toBe(true);
+      expect((await media('list')).structuredContent?.items).toMatchObject([{ analysis: '首帧清晰', state: 'pending' }, {}]);
+      expect((await media('revise', { id })).isError).toBe(true);
+      expect((await media('approve', { id })).structuredContent?.delivery).toBe('pending');
+      expect((await media('approve', { id })).isError).toBe(true);
+      expect((await control()).isError).toBe(true);
+      const prior = items[1]!.id;
+      fs.appendFileSync(path.join(folder, 'first.png'), 'changed');
+      expect((await media('approve', { id: prior })).isError).toBe(true);
+      expect((await media('read', { id: prior })).isError).toBe(true);
+      expect((await media('revise', { id: prior, note: '重交旧版本' })).isError).not.toBe(true);
+      const record = srv.store.getBridgeDeliveryByDedupeKey('media:decision:' + prior);
+      expect(record?.targetConversationId).toBe('conv-rpc-1');
+      expect(record?.payloadText).toContain('重交旧版本');
+      const transcript = path.join(fx.brainDir, 'conv-rpc-1', '.system_generated', 'logs', 'transcript.jsonl');
+      for (const name of ['past.png','user.png','partial.png']) fs.writeFileSync(path.join(folder, name), image);
+      const entry = (source: string, content: string) =>
+        JSON.stringify({ step_index: 5, source, type: 'PLANNER_RESPONSE', status: 'DONE', content });
+      fs.appendFileSync(transcript, [
+        entry('USER','输入 user.png'), entry('MODEL','已交付 [图片](past.png)'), entry('MODEL','输出 partial.png'),
+      ].join('\n'));
+      expect((await media('discover')).structuredContent?.discovered).toBe(2);
+      expect((await media('discover')).structuredContent?.discovered).toBe(0);
+      const candidates = ((await media('list')).structuredContent?.items as Array<{id: string; title: string}>);
+      const candidate = candidates[0]!;
+      expect(candidate.title).toBe('past.png');
+      expect((await media('dismiss', { id: candidates[1]!.id })).isError).not.toBe(true);
+      expect((await media('adopt', { id: candidate.id })).isError).not.toBe(true);
+      expect((await media('list', { pendingOnly: true })).structuredContent?.items).toHaveLength(1);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+  it('registers required UI resource and tools with exact Antigravity _meta', async () => {
     const fx = createTestFixtureEnv();
     const devHtml = path.join(fx.root, 'dev-deck.html');
     fs.writeFileSync(devHtml, '<!doctype html><html><body>dev-override</body></html>', 'utf8');
@@ -233,6 +313,7 @@ describe('SuperAgent MCP Server', () => {
           'ui_bridge_control',
           'ui_get_conversation_thread',
           'ui_route_preview',
+          'ui_media_review',
         ].sort(),
       );
 
@@ -256,6 +337,7 @@ describe('SuperAgent MCP Server', () => {
         'ui_bridge_control',
         'ui_get_conversation_thread',
         'ui_route_preview',
+        'ui_media_review',
       ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);

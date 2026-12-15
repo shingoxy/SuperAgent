@@ -80,7 +80,7 @@
                                 │ (app-only 零Token)    │ (model 可见工具)
 ┌───────────────────────────────┴───────────────────────┴───────────────────┐
 │  Layer 2: 控制面、事件桥与数据层 (dist/mcp-server.mjs)                     │
-│  ├── 持久化账本 (SQLite WAL v4): ${PLUGIN_DATA}/superagent.db             │
+│  ├── 持久化账本 (SQLite WAL v5): ${PLUGIN_DATA}/superagent.db             │
 │  ├── 长期记忆与路由器: project_memories_fts + session_catalog + router.ts │
 │  ├── 内嵌事件桥与 Outbox: watcher.ts (PID+TTL租约) + bridge_deliveries    │
 │  ├── 证据抽取与分级门禁: transcript.ts + audit-risk.ts + bounded revise   │
@@ -135,10 +135,10 @@ superagent-deck/
 
 ---
 
-## 5. SQLite WAL 数据模型（`superagent.db`，Schema `v4`）
+## 5. SQLite WAL 数据模型（`superagent.db`，Schema `v5`）
 
 数据库路径优先级：`--data-dir` 参数 > `process.env.PLUGIN_DATA` > `settings.json` 指定的自定义存储目录 > `path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'superagent-deck')` 下的 `superagent.db`。
-连接时启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;`。当前实装 **`11` 张基础表 + `1` 张 FTS5 虚表**：
+连接时启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;`。当前实装 **`12` 张基础表 + `1` 张 FTS5 虚表**：
 
 ### 5.1 核心表与扩展表设计
 
@@ -181,7 +181,11 @@ superagent-deck/
 
 ---
 
-## 6. MCP 工具面契约设计（1 UI 资源 + 20 注册工具）
+12. **`media_reviews`（图片与视频审核，Schema v5）**
+
+`media_reviews` 按工单、会话、规范文件路径和文件指纹去重，记录版本、预审意见、人工决定及时间点。以 `media_review` 类型的事件桥记录回传原 Worker。
+
+## 6. MCP 工具面契约设计（1 UI 资源 + 21 注册工具）
 
 所有模型可见工具返回值控制精简（严格远低于 1 MiB 轨迹限制），大段原始轨迹、多轮会话和列表筛选由 `["app"]` 工具按需取用。
 
@@ -194,13 +198,13 @@ superagent-deck/
 | `ticket_dispatch` | 创建工单并派发或绑定 Worker 对话 | `projectId`、`title`、`prompt`、`model?`、`targetConversationId?`、`bindTicketId?`（支持 `direct_rpc` 与 `shell_fallback`） |
 | `ticket_audit_evidence` | 提取对话/工单证据或提交独立二审裁决与发现 | 支持 `ticketId`/`conversationId` 抽证与 `recommendation`（`approve`/`revise`/`block`）、`findings` 写入；`revise` 按 `maxAutoReviseRounds` 有界自动回推原 Worker |
 | `attention_resolve` | 记录用户拍板或验收决定（支持无工单普通会话） | `attentionId`/`ticketId`/`conversationId`/`projectId`、`decision`；可按策略自动向原 Worker 下发 `attention_resolved` |
-| `worker_report` | Worker 显式结构化上报进度/结果/阻塞 | `conversationId`、`kind`、`summary`、`verifiedOffline[]`、`pendingExternal[]` |
+| `worker_report` | Worker 显式结构化上报进度/结果/阻塞 | `conversationId`、`kind`、`summary`、`verifiedOffline[]`、`pendingExternal[]`、`artifacts[]`、`mediaAnalysis` |
 | `worker_ask_attention` | Worker 提交唯一一个需人拍板的问题 | `conversationId`、`question`、`options?` |
 | `memory_recall` | 按查询与项目召回活跃记忆及关联会话预算包 | `query`、`projectId?`、`maxChars?`、`includeCodex?` |
 | `memory_save` | 沉淀决策、约束、踩坑与里程碑（同 `factKey` 自动取代） | `projectId`、`kind`、`title`、`content`、`verificationTier` |
 | `memory_sync` | 全机扫描项目列表、`session_catalog` 与只读 Codex 归档 | `includeCodex?` |
 
-### 6.2 纯前端零 Token 工具（`9` 个，`visibility: ["app"]`，对模型完全不可见）
+### 6.2 纯前端零 Token 工具（`10` 个，`visibility: ["app"]`，对模型完全不可见）
 | 工具名 | 职责 |
 | :--- | :--- |
 | `ui_get_live_state` | 增量聚合 `projects/*.json` + `conversation_summaries.db` + `transcript.jsonl` 实时动作 + `superagent.db` 工单/二审/事件桥态势 |
@@ -211,6 +215,7 @@ superagent-deck/
 | `ui_settings_control` | 读取/更新授权状态、跨盘迁库、三角色默认模型、`autoAuditPolicy`、`maxAutoAuditsPerHour`、`maxAutoReviseRounds`、`themeMode` 与清理策略 |
 | `ui_bridge_control` | 事件桥状态查询、启停切换、`WatcherPolicy` 阈值与 6 个唤醒开关更新、Outbox `list_deliveries` / `retry` / `flush` |
 | `ui_get_conversation_thread` | 读取任意主控/审核/项目会话的多轮消息正文、中间步骤折叠与 `ConversationDispatchLink` 派单回执 |
+| `ui_media_review` | [成果审核](./MEDIA_REVIEW.md) · 候选、版本、原消息媒体链接、外部打开、视频时间索引、384 KiB 文件分块、预审与人工裁决 |
 | `ui_route_preview` | 输入防抖调用确定性路由器 `router.ts` 返回多候选分数、依据与高置信安全会话建议（零 Token） |
 
 ---

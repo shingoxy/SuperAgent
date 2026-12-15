@@ -15,6 +15,8 @@ import { formatLocalClockTime } from '../time';
 import type { DirectChatTarget } from './TaskComposer';
 
 export interface SuperAgentChatPaneProps {
+  readonly onOpenMedia?: (conversationId: string, messageId: string, index: number, name: string) => Promise<void>;
+  readonly mediaNotice?: React.ReactNode;
   readonly threads: readonly ConversationThreadSummary[];
   readonly projects: readonly ProjectDeckCard[];
   readonly activeThreadId: string | null;
@@ -138,7 +140,9 @@ function renderMarkdownLite(raw: string): React.ReactNode {
 
 // 左侧纯化后的「你 ↔ SuperAgent 主控」统一对话工作台：折叠中间工具步、轻量 Markdown 与篇章记忆接力
 export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
+  onOpenMedia,
   threads,
+  mediaNotice,
   projects,
   activeThreadId,
   masterConversationId,
@@ -414,9 +418,9 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
           </div>
         )}
 
-        {activeThread && turnCount >= 30 && (
+        {!directChatTarget && activeThread && turnCount >= 30 && (
           <div className="notice-banner chat-handoff-banner" data-testid="chapter-handoff-banner">
-            <span>已对话 {turnCount} 轮，建议开启新篇章（自动带记忆接力）。</span>
+            <span>已对话 {turnCount} 轮，新篇章会接续记忆。</span>
             <button
               type="button"
               className="btn btn-primary btn-compact"
@@ -427,6 +431,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
           </div>
         )}
 
+        {mediaNotice}
         {(primaryAttention || decisionCards.length > 0) && (
           <div className="left-decision-queue" data-testid="left-decision-queue">
             <div className="decision-queue-title">
@@ -600,7 +605,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                     <span aria-hidden="true">›</span>
                   </div>
                   <div className="chat-dispatch-meta">
-                    <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
+                    {msg.timestamp && <time>{formatLocalClockTime(msg.timestamp)}</time>}
                     {dl.sessionTitle && (
                       <span className="stamp st-muted" title={dl.sessionTitle}>
                         {dl.sessionTitle.slice(0, 18)}
@@ -654,7 +659,7 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                       </button>
                     ))}
                   </div>
-                  <time>{formatLocalClockTime(msg.timestamp ?? undefined)}</time>
+                  {msg.timestamp && <time>{formatLocalClockTime(msg.timestamp)}</time>}
                 </div>
 
                 {!isUser && (msg.toolStepsCount ?? 0) > 0 && (
@@ -673,6 +678,12 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                 <div className="chat-bubble-text">
                   {isUser ? displayText : renderMarkdownLite(displayText)}
                 </div>
+                {!isUser && activeThread && onOpenMedia && msg.localMedia?.map((link, index) => (
+                  <button type="button" className="media-open" key={index}
+                    onClick={() => void onOpenMedia(activeThread.conversationId, msg.id, index, link.name)}>
+                    打开{link.kind} · {link.name} ↗
+                  </button>
+                ))}
 
                 {needsCollapse && (
                   <button
