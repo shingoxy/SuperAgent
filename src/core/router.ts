@@ -72,6 +72,7 @@ const GENERIC_DIR_SEGMENTS = new Set([
 ]);
 
 const CJK_GENERIC_BIGRAMS = new Set([
+  '发布', '审核',
   '什么',
   '怎么',
   '如何',

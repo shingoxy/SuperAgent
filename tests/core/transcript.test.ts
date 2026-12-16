@@ -510,6 +510,29 @@ describe('transcript incremental reader & evidence extractor', () => {
     expect(res.messages[0]?.text).toBe('请帮我把 DemoApp 的登录按钮对齐一下');
   });
 
+  it('keeps audit ownership and ignores project names quoted only in ranking results', () => {
+    const file = makeTempFile();
+    const knownProjects = [{ id: 'sa', name: 'SuperAgent' }, { id: 'wx', name: 'wx-minigame' }, { id: 'demo', name: 'Demo Project' }];
+    const rows = [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '[独立审核 Agent 二审回传 · SuperAgent]\n- 二审意见：wx-minigame 排名不正确' },
+      { type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'SuperAgent 的路由结果 SuperAgent(44分) > wx-minigame(43分) > Demo Project(42)' },
+    ];
+    fs.writeFileSync(file, rows.map((r, step_index) => JSON.stringify({ ...r, step_index, status: 'DONE' })).join('\n') + '\n');
+    const result = readConversationThreadMessages(file, { knownProjects });
+    expect(result.messages.map(m => m.projectTags)).toEqual([[knownProjects[0]], [knownProjects[0]]]);
+    expect(result.linkedProjectIds).toEqual(['sa']);
+    fs.appendFileSync(file, JSON.stringify({ ...rows[0], content: '请继续 wx-minigame', step_index: 2 }) + '\n');
+    expect(readConversationThreadMessages(file, { knownProjects }).messages.at(-1)?.projectTags).toEqual([knownProjects[1]]);
+  });
+
+  it('recovers the actual step when a single line exceeds the initial tail window', () => {
+    const file = makeTempFile();
+    fs.writeFileSync(file, JSON.stringify({ step_index: 73, type: 'MODEL', content: 'x'.repeat(50000) }) + '\n');
+    expect(readTailSummary(file, 16384).lastStepIndex).toBe(73);
+    fs.appendFileSync(file, '\n  \r\n');
+    expect(readTailSummary(file, 16384).lastStepIndex).toBe(73);
+  });
+
   it('folds intermediate tool-call chatter into one clean assistant reply with turnCount, projectTags, and handoff summary', () => {
     const file = makeTempFile();
     const steps = [

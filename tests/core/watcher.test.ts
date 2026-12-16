@@ -291,6 +291,101 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
     }
   });
 
+  it('expires a continuously busy message after a day without sending it', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      const settings = saveDeckSettings(fx.paths, { masterConversationId: 'master' });
+      const fetchImpl: typeof fetch = async () =>
+        new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_RUNNING' } } }));
+      const ctx = { store, paths: fx.paths, env: fx.env, settings, fetchImpl };
+      const nowMs = Date.now();
+      const {record} = store.enqueueBridgeDelivery({ dedupeKey: 'busy-day', direction: 'to_worker', payloadText: 'once',
+        triggerType: 'attention_resolved', targetConversationId: 'worker' });
+      expect((await flushPendingBridgeDeliveries({ ...ctx, nowMs })).deferredCount).toBe(1);
+      expect((await flushPendingBridgeDeliveries({ ...ctx, nowMs: nowMs + 86_400_001 })).failedCount).toBe(1);
+      expect(store.getBridgeDelivery(record.id)?.status).toBe('failed');
+    } finally { store.close(); }
+  });
+
+  it('claims a delivery once across immediate send and watcher flush', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      const settings = saveDeckSettings(fx.paths, { masterConversationId: 'master' });
+      let sends = 0;
+      const fetchImpl: typeof fetch = async input => {
+        if (String(input).endsWith('/SendUserCascadeMessage')) sends++;
+        return new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }));
+      };
+      const ctx = { store, paths: fx.paths, env: fx.env, settings, fetchImpl };
+      for (const direction of ['to_worker', 'to_commander'] as const) {
+        const item = store.enqueueBridgeDelivery({ dedupeKey: direction, direction, payloadText: 'once',
+          triggerType: direction === 'to_worker' ? 'attention_resolved' : 'audit_master_report',
+          targetConversationId: direction === 'to_worker' ? 'worker' : 'master' }).record;
+        await Promise.all([attemptSingleBridgeDelivery(ctx, item), flushPendingBridgeDeliveries(ctx)]);
+        expect(store.getBridgeDelivery(item.id)?.status).toBe('sent');
+        await attemptSingleBridgeDelivery(ctx, item);
+      }
+      expect(sends).toBe(2);
+    } finally { store.close(); }
+  });
+
+  it('skips stale decisions and rechecks revisions after asynchronous busy checks', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      const projectId = 'p', conversationId = 'conv-worker-1';
+      const make = (title: string) => store.createTicket({ projectId, projectName: 'Demo', title, goal: title });
+      const old = make('old'), current = make('current');
+      const bind = (ticketId: string) => store.upsertAssignmentForConversation({ projectId, ticketId, conversationId });
+      bind(current.id);
+      let sends = 0;
+      const fetchImpl: typeof fetch = async (input) => {
+        if (String(input).endsWith('/GetConversation')) bind(current.id);
+        if (String(input).endsWith('/SendUserCascadeMessage')) sends++;
+        return new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }));
+      };
+      for (const triggerType of ['attention_resolved','audit_revise','media_review','direct_chat_sync'] as const) {
+        if (triggerType === 'audit_revise') bind(old.id);
+        const { record } = store.enqueueBridgeDelivery({ dedupeKey: triggerType, direction: 'to_worker',
+          sourceTicketId: old.id, targetConversationId: conversationId, triggerType, payloadText: 'old' });
+        const result = await flushPendingBridgeDeliveries({ store, paths: fx.paths, env: fx.env, fetchImpl });
+        expect(store.getBridgeDelivery(record.id)?.status).toBe('skipped');
+        expect(result.skippedCount).toBe(1);
+        expect(sends).toBe(0);
+      }
+    } finally { store.close(); }
+  });
+
+  it('selects oldest due deliveries before limiting the batch even behind 201 future retries', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      const nowMs = Date.now();
+      for (let i = 0; i < 202; i++) {
+        store.enqueueBridgeDelivery({ dedupeKey: String(i), direction: 'to_commander', targetConversationId: 'self',
+          sourceConversationId: 'self', triggerType: 'audit_master_report', payloadText: 'test' });
+      }
+      store.raw.prepare("UPDATE bridge_deliveries SET created_at=?, next_retry_at=? WHERE dedupe_key!='0'")
+        .run(new Date(nowMs).toISOString(), new Date(nowMs+60000).toISOString());
+      store.raw.exec("UPDATE bridge_deliveries SET created_at='2020-01-01T00:00:00.000Z' WHERE dedupe_key='0'");
+      saveWatcherPolicy(store, { coalesceWindowSec: 0, cooldownSec: 0 });
+      await flushPendingBridgeDeliveries({ store, paths: fx.paths, env: fx.env, nowMs });
+      expect(store.getBridgeDeliveryByDedupeKey('0')?.status).toBe('skipped');
+      expect(store.getBridgeDeliveryByDedupeKey('1')?.status).toBe('pending');
+      const due = store.listPendingBatch(new Date(nowMs + 60000).toISOString());
+      expect(due.deliveries).toHaveLength(200);
+      expect(due.deliveries[0]?.dedupeKey).toBe('1');
+      expect(due.deliveries.at(-1)?.dedupeKey).toBe('200');
+      const ctx = { store, paths: fx.paths, env: fx.env, nowMs: nowMs + 60000 };
+      expect((await flushPendingBridgeDeliveries(ctx)).skippedCount).toBe(200);
+      expect(store.getBridgeDeliveryByDedupeKey('201')?.status).toBe('pending');
+      expect((await flushPendingBridgeDeliveries(ctx)).skippedCount).toBe(1);
+      expect(store.getBridgeDeliveryByDedupeKey('201')?.status).toBe('skipped');
+    } finally { store.close(); }
+  });
+
   it('defers deliveries while targets are busy and flushes both to_worker and to_commander on idle', async () => {
     const fx = createWatcherFixture();
     const store = openLedgerDb(fx.paths.superagentDbPath);

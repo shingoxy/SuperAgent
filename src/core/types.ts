@@ -153,6 +153,9 @@ export interface RoleModelSettings {
 export type AuditorCleanupPolicy = 'archive_then_delete' | 'archive_only' | 'off';
 
 export interface DeckUserSettings {
+  readonly autoTextSummary?: boolean;
+  readonly summaryModel?: string;
+  readonly summaryEnabledAt?: string | null;
   readonly memoryConsent: MemoryConsentStatus;
   readonly memoryConsentAt: string | null;
   readonly memoryStorageDir: string | null;
@@ -693,7 +696,7 @@ export interface MediaItem {
   readonly mime: string;
   readonly bytes: number;
   readonly version: number;
-  readonly state: 'pending' | 'approved' | 'revise' | 'reference' | 'candidate';
+  readonly state: 'pending' | 'approved' | 'revise' | 'reference' | 'candidate' | 'dismissed';
   readonly createdAt: string;
   readonly decidedAt: string | null;
   readonly seconds: number | null;
@@ -704,7 +707,7 @@ export interface MediaItem {
 }
 
 export type MediaRequest =
-  | { action: 'list'; offset?: number; pendingOnly?: boolean; projectId?: string }
+  | { action: 'list'; offset?: number; pendingOnly?: boolean; projectId?: string; ticketId?: string }
   | { action: 'discover' }
   | { action: 'read'; id: string; offset: number }
   | { action: 'openChat'; conversationId: string; messageId: string; index: number; name: string }
@@ -720,9 +723,47 @@ export interface MediaResponse {
   readonly discovered?: number;
 }
 
+export interface TextResult {
+  id: string;
+  projectId: string;
+  projectName: string;
+  conversationId: string;
+  ticketId: string | null;
+  step: number;
+  title: string;
+  excerpt: string;
+  chars: number;
+  finishedAt: string;
+  readAt: string | null;
+  needsAction: boolean;
+}
+export interface ResultSummary {
+  model: string;
+  status: 'running' | 'ready' | 'failed';
+  text: string;
+  createdAt: string;
+}
+export interface ResultRequest {
+  action: 'list' | 'read' | 'mark' | 'summarize' | 'follow';
+  id?: string;
+  projectId?: string;
+  unread?: boolean;
+  offset?: number;
+  model?: string;
+  message?: string;
+}
+export interface ResultResponse {
+  items?: TextResult[];
+  more?: boolean;
+  body?: string;
+  summaries?: ResultSummary[];
+  notice?: string;
+}
 export interface DeckLiveState {
+  readonly textInbox?: { unread: number; latest: TextResult[] };
   readonly mediaPending?: {
     projectId: string;
+    ticketId?: string;
     conversationId: string;
     images: number;
     videos: number;

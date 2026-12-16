@@ -150,10 +150,13 @@ export async function resolveLanguageServerEndpoint(
     files = fs
       .readdirSync(daemonDir)
       .filter((name) => HUB_FILE_PATTERN.test(name))
-      .map((name) => {
+      .flatMap((name) => {
         const fullPath = path.join(daemonDir, name);
-        const stat = fs.statSync(fullPath);
-        return { fullPath, mtimeMs: stat.mtimeMs };
+        try {
+          return [{ fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs }];
+        } catch {
+          return [];
+        }
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs)
       .slice(0, MAX_HUB_CANDIDATES);

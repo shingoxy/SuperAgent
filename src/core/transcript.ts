@@ -484,6 +484,10 @@ export function readTailSummary(filePath: string, maxBytes = 65536): TailSummary
   let text = buf.subarray(0, totalRead).toString('utf8');
   if (readStart > 0) {
     const firstNewline = text.indexOf('\n');
+    // 长工具输出可能独占整个尾窗。逐步扩大窗口，避免把旧任务从第零步重新纳入。
+    if (firstNewline < 0 || !text.slice(firstNewline + 1).trim()) {
+      if (maxBytes < 8 * 1024 * 1024) return readTailSummary(filePath, Math.max(1024, maxBytes * 2));
+    }
     text = firstNewline >= 0 ? text.slice(firstNewline + 1) : '';
   }
 
@@ -969,7 +973,7 @@ interface PendingThreadCall {
 
 const DISPATCH_TOOL_RE = /(?:^|_)(?:ticket_dispatch|ui_send_message)$/;
 
-function stripThreadPromptWrappers(raw: string): string {
+export function stripThreadPromptWrappers(raw: string): string {
   let body = cleanUserRequestText(raw);
   body = body.replace(/^\[背景项目：[^\]]*\]\s*\r?\n?/, '').trim();
   if (
@@ -1171,7 +1175,20 @@ function matchMessageProjectTags(
       knownProjects.find((p) => p.id === pid)?.name ?? resolveProjectName?.(pid) ?? pid;
     tagMap.set(pid, matchedName);
   }
-  const lower = text.toLowerCase();
+  // 二审正文会引用其它项目的回归样例，归属只取回传头部。
+  const header = /^\s*\[独立审核 Agent 二审回传 · ([^\]\r\n]+)\]/u.exec(text);
+  if (header) return knownProjects.filter(p => p.name === header[1]).map(({ id, name }) => ({ id, name }));
+  // 实际派单的项目优先。比较路由分数时提及的候选项目不表示派单或跟进。
+  if (tagMap.size) return [...tagMap].map(([id, name]) => ({ id, name }));
+  let lower = text.toLowerCase();
+  if (/[>=]/.test(lower) && /\d/.test(lower)) {
+    // 优先按完整项目名匹配评分串，保留普通句子中的明确项目引用。
+    const names = knownProjects.map(p => p.name).filter(Boolean).sort((a, b) => b.length - a.length)
+      .map(name => name.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'));
+    const score = '(?:' + [...names, '[\\w\\p{Script=Han}.-]+'].join('|') +
+      ')(?:[(（]\\s*\\d+\\s*分?[)）]|[ \\t]+\\d+分?)';
+    lower = lower.replace(new RegExp(score + '(?:\\s*[>=]\\s*' + score + ')+', 'giu'), '');
+  }
   for (const p of knownProjects) {
     if (!p.id || !p.name || p.name.length < 3 || /^\d+$/.test(p.name)) continue;
     if (lower.includes(p.name.toLowerCase())) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Atmosphere, Glyph, Spark } from './components/DeckArt';
+import { isOpenStage } from '../core/ticket-stage.js';
 import type {
   AuditVerdict,
   ChatReturnSyncState,
@@ -41,6 +42,8 @@ import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { SuperAgentChatPane } from './components/SuperAgentChatPane';
 import { MediaNotice, MediaReview } from './components/MediaReview';
+import { ResultCenter, ResultNotice } from './components/ResultCenter';
+import type { ResultRequest, TextResult } from '../core/types.js';
 import type { MediaRequest } from '../core/types.js';
 import {
   TaskComposer,
@@ -103,7 +106,16 @@ interface FeedItem {
   readonly text: string;
 }
 
+function currentConversationId(card: ProjectDeckCard): string | undefined {
+  const digest = card.turnDigest;
+  const pending = digest && !digest.acknowledged ? digest.conversationId : undefined;
+  const active = card.activeConversations[0]?.conversationId;
+  return (card.status === 'working' ? active : pending) ?? pending ?? active ??
+    card.recentConversations[0]?.conversationId;
+}
+
 interface ActiveEventFlow {
+  readonly projectId: string;
   readonly id: number;
   readonly fromId: string;
   readonly toId: string;
@@ -119,7 +131,17 @@ export const App: React.FC<AppProps> = ({
   initialCapabilities = DEFAULT_CAPABILITIES,
   pollIntervalMs = 2000,
 }) => {
-  const [liveState, setLiveState] = useState<DeckLiveState | null>(initialState ?? null);
+  const [snapshot, setLiveState] = useState<DeckLiveState | null>(initialState ?? null);
+  // 兼容宿主缓存的旧快照，所有卡片操作都不能把历史工单当作当前工单。
+  const liveState = useMemo(() => {
+    if (!snapshot?.projects.some(c => c.activeTicket && !isOpenStage(c.activeTicket.stage))) return snapshot;
+    return {
+      ...snapshot,
+      projects: snapshot.projects.map(c => c.activeTicket && !isOpenStage(c.activeTicket.stage)
+        ? { ...c, activeTicket: c.tickets.find(t => isOpenStage(t.stage)) ?? null }
+        : c),
+    };
+  }, [snapshot]);
   const [surface, setSurface] = useState<DeckSurface>(initialState?.viewHint ?? initialSurface);
   const [capabilities, setCapabilities] = useState<HostCapabilitiesSummary>(initialCapabilities);
   const [filter, setFilter] = useState<FilterKey>('all');
@@ -130,7 +152,6 @@ export const App: React.FC<AppProps> = ({
     pollIntervalMs > 0 ? Math.max(2, Math.round(pollIntervalMs / 1000)) : 5,
   );
   const [isPaused, setIsPaused] = useState(false);
-  const [pulseNonce, setPulseNonce] = useState(0);
   const [isHidden, setIsHidden] = useState(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
@@ -180,7 +201,16 @@ export const App: React.FC<AppProps> = ({
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const [mediaProject, setMediaProject] = useState<string | null>(null);
+  const [resultView, setResultView] = useState<{ item: TextResult | null } | null>(null);
+  const inbox = liveState?.textInbox;
+  const resultCall = useCallback((input: ResultRequest) => {
+    const bridge = bridgeRef.current;
+    if (!bridge?.textResults) throw new Error('文字成果服务未连接');
+    return bridge.textResults(input);
+  }, []);
   const [mediaSelection, setMediaSelection] = useState<string>();
+  const [mediaTicket, setMediaTicket] = useState<string>();
+  // 用户偏好只由手动开关更改；宿主可能在后台预加载视图。
   const [projectThumbnails, setProjectThumbnails] = useState(true);
   const mediaCall = useCallback(async (input: MediaRequest) => {
     const bridge = bridgeRef.current;
@@ -239,7 +269,6 @@ export const App: React.FC<AppProps> = ({
         const next = await bridge.getLiveState(hint ?? surfaceRef.current);
         if (liveStateSeqRef.current !== reqSeq) return;
         setLiveState(next);
-        setPulseNonce((n) => n + 1);
         setErrorMsg(null);
         if (surfaceRef.current === 'global' && activeThreadIdRef.current) {
           void loadConversationThread(activeThreadIdRef.current, true);
@@ -272,10 +301,11 @@ export const App: React.FC<AppProps> = ({
       },
       onToolResult: (sc, toolName) => {
         if (!active || !sc) return;
-        if (isDeckLiveState(sc)) {
+        if (sc.truncated && toolName !== 'deck_overview' && surfaceRef.current !== 'inline') {
+          void refreshLiveState();
+        } else if (isDeckLiveState(sc)) {
           liveStateSeqRef.current += 1;
           setLiveState(sc);
-          setPulseNonce((n) => n + 1);
           const nextSurface =
             sc.viewHint ?? (toolName === 'deck_overview' ? 'inline' : surfaceRef.current);
           setSurface(nextSurface);
@@ -382,6 +412,21 @@ export const App: React.FC<AppProps> = ({
     void loadConversationThread(activeThreadId, false);
   }, [activeThreadId, capabilities.canCallTools, loadConversationThread, surface]);
 
+  useEffect(() => {
+    if (!settingsOpen && !deepAuditPicker) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const dialog = document.querySelector<HTMLElement>(deepAuditPicker ? '[data-testid="deep-audit-picker"]' : '.settings-drawer');
+    dialog?.querySelector<HTMLElement>('button')?.focus();
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      if (deepAuditPicker) setDeepAuditPicker(null);
+      else setSettingsOpen(false);
+    };
+    document.addEventListener('keydown', escape, true);
+    return () => { document.removeEventListener('keydown', escape, true); previous?.focus?.(); };
+  }, [settingsOpen, deepAuditPicker]);
+
   const detailRequest = useRef(0);
   const handleSelectCard = useCallback(async (card: ProjectDeckCard, overrideConvId?: string) => {
     const bridge = bridgeRef.current;
@@ -392,8 +437,7 @@ export const App: React.FC<AppProps> = ({
     const convId =
       overrideConvId?.trim() ||
       binding?.conversationId ||
-      card.activeConversations[0]?.conversationId ||
-      card.recentConversations[0]?.conversationId;
+      (!card.activeTicket ? currentConversationId(card) : undefined);
     setSelectedCardKey(card.project.id);
     if (!bridge) return;
     setDetailLoading(true);
@@ -418,25 +462,37 @@ export const App: React.FC<AppProps> = ({
       note?: string,
       overrideIds?: { readonly ticketId?: string; readonly attentionId?: string; readonly conversationId?: string },
     ) => {
+      const selectedRequest = detailRequest.current;
       const bridge = bridgeRef.current;
       if (!bridge) return;
-      const convId =
-        overrideIds?.conversationId ??
-        (action === 'resume' ? card?.pendingAttention?.conversationId : undefined) ??
-        (action === 'ack'
-          ? card?.turnDigest?.conversationId ??
-            card?.latestAudit?.conversationId ??
-            detail?.turnDigest?.conversationId
-          : undefined) ??
-        card?.ticketConversations?.find((item) => item.ticketId === card.activeTicket?.id)?.conversationId ??
-        card?.activeConversations[0]?.conversationId ??
-        card?.recentConversations[0]?.conversationId ??
-        card?.turnDigest?.conversationId ??
-        detail?.turnDigest?.conversationId ??
-        detail?.selectedConversationId ??
-        detail?.conversations[0]?.conversationId;
-      const ticketId = overrideIds?.ticketId ?? card?.activeTicket?.id ?? detail?.ticket?.id;
-      const attentionId = overrideIds?.attentionId ?? card?.pendingAttention?.id;
+      // 工单操作只使用明确的目标，不能用项目最近会话推断一张排队工单的归属。
+      const attention = card?.pendingAttention;
+      const ticket = card ? card.activeTicket : detail?.ticket;
+      const targetId = overrideIds?.ticketId ?? (action === 'resume' ? attention?.ticketId : undefined) ?? ticket?.id;
+      const boundConv = card
+        ? card.ticketConversations?.find(item => item.ticketId === targetId)?.conversationId
+        : detail?.assignments?.find(item => item.ticketId === targetId && item.conversationId === detail.selectedConversationId)?.conversationId;
+      const bySession = action === 'ack' || action === 'reaudit' || action === 'deep_audit';
+      const convId = overrideIds?.conversationId ??
+        (action === 'resume' ? attention?.conversationId : undefined) ??
+        (action === 'ack' ? card?.turnDigest?.conversationId ?? card?.latestAudit?.conversationId : undefined) ??
+        boundConv ?? (bySession && !targetId && card ? currentConversationId(card) : undefined);
+      const ticketId = bySession && card && convId && card.ticketConversations
+        ? card.ticketConversations.find(item => item.conversationId === convId)?.ticketId
+        : targetId;
+      // 待审成果未清空时，引导到对应工单，不能把点击工单批准当成批量验收。
+      if (ticketId && (action === 'approve' || action === 'ack')) {
+        const pending = liveState?.mediaPending?.find(m => m.ticketId === ticketId);
+        if (pending) {
+          setMediaSelection(undefined);
+          setMediaTicket(ticketId);
+          setMediaProject(pending.projectId);
+          return;
+        }
+      }
+      const attentionId = overrideIds?.attentionId ?? (attention?.ticketId === ticketId &&
+        (action === 'resume' || action === 'approve' || action === 'stop' || action === 'drop' || action === 'requeue')
+        ? attention?.id : undefined);
       const lockKey =
         attentionId ||
         ticketId ||
@@ -456,7 +512,7 @@ export const App: React.FC<AppProps> = ({
           attentionId,
           note,
         });
-        if (action === 'delete') {
+        if (action === 'delete' && selectedRequest === detailRequest.current) {
           setDetail(null);
           setSelectedCardKey(null);
         } else if (selectedCardKey && (card || detail)) {
@@ -466,18 +522,18 @@ export const App: React.FC<AppProps> = ({
             conversationId: convId,
             projectId: targetProjectId,
           });
-          setDetail(refreshedDetail);
+          if (selectedRequest === detailRequest.current) setDetail(refreshedDetail);
         }
         await refreshLiveState();
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
         await refreshLiveState();
+        setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
         controlInFlightRef.current.delete(lockKey);
         setControlBusyCount(controlInFlightRef.current.size);
       }
     },
-    [detail, refreshLiveState, selectedCardKey],
+    [detail, refreshLiveState, selectedCardKey, liveState?.mediaPending],
   );
 
   const handleSendMessage = useCallback(async (text: string): Promise<boolean> => {
@@ -501,6 +557,7 @@ export const App: React.FC<AppProps> = ({
 
   const handleMemoryControl = useCallback(
     async (params: UiMemoryControlInput): Promise<void> => {
+      const selectedRequest = detailRequest.current;
       const bridge = bridgeRef.current;
       if (!bridge) return;
       if (params.action === 'sync') setSyncingMemory(true);
@@ -516,7 +573,7 @@ export const App: React.FC<AppProps> = ({
             conversationId: detail.selectedConversationId ?? undefined,
             projectId: detail.project?.id ?? detail.ticket?.projectId,
           });
-          setDetail(refreshedDetail);
+          if (selectedRequest === detailRequest.current) setDetail(refreshedDetail);
         }
         await refreshLiveState();
         if (params.action === 'sync') {
@@ -546,6 +603,7 @@ export const App: React.FC<AppProps> = ({
 
   const handleSettingsControl = useCallback(
     async (params: UiSettingsControlInput): Promise<void> => {
+      const selectedRequest = detailRequest.current;
       const bridge = bridgeRef.current;
       if (!bridge) return;
       setSettingsBusy(true);
@@ -570,7 +628,7 @@ export const App: React.FC<AppProps> = ({
             conversationId: detail.selectedConversationId ?? undefined,
             projectId: detail.project?.id ?? detail.ticket?.projectId,
           });
-          setDetail(refreshedDetail);
+          if (selectedRequest === detailRequest.current) setDetail(refreshedDetail);
         }
         await refreshLiveState();
         if (params.action === 'grant_memory_consent') {
@@ -677,6 +735,7 @@ export const App: React.FC<AppProps> = ({
       projectId: string,
       attachments?: readonly MessageAttachmentInput[],
     ): Promise<void> => {
+      const selectedRequest = detailRequest.current;
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const res = await bridge.sendSuperAgentMessage({
@@ -694,7 +753,7 @@ export const App: React.FC<AppProps> = ({
           conversationId,
           projectId,
         });
-        setDetail(refreshedDetail);
+        if (selectedRequest === detailRequest.current) setDetail(refreshedDetail);
       }
       await refreshLiveState();
       const attText = res.attachmentCount ? `（附带 ${res.attachmentCount} 个图片/附件）` : '';
@@ -800,9 +859,7 @@ export const App: React.FC<AppProps> = ({
       const convId =
         selectedId ??
         card.ticketConversations?.find((item) => item.ticketId === card.activeTicket?.id)?.conversationId ??
-        card.activeConversations[0]?.conversationId ??
-        card.recentConversations[0]?.conversationId ??
-        card.turnDigest?.conversationId;
+        (!card.activeTicket ? currentConversationId(card) : undefined);
       const superModel = liveState?.settings?.models.superagent ?? 'pro';
       const targetMainConvId =
         liveState?.settings?.masterConversationId?.trim() ||
@@ -893,6 +950,7 @@ export const App: React.FC<AppProps> = ({
 
     for (const card of all) {
       const needsMedia = liveState?.mediaPending?.some((m) => m.projectId === card.project.id);
+      const hasText = liveState?.textInbox?.latest.some(m => m.projectId === card.project.id);
       if (filter === 'needs_action') {
         if (card.attentionAssessment.highlighted || needsMedia) active.push(card);
       } else if (filter === 'blocked') {
@@ -903,7 +961,7 @@ export const App: React.FC<AppProps> = ({
         if (card.summaryPacket.ready && card.status !== 'idle') active.push(card);
       } else if (filter === 'working') {
         if (card.status === 'working') active.push(card);
-      } else if (card.status === 'idle' && !card.attentionAssessment.highlighted && !needsMedia) {
+      } else if (card.status === 'idle' && !card.attentionAssessment.highlighted && !needsMedia && !hasText) {
         idle.push(card);
       } else {
         active.push(card);
@@ -1019,40 +1077,10 @@ export const App: React.FC<AppProps> = ({
       setActiveThread(null);
       setActiveThreadId(cid);
       activeThreadIdRef.current = cid;
+      detailRequest.current++;
       setDetail(null);
       setSelectedCardKey(null);
       void loadConversationThread(cid, false);
-      window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
-    },
-    [loadConversationThread, resolveMasterConvId],
-  );
-
-  const handleFollowUpInMaster = useCallback(
-    (payload: DrawerFollowUpInput) => {
-      const tag: MasterContextTag = {
-        id: `${payload.projectId}:${payload.conversationId ?? payload.ticketId ?? Date.now()}`,
-        label: `${payload.projectName} › ${payload.title}`,
-        contextText: `[跟进上下文：项目=${payload.projectName} (${payload.projectId})${
-          payload.ticketId ? ` · 工单=${payload.ticketId}` : ''
-        }${payload.conversationId ? ` · 会话=${payload.conversationId}` : ''}]`,
-      };
-      if (directChatTargetRef.current) {
-        const restoreId = masterThreadBackupRef.current ?? resolveMasterConvId();
-        setDirectChatTarget(null);
-        directChatTargetRef.current = null;
-        activeThreadReqRef.current += 1;
-        setActiveThread(null);
-        setActiveThreadId(restoreId);
-        activeThreadIdRef.current = restoreId;
-        if (restoreId) {
-          void loadConversationThread(restoreId, false);
-        }
-      }
-      setMasterContextTag(tag);
-      setComposerMode('chat');
-      setComposerTargetId('__superagent__');
-      setDetail(null);
-      setSelectedCardKey(null);
       window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
     },
     [loadConversationThread, resolveMasterConvId],
@@ -1150,6 +1178,27 @@ export const App: React.FC<AppProps> = ({
     void sendReturnSyncSummary(payload);
   }, [loadConversationThread, resolveMasterConvId, sendReturnSyncSummary]);
 
+  const handleFollowUpInMaster = useCallback(
+    (payload: DrawerFollowUpInput) => {
+      const tag: MasterContextTag = {
+        id: `${payload.projectId}:${payload.conversationId ?? payload.ticketId ?? Date.now()}`,
+        label: `${payload.projectName} › ${payload.title}`,
+        contextText: `[跟进上下文：项目=${payload.projectName} (${payload.projectId})${
+          payload.ticketId ? ` · 工单=${payload.ticketId}` : ''
+        }${payload.conversationId ? ` · 会话=${payload.conversationId}` : ''}]`,
+      };
+      if (directChatTargetRef.current) handleReturnToMaster();
+      setMasterContextTag(tag);
+      setComposerMode('chat');
+      setComposerTargetId('__superagent__');
+      detailRequest.current++;
+      setDetail(null);
+      setSelectedCardKey(null);
+      window.setTimeout(() => composerInputRef.current?.focus?.(), 20);
+    },
+    [handleReturnToMaster],
+  );
+
   const handleRetryReturnSync = useCallback(() => {
     if (!lastReturnSyncRef.current) return;
     void sendReturnSyncSummary(lastReturnSyncRef.current);
@@ -1181,11 +1230,10 @@ export const App: React.FC<AppProps> = ({
         conversationId: dl.targetConversationId ?? null,
       });
       window.setTimeout(() => {
-        const workerSelector = dl.targetConversationId
-          ? `[data-worker-conv-id="${dl.targetConversationId}"]`
-          : null;
-        const workerEl = workerSelector ? treeRef.current?.querySelector(workerSelector) : null;
-        const projEl = treeRef.current?.querySelector(`[data-node-id="proj-${dl.projectId}"]`);
+        const workerEl = Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-worker-conv-id]') ?? [])
+          .find(node => !!dl.targetConversationId && node.dataset.workerConvId === dl.targetConversationId);
+        const projEl = Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-node-id]') ?? [])
+          .find(node => node.dataset.nodeId === 'proj-' + dl.projectId);
         (workerEl ?? projEl)?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
       }, 30);
     },
@@ -1203,7 +1251,8 @@ export const App: React.FC<AppProps> = ({
       setSelectedCardKey(projectId);
       setLocatedTarget({ projectId, conversationId: null });
       window.setTimeout(() => {
-        const el = treeRef.current?.querySelector(`[data-node-id="proj-${projectId}"]`);
+        const el = Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-node-id]') ?? [])
+          .find(node => node.dataset.nodeId === 'proj-' + projectId);
         el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
       }, 30);
     },
@@ -1298,6 +1347,7 @@ export const App: React.FC<AppProps> = ({
       if (ev.eventType === 'chat' || ev.eventType === 'dispatch') {
         nextFlows.push({
           id: ev.id,
+          projectId: pid,
           fromId: 'hub',
           toId: targetNode,
           color: 'var(--c-blue)',
@@ -1307,6 +1357,7 @@ export const App: React.FC<AppProps> = ({
       } else if (ev.eventType === 'report') {
         nextFlows.push({
           id: ev.id,
+          projectId: pid,
           fromId: targetNode,
           toId: 'hub',
           color: 'var(--c-teal)',
@@ -1317,6 +1368,7 @@ export const App: React.FC<AppProps> = ({
         const isRevise = ev.payload.recommendation === 'revise';
         nextFlows.push({
           id: ev.id,
+          projectId: pid,
           fromId: 'audit-head',
           toId: targetNode,
           color: 'var(--c-audit)',
@@ -1326,6 +1378,7 @@ export const App: React.FC<AppProps> = ({
       } else if (ev.eventType === 'attention') {
         nextFlows.push({
           id: ev.id,
+          projectId: pid,
           fromId: targetNode,
           toId: 'hub',
           color: 'var(--c-amber)',
@@ -1367,6 +1420,7 @@ export const App: React.FC<AppProps> = ({
         const matched = targetConv ? workers.find((w) => w.conversationId === targetConv) : undefined;
         edges.push({
           fromId: 'audit-head',
+          projectId: card.project.id,
           toId: matched ? `worker-${card.project.id}-${matched.key}` : projId,
           color: 'var(--c-audit)',
           active: Boolean(card.deepAuditRunning || card.reviseStatus?.status === 'sent'),
@@ -1378,6 +1432,7 @@ export const App: React.FC<AppProps> = ({
 
     for (const flow of activeEventFlows) {
       edges.push({
+        projectId: flow.projectId,
         fromId: flow.fromId,
         toId: flow.toId,
         color: flow.color,
@@ -1505,10 +1560,11 @@ export const App: React.FC<AppProps> = ({
         ))}
       </nav>
       <div className="tree-controls">
-        <button type="button" className={mediaCount ? 'btn topbar-alert-pill' : 'btn'}
-          onClick={() => setMediaProject('')}>
-          {mediaCount ? `成果待审 · ${mediaCount}` : '成果库'}
+        <button type="button" className="btn" onClick={() => setResultView({item:null})}>
+          成果中心{inbox?.unread ? ' · ' + inbox.unread : ''}
         </button>
+        {mediaCount > 0 && <button type="button" className="btn topbar-alert-pill"
+            onClick={() => setMediaProject('')}>成果待审 · {mediaCount}</button>}
         <button
           type="button"
           className="btn"
@@ -1684,7 +1740,7 @@ export const App: React.FC<AppProps> = ({
                   }`
                 : '连接中...'}
             </small>
-            {liveState?.bridgeStatus &&
+            {surface !== 'inline' && liveState?.bridgeStatus &&
               (liveState.bridgeStatus.pendingCount > 0 || liveState.bridgeStatus.circuitOpen) && (
                 <button
                   type="button"
@@ -1698,7 +1754,7 @@ export const App: React.FC<AppProps> = ({
                     : `队列 ${liveState.bridgeStatus.pendingCount}`}
                 </button>
               )}
-            {settings?.memoryConsent === 'granted' && (
+            {surface !== 'inline' && settings?.memoryConsent === 'granted' && (
               <button
                 type="button"
                 className="hub-storage-pill"
@@ -1901,9 +1957,12 @@ export const App: React.FC<AppProps> = ({
           <ProjectCard
             key={card.project.id}
             card={card}
-            mediaNotice={<MediaNotice pending={pendingMedia.filter((p) => p.projectId === card.project.id)}
-              thumbnailCall={projectThumbnails ? mediaCall : undefined}
-              open={(id) => { setMediaSelection(id); setMediaProject(card.project.id); }} />}
+            mediaNotice={<>
+              <ResultNotice item={inbox?.latest.find(item=>item.projectId===card.project.id)}
+                open={()=>setResultView({item:inbox?.latest.find(item=>item.projectId===card.project.id) ?? null})}/>
+              <MediaNotice pending={pendingMedia.filter((p) => p.projectId === card.project.id)}
+              thumbnailCall={projectThumbnails && !isHidden ? mediaCall : undefined}
+              open={(id) => { setMediaSelection(id); setMediaProject(card.project.id); }} /></>}
             surface={surface}
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
@@ -1943,7 +2002,8 @@ export const App: React.FC<AppProps> = ({
         liveState?.availableModels,
       )}
       controlBusy={controlBusyCount > 0}
-      onSelect={(c) => void handleSelectCard(c)}
+      expanded={surface === 'aux_pane'}
+      onSelect={(c, convId) => void handleSelectCard(c, convId)}
       onControl={(action, c, note) => void handleControl(action, c, note)}
       onSendMessage={(t) => void handleSendMessage(t)}
       onDeepAudit={(c, convId) => void handleDeepAudit(c, convId)}
@@ -1956,8 +2016,8 @@ export const App: React.FC<AppProps> = ({
       <main className={rootClass}>
         {renderHubNode()}
         <MediaNotice pending={pendingMedia} open={() => setMediaProject('')} />
-        {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject}
-          close={() => setMediaProject(null)} refresh={refreshLiveState} />}
+        {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject} ticketId={mediaTicket}
+          close={() => { setMediaTicket(undefined); setMediaProject(null); }} refresh={refreshLiveState} />}
         <div className="project-branches-grid" style={{ marginTop: 12 }}>
           {topInline.length === 0 ? (
             <div className="card-meta">当前所有项目均处于平稳空闲状态。</div>
@@ -1988,10 +2048,21 @@ export const App: React.FC<AppProps> = ({
     <div className={rootClass}>
       {surface === 'global' && <Atmosphere />}
       {renderHeader()}
+      {resultView && <ResultCenter initial={resultView.item} call={resultCall}
+        openFile={async path=>bridgeRef.current?.openWorkspaceFolder(path) ?? false}
+        preferred={liveState?.settings?.summaryModel || 'flash'} models={liveState?.availableModels ?? []}
+        refresh={refreshLiveState} close={()=>setResultView(null)}
+        media={projectId=>{setResultView(null);setMediaProject(projectId);}}
+        save={async(item,content)=>{
+          const bridge = bridgeRef.current;
+          if (!bridge) throw new Error('主控未连接');
+          await bridge.controlMemory({action:'save',projectId:item.projectId,kind:'user_note',title:item.title,content});
+          await refreshLiveState();
+        }}/>}
       {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject}
         initialThumbnails={projectThumbnails} onThumbnailsChange={setProjectThumbnails}
-        initialId={mediaSelection}
-        close={() => { setMediaSelection(undefined); setMediaProject(null); }} refresh={refreshLiveState} />}
+        initialId={mediaSelection} ticketId={mediaTicket}
+        close={() => { setMediaSelection(undefined); setMediaTicket(undefined); setMediaProject(null); }} refresh={refreshLiveState} />}
 
       {errorMsg && (
         <div className="risk-box" role="alert" style={{ margin: '8px 18px 0' }}>
@@ -2028,7 +2099,10 @@ export const App: React.FC<AppProps> = ({
           <section className="deck-left-col" aria-label="SuperAgent 对话工作台">
             {renderNoticeAndConsent()}
             <SuperAgentChatPane
-              mediaNotice={<MediaNotice pending={pendingMedia} projectName={mediaLabel} open={() => setMediaProject('')} />}
+              mediaNotice={<>
+                <ResultNotice item={inbox?.latest[0]} count={inbox?.unread} open={()=>setResultView({item:inbox?.latest[0] ?? null})}/>
+                <MediaNotice pending={pendingMedia} projectName={mediaLabel} open={() => setMediaProject('')} />
+              </>}
               onOpenMedia={async (conversationId, messageId, index, name) => {
                 try {
                   await mediaCall({ action: 'openChat', conversationId, messageId, index, name });
@@ -2086,7 +2160,6 @@ export const App: React.FC<AppProps> = ({
               <TreeConnectors
                 containerRef={treeRef}
                 edges={treeEdges}
-                pulseNonce={pulseNonce}
                 paused={isHidden || isPaused}
               />
               {renderHubNode()}
@@ -2198,7 +2271,9 @@ export const App: React.FC<AppProps> = ({
             setSelectedCardKey(null);
           }}
           onControl={(action, note) => void handleControl(action, null, note, {
-            conversationId: detail?.selectedConversationId ?? undefined,
+            ticketId: detail?.ticket?.id,
+            conversationId: action === 'ack' || action === 'reaudit' || action === 'deep_audit'
+              ? detail?.selectedConversationId ?? undefined : undefined,
           })}
           onMemoryControl={handleMemoryControl}
           onQuickReply={handleQuickReply}

@@ -1,0 +1,239 @@
+import React, { useEffect, useRef, useState } from 'react';
+import type { ModelOption, ResultRequest, ResultResponse, ResultSummary, TextResult } from '../../core/types.js';
+import './results.css';
+
+type Call = (args: ResultRequest) => Promise<ResultResponse>;
+const date = (s: string) => new Date(s).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+export function ResultNotice({ item, count, open }: { item?: TextResult; count?: number; open: () => void }) {
+  if (!item) return null;
+  return <button className="text-notice" type="button" onClick={open}>
+    <small><b>● {count ? '文字未读 · ' + count + '  /  ' : ''}{item.projectName}</b><span>{date(item.finishedAt)} ›</span></small>
+    <strong>{item.title}</strong><span>{item.excerpt}</span>
+  </button>;
+}
+
+// 只渲染受支持的 Markdown 节点，禁止报告中的 HTML 或远程媒体自动加载。
+function inline(s: string) {
+  return s.split(/(\*\*[^*\n]+\*\*|\x60[^\x60\n]+\x60)/g).map((part, i) =>
+    part.startsWith('**') && part.endsWith('**') ? <strong key={i}>{part.slice(2,-2)}</strong>
+    : part.startsWith('\x60') && part.endsWith('\x60') ? <code key={i}>{part.slice(1,-1)}</code> : part);
+}
+
+function CodeBlock({ code }: { code: string }) {
+  const [label, setLabel] = useState('复制代码');
+  return <pre><button onClick={async()=>{
+    try { await navigator.clipboard.writeText(code); setLabel('已复制'); }
+    catch { setLabel('请手动复制'); }
+  }}>{label}</button>{code}</pre>;
+}
+
+function Report({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/);
+  const out: React.ReactNode[] = [];
+  const cells = (s: string) => s.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
+  for (let i=0; i<lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) continue;
+    if (/^\s*\x60{3}/.test(line)) {
+      const code: string[] = [];
+      while (++i < lines.length && !/^\s*\x60{3}/.test(lines[i]!)) code.push(lines[i]!);
+      out.push(<CodeBlock key={i} code={code.join('\n')} />);
+    } else if (line.includes('|') && /^\s*\|?\s*:?-{3,}/.test(lines[i+1] ?? '') && lines[i+1]?.includes('|')) {
+      const rows = [cells(line)];
+      i++;
+      while (lines[i+1]?.includes('|')) rows.push(cells(lines[++i]!));
+      out.push(<div key={i} className="result-table"><table><tbody>{rows.map((row,r)=>
+        <tr key={r}>{row.map((value,k)=> r ? <td key={k}>{inline(value)}</td> : <th key={k}>{inline(value)}</th>)}</tr>
+      )}</tbody></table></div>);
+    } else if (/^#{1,6}\s/.test(line)) out.push(<h3 key={i}>{inline(line.replace(/^#+\s*/,''))}</h3>);
+    else if (/^\s*[-*+]\s/.test(line)) out.push(<div className="result-bullet" key={i}>{inline(line.replace(/^\s*[-*+]\s/,''))}</div>);
+    else if (!/^---+$/.test(line)) out.push(<p key={i}>{inline(line)}</p>);
+  }
+  return <article>{out}</article>;
+}
+
+// 只显示本地盘符文档和媒体入口。链接由用户显式点击后交给宿主文件视图。
+function localFiles(body: string) {
+  const files = new Set<string>();
+  for (const match of body.matchAll(/(?:file:\/\/\/|^|[\s(`<])([a-z](?::|%3a)[\\/][^<>|"\r\n`*?]{1,512}?\.(?:md|txt|csv|json|log|pdf|png|jpe?g|webp|gif|mp4|webm|mov))(?=$|[\s)>`，。；])/gim)) {
+    try {
+      const path = decodeURIComponent(match[1]!).replaceAll('/', '\\');
+      if (/^[a-z]:\\/i.test(path) && !/[:\x00-\x1f<>|"*?]/.test(path.slice(2)) && !path.split('\\').includes('..')) files.add(path);
+    } catch { /* 忽略无法解码的文件引用 */ }
+    if (files.size >= 24) break;
+  }
+  return [...files];
+}
+
+function Reader({ item, call, models, preferred, refresh, save, media, openFile }: {
+  item: TextResult; call: Call; models: readonly ModelOption[]; preferred: string;
+  refresh: () => Promise<void>; save: (item: TextResult, text: string) => Promise<void>; media: () => void;
+  openFile: (file: string) => Promise<boolean>;
+}) {
+  const [body, setBody] = useState('');
+  const [summaries, setSummaries] = useState<ResultSummary[]>([]);
+  const [tab, setTab] = useState('原文');
+  const [model, setModel] = useState(preferred);
+  const [question, setQuestion] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [read, setRead] = useState(!!item.readAt);
+  const [memory, setMemory] = useState<string | null>(null);
+  const running = summaries.some(s=>s.status === 'running');
+  const picked = summaries.find(s=>s.model === model);
+  const content = useRef<HTMLDivElement>(null);
+  const files = React.useMemo(() => localFiles(body), [body]);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      let text = '';
+      while (active) {
+        const part = await call({ action: 'read', id: item.id, offset: text.length });
+        if (!active) return;
+        if (!part.body && part.more) throw new Error('原文读取中断，请重新选择');
+        text += part.body ?? '';
+        if (!part.more) {
+          setBody(text);
+          setSummaries(part.summaries ?? []);
+          break;
+        }
+      }
+    })().catch(e=>{ if (active) setError(message(e)); });
+    return () => { active = false; };
+  }, [item.id, call]);
+  useEffect(() => {
+    if (!running) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void call({action:'read', id:item.id, offset:body.length})
+        .then(r=>{ if(active) setSummaries(r.summaries ?? []); })
+        .catch(e=>{ if(active) setError(message(e)); });
+    }, 4000);
+    return () => { active=false; window.clearInterval(timer); };
+  }, [running, item.id, call, body.length]);
+  useEffect(() => { if (content.current) content.current.scrollTop = 0; }, [tab]);
+
+  async function run(fn: () => Promise<string>) {
+    if (busy) return;
+    setBusy(true); setError(''); setNote('');
+    try { setNote(await fn()); } catch (e) { setError(message(e)); } finally { setBusy(false); }
+  }
+
+  return <section className="result-reader">
+    <header><small>{item.projectName}　/　会话 {item.conversationId.slice(0,8)} · 第 {item.step} 步 · {date(item.finishedAt)} · {item.chars} 字符</small>
+      <h2>{item.title}</h2>
+      <div className="review-row">{['原文','结论摘录','模型对比'].map(t =>
+        <button key={t} aria-pressed={t===tab} onClick={()=>setTab(t)}>{t}</button>)}
+        <button onClick={media}>项目图片与视频</button>
+      </div>
+    </header>
+    <div ref={content} className="result-content">
+      {!body && !error && <p>正在读取原文…</p>}
+      {body && tab === '原文' && <>
+        {files.length > 0 && <div className="review-row">{files.map(file=>
+          <button key={file} title={file} disabled={busy} onClick={()=>void run(async()=>{
+            if (!await openFile(file)) throw new Error('宿主未能打开该文件，请检查原文中的路径。');
+            return '已请求宿主打开文件';
+          })}>{file.split('\\').pop()} ↗</button>)}</div>}
+        <Report text={body}/>
+      </>}
+      {tab === '结论摘录' && <><small>本地摘录 · 未调用模型</small><p>{item.excerpt}</p></>}
+      {tab === '模型对比' && <>
+        <div className="review-row">
+          <select aria-label="本次总结模型" value={model} onChange={e=>setModel(e.target.value)} disabled={busy}>
+            {!models.some(o=>o.id===preferred) && <option value={preferred}>{preferred}</option>}
+            {models.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
+          <button className="media-approve" disabled={busy || !body || (!!picked && picked.status!=='failed')} onClick={()=>void run(async()=>{
+            await call({action:'summarize',id:item.id,model});
+            const r=await call({action:'read',id:item.id,offset:body.length});
+            setSummaries(r.summaries ?? []);
+            return '已提交给 ' + model;
+          })}>{picked?.status === 'ready' ? '已有结果' : picked?.status === 'running' ? '总结中…' : picked ? '重试总结' : '生成总结'}</button>
+        </div>
+        <p><small>手动生成会将本轮问题和原文发送给所选模型，消耗 Token。这里切换模型不影响自动总结设置。</small></p>
+        <div className="summary-columns">
+          <section><strong>原文</strong><Report text={body}/></section>
+          {summaries.map(s=><section key={s.model}><strong>{s.model}</strong> <small>{date(s.createdAt)}</small>
+            {s.status==='ready' ? <Report text={s.text}/> : <p>{s.status==='running' ? '总结中…' : s.text}</p>}</section>)}
+        </div>
+      </>}
+    </div>
+    <footer>
+      {error && <p role="alert">{error}</p>}{note && <p role="status">{note}</p>}
+      <div className="review-row">
+        <button disabled={!body || busy} onClick={()=>void run(async()=>{ await navigator.clipboard.writeText(body); return '已复制原文'; })}>复制全文</button>
+        <button disabled={busy} onClick={()=>{
+          const selection = window.getSelection();
+          const pickedText = content.current?.contains(selection?.anchorNode ?? null) ? selection?.toString().trim() : '';
+          setMemory(memory !== null ? null : pickedText?.slice(0,2000) || item.excerpt);
+        }}>{memory !== null ? '取消保存' : '存为项目记忆'}</button>
+        <button disabled={busy} onClick={()=>void run(async()=>{
+          await call({action:'mark',id:item.id,unread:read});
+          setRead(!read); await refresh(); return read?'已标为未读':'已阅，不影响工单状态';
+        })}>{read?'标为未读':'标为已阅'}</button>
+      </div>
+      {memory !== null && <div className="review-row"><textarea aria-label="记忆内容" maxLength={2000} value={memory} onChange={e=>setMemory(e.target.value)} />
+        <button disabled={busy || !memory.trim()} onClick={()=>void run(async()=>{await save(item,memory.trim());setMemory(null);return '已保存项目记忆';})}>确认保存</button></div>}
+      <div className="review-row"><textarea aria-label="追问原会话" placeholder={'追问 ' + item.projectName + ' 的原会话…'} rows={2}
+        value={question} disabled={busy} maxLength={8000} onChange={e=>setQuestion(e.target.value)}/>
+        <button className="media-approve" disabled={!question.trim() || busy} onClick={()=>void run(async()=>{
+          const r=await call({action:'follow',id:item.id,message:question.trim()});
+          setQuestion(''); return r.notice || '已发送';
+        })}>发送追问</button></div>
+    </footer>
+  </section>;
+}
+
+type ReaderProps = React.ComponentProps<typeof Reader>;
+export function ResultCenter({ call, models, preferred, save, initial, close, media, refresh, openFile }: Omit<ReaderProps,'item'|'media'> & {
+  initial: TextResult | null; close: () => void; media: (projectId:string) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const seq = useRef(0);
+  const [items,setItems]=useState<TextResult[]>([]);
+  const [more,setMore]=useState(false);
+  const [selected,setSelected]=useState(initial);
+  const [unread,setUnread]=useState(false);
+  const [project,setProject]=useState(initial?.projectId ?? '');
+  const [error,setError]=useState('');
+  async function list(only:boolean, append=false, keep=selected, projectId=project) {
+    const request=++seq.current;
+    try {
+      const r=await call({action:'list',unread:only,projectId:projectId || undefined,offset:append?items.length:0});
+      if(request!==seq.current)return;
+      const next=[...(append?items:[]),...(r.items??[])];
+      setItems(next); setMore(!!r.more);setUnread(only);setProject(projectId);setError('');
+      setSelected(next.find(m=>m.id===keep?.id) ?? (keep && !only ? keep : next[0]??null));
+    } catch(e){ if(request===seq.current)setError(message(e)); }
+  }
+  useEffect(()=>{
+    const el=ref.current!;el.showModal();void list(false);
+    return ()=>{seq.current++;el.close();};
+  },[]);
+  return <dialog ref={ref} className="media-dialog text-center" aria-label="成果中心" onCancel={close}>
+    <div className="review-row"><h2>成果中心</h2>
+      {initial && <button aria-pressed={!!project} onClick={()=>void list(false,false,initial,initial.projectId)}>{initial.projectName}</button>}
+      <button aria-pressed={!unread && !project} onClick={()=>void list(false,false,selected,'')}>全部文字</button>
+      <button aria-pressed={unread} onClick={()=>void list(true,false,selected,'')}>未读</button>
+      <button onClick={()=>media('')}>图片与视频</button>
+      <button onClick={()=>void list(unread)}>刷新</button>
+      <button className="media-close" onClick={close}>关闭 ×</button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    <div className="result-layout">
+      <nav aria-label="文字成果列表">{items.map(item=><button key={item.id} aria-pressed={selected?.id===item.id} onClick={()=>setSelected(item)}>
+        <small>{!item.readAt && '● '}{item.projectName} · {date(item.finishedAt)}</small>
+        <strong>{item.title}</strong><span>{item.excerpt}</span>
+      </button>)}
+      {more && <button onClick={()=>void list(unread,true)}>加载更多</button>}
+      {!items.length && !error && <p>{unread?'没有未读成果':'暂无文字成果'}</p>}</nav>
+      {selected && <Reader key={selected.id} item={selected} call={call} models={models} preferred={preferred} save={save} openFile={openFile}
+        media={()=>media(selected.projectId)} refresh={async()=>{await refresh();await list(unread);}} />}
+    </div>
+  </dialog>;
+}

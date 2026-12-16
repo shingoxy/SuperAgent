@@ -108,7 +108,7 @@ function readThreadCached(
       inferredRole: null,
     };
   }
-  const projSig = knownProjects.map((p) => p.id).join(',');
+  const projSig = JSON.stringify(knownProjects);
   const cached = threadParseCache.get(txPath);
   if (
     cached &&
@@ -658,8 +658,8 @@ export function buildLiveState(
     }
 
     let status = computeProjectStatus(projTickets, projActive, snapshots);
+    // 已关闭工单只保留在历史列表，不能成为普通会话的默认操作目标。
     const openTicket = projTickets.find((t) => isOpenStage(t.stage)) ?? null;
-    const activeTicket = openTicket ?? projTickets[0] ?? null;
 
     let pendingAttention: AttentionRecord | null = null;
     for (const t of projTickets) {
@@ -689,8 +689,8 @@ export function buildLiveState(
       ? Number(store.getMetaValue(`ack_conv:${targetDigestConv.conversationId}`) ?? 0) || 0
       : 0;
 
-    const reports = activeTicket
-      ? store.listReportsByTicket(activeTicket.id, 30)
+    const reports = openTicket
+      ? store.listReportsByTicket(openTicket.id, 30)
       : targetDigestConv
         ? store.listReportsByConversation(targetDigestConv.conversationId, 10)
         : [];
@@ -709,7 +709,7 @@ export function buildLiveState(
     const targetLastUserMs = targetDigestConv?.lastUserInputMs ?? 0;
 
     if (
-      (!activeTicket || !isOpenStage(activeTicket.stage)) &&
+      !openTicket &&
       isTargetRunning &&
       latestAudit &&
       (!targetLastUserMs || (Date.parse(latestAudit.auditedAt) || 0) < targetLastUserMs)
@@ -717,16 +717,16 @@ export function buildLiveState(
       latestAudit = null;
     }
 
-    if (activeTicket && shouldAutoAuditReadyTicket(activeTicket, latestReport, latestAudit)) {
+    if (openTicket && shouldAutoAuditReadyTicket(openTicket, latestReport, latestAudit)) {
       latestAudit = runAutoEvidenceAudit(store, paths, {
-        ticketId: activeTicket.id,
-        projectId: activeTicket.projectId,
+        ticketId: openTicket.id,
+        projectId: openTicket.projectId,
         conversationId: latestReport!.conversationId,
         trigger: latestReport!.source === 'stop_hook' ? 'stop_hook_ready' : 'worker_ready',
         pendingExternal: latestReport!.pendingExternal,
       }).audit;
     } else if (
-      (!activeTicket || !isOpenStage(activeTicket.stage)) &&
+      !openTicket &&
       !project.isSystem &&
       !project.isOutsideProject &&
       shouldAutoAuditFinishedConversation(targetDigestConv, latestAudit, ackMs, nowMs)
@@ -801,41 +801,36 @@ export function buildLiveState(
     }
 
     const lastWorkerReportAt = latestWorkerReport?.createdAt ?? null;
-    const heartbeatRefIso = lastWorkerReportAt ?? activeTicket?.createdAt ?? null;
+    const heartbeatRefIso = lastWorkerReportAt ?? openTicket?.createdAt ?? null;
     const heartbeatRefMs = heartbeatRefIso ? Date.parse(heartbeatRefIso) || 0 : 0;
     const secondsSinceWorkerReport =
       heartbeatRefMs > 0 ? Math.max(0, Math.floor((nowMs - heartbeatRefMs) / 1000)) : null;
     const heartbeatOverdue = Boolean(
-      activeTicket &&
-        activeTicket.stage === 'working/active' &&
+      openTicket &&
+        openTicket.stage === 'working/active' &&
         secondsSinceWorkerReport !== null &&
-        secondsSinceWorkerReport >= activeTicket.heartbeatIntervalSec,
+        secondsSinceWorkerReport >= openTicket.heartbeatIntervalSec,
     );
 
     const progressReport = reports.find((r) => typeof r.progressPct === 'number');
-    const progressPct =
-      typeof progressReport?.progressPct === 'number'
-        ? progressReport.progressPct
-        : activeTicket?.stage === 'completed'
-          ? 100
-          : null;
+    const progressPct = progressReport?.progressPct ?? null;
 
     const summaryPacket = evaluateSummaryPacket({
-      ticket: activeTicket,
+      ticket: openTicket,
       status,
       reports,
       liveSnapshot: primarySnapshot,
-      recentConversation: primaryConversation,
+      recentConversation: openTicket ? primaryConversation : targetDigestConv,
     });
     const pipelineSteps = computePipelineSteps({
       status,
       summaryPacket,
       latestAudit,
-      ticket: activeTicket,
+      ticket: openTicket,
     });
     const attentionAssessment = assessProjectForSuperAgent({
       status,
-      ticket: activeTicket,
+      ticket: openTicket,
       pendingAttention,
       summaryPacket,
       latestAudit,
@@ -855,15 +850,15 @@ export function buildLiveState(
 
     const reviseStatus = resolveReviseStatus({
       conversationId: primaryConversation?.conversationId ?? latestAudit?.conversationId ?? null,
-      ticketId: activeTicket?.id ?? null,
+      ticketId: openTicket?.id ?? null,
       latestAudit,
     });
 
     cards.push({
       project,
       status,
-      pinned: projTickets.some((t) => t.pinned),
-      activeTicket,
+      pinned: projTickets.some((t) => isOpenStage(t.stage) && t.pinned),
+      activeTicket: openTicket,
       ...(auditingProjectIds.has(project.id) ? { deepAuditRunning: true } : {}),
       ...(reviseStatus ? { reviseStatus } : {}),
       tickets: projTickets,
@@ -958,10 +953,13 @@ export function buildTicketDetail(
   // 单独查看未受管会话时，不能借用同一项目另一张工单的操作权限与证据。
   if (!ticket && query.projectId && !primaryConvId) {
     const projTickets = store.listTickets({ projectId: query.projectId });
-    ticket = projTickets.find((t) => isOpenStage(t.stage)) ?? projTickets[0] ?? null;
+    ticket = projTickets.find((t) => isOpenStage(t.stage)) ?? null;
   }
 
   const assignments: AssignmentRecord[] = ticket ? store.listAssignmentsByTicket(ticket.id) : [];
+  if (ticket && primaryConvId && !assignments.some(a => a.conversationId === primaryConvId)) {
+    throw new Error('工单与会话不匹配，请刷新后重试');
+  }
   if (!primaryConvId && assignments.length > 0) {
     primaryConvId = assignments[0]!.conversationId;
   }
@@ -975,7 +973,7 @@ export function buildTicketDetail(
       limit: 12,
     });
   }
-  if (!primaryConvId && conversations.length > 0) {
+  if (!ticket && !primaryConvId && conversations.length > 0) {
     primaryConvId = conversations[0]!.conversationId;
   }
 
@@ -1055,7 +1053,7 @@ export function buildTicketDetail(
     status: detailStatus,
     reports,
     liveSnapshot: liveSnapshots[0] ?? null,
-    recentConversation: convSummary ?? conversations[0] ?? null,
+    recentConversation: convSummary ?? (ticket ? null : conversations[0] ?? null),
   });
 
   const memoryProjectId = project?.id ?? ticket?.projectId ?? null;

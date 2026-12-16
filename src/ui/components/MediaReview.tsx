@@ -4,7 +4,7 @@ import './media.css';
 
 type Call = (input: MediaRequest) => Promise<MediaResponse>;
 type Pending = NonNullable<DeckLiveState['mediaPending']>;
-const labels = { pending: '待你审核', approved: '已通过', revise: '已退回', reference: '参考', candidate: '历史候选' };
+const labels = { pending: '待你审核', approved: '已通过', revise: '已退回', reference: '参考', candidate: '历史候选', dismissed: '已忽略' };
 const delivery = { pending: '排队中', sent: '已送达', failed: '失败，请到事件桥重试', skipped: '已取消', suppressed: '被策略拦截' };
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
@@ -195,8 +195,9 @@ function Preview({ item, call, video, peer, loaded }: {
   );
 }
 
-export function MediaReview({ call, projectId, close, refresh, initialThumbnails = true, onThumbnailsChange, initialId }: {
+export function MediaReview({ call, projectId, ticketId, close, refresh, initialThumbnails = true, onThumbnailsChange, initialId }: {
   initialId?: string;
+  ticketId?: string;
   call: Call; projectId: string; close: () => void; refresh: () => Promise<void>;
   initialThumbnails?: boolean; onThumbnailsChange?: (show: boolean) => void;
 }) {
@@ -209,8 +210,11 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
   const [selected, setSelected] = useState('');
   const [compare, setCompare] = useState('');
   const [ready, setReady] = useState('');
+  const [confirmId, setConfirmId] = useState('');
   const [preview, setPreview] = useState(false);
-  const [thumbnails, setThumbnails] = useState(() => initialThumbnails && !document.hidden);
+  const [showThumbnails, setShowThumbnails] = useState(initialThumbnails);
+  const [hidden, setHidden] = useState(() => document.hidden);
+  const thumbnails = showThumbnails && !hidden;
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [seconds, setSeconds] = useState<number>();
@@ -221,6 +225,7 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
   const seq = useRef(0);
 
   function choose(id: string) {
+    setConfirmId('');
     setPreview(false);
     setSelected(id);
     setReady('');
@@ -234,7 +239,9 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
     setBusy(true);
     setError('');
     try {
-      const result = await call({ action: 'list', pendingOnly: pending, projectId: projectId || undefined, offset: append ? items.length : 0 });
+      setConfirmId('');
+      const result = await call({ action: 'list', pendingOnly: pending, projectId: projectId || undefined,
+        ...(ticketId ? { ticketId } : {}), offset: append ? items.length : 0 });
       if (token !== seq.current) return;
       const next = [...(append ? items : []), ...(result.items ?? [])];
       setMore(Boolean(result.more));
@@ -256,8 +263,9 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
     el.showModal();
     void list(true, false, '', initialId);
     const hideMedia = () => {
+      setHidden(document.hidden);
       if (document.hidden) {
-        setThumbnails(false);
+        setConfirmId('');
         setPreview(false);
         setCompare('');
       }
@@ -268,6 +276,7 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
 
   async function act(input: MediaRequest) {
     if (busy) return;
+    setConfirmId('');
     setBusy(true);
     setNotice('');
     setError('');
@@ -292,14 +301,14 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
   return (
     <dialog className="media-dialog" ref={dialog} aria-label="成果审核" onCancel={close}>
       <div className="review-row">
-        <h2>成果审核</h2>
+        <h2>{ticketId ? '工单成果审核' : '成果审核'}</h2>
         <button disabled={busy} aria-pressed={pendingOnly} onClick={() => void list(true)}>待我审核</button>
-        <button disabled={busy} aria-pressed={!pendingOnly} onClick={() => void list(false, false, selected)}>{projectId ? '项目历史' : '全部成果'}</button>
+        <button disabled={busy} aria-pressed={!pendingOnly} onClick={() => void list(false, false, selected)}>{ticketId ? '工单历史' : projectId ? '项目历史' : '全部成果'}</button>
         {!projectId && <button disabled={busy} onClick={() => void act({ action: 'discover' })}>查找历史候选</button>}
         <button disabled={busy} onClick={() => void list(pendingOnly, false, selected)}>刷新</button>
         <button type="button" aria-pressed={thumbnails} onClick={() => {
-          onThumbnailsChange?.(!thumbnails);
-          setThumbnails(!thumbnails);
+          onThumbnailsChange?.(!showThumbnails);
+          setShowThumbnails(!showThumbnails);
         }}>
           {thumbnails ? '隐藏缩略图' : '显示缩略图'}
         </button>
@@ -307,6 +316,9 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
       </div>
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
+      {pendingOnly && items.length > 0 && (
+        <p>{ticketId ? '此工单' : '当前列表'}还有 {items.length}{more ? '+' : ''} 项待审。请逐项处理，关闭窗口后再到主控批准工单。</p>
+      )}
       <div className="review-layout">
         <div className="review-library">
           {items.map((m) => (
@@ -320,7 +332,11 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
           ))}
           {more && <button disabled={busy} onClick={() => void list(pendingOnly, true)}>加载更多</button>}
         </div>
-        {!current ? <p>{busy ? '读取中…' : '暂无成果。可从全部成果查看历史版本。'}</p> :
+        {!current ? <div>
+          <p>{busy ? '读取中…' : error ? '请刷新重试。' : items.length ? '请选择要审核的版本。'
+            : pendingOnly ? '当前列表已无待审成果。工单仍需单独确认。' : '暂无成果。'}</p>
+          {!busy && !error && pendingOnly && !items.length && <button type="button" onClick={close}>返回主控</button>}
+        </div> :
           <div className="review-detail">
             <div className="review-row">
               <strong>{current.projectName} / {current.ticketTitle}</strong>
@@ -334,7 +350,7 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
                   setPreview(false); setCompare(''); void act({ action: 'open', id: selected });
                 }}>用系统打开{current.mime.startsWith('video/') ? '视频' : '图片'} ↗</button>
                 <button type="button" aria-expanded={preview} onClick={() => {
-                  setCompare(''); setPreview(!preview);
+                  setConfirmId(''); setCompare(''); setPreview(!preview);
                 }}>{preview ? '隐藏预览' : '在 Deck 中预览'}</button>
               {preview && <select value={compare} aria-label="对比版本" onChange={(e) => { video.current?.pause(); setCompare(e.target.value); }}>
                 <option value="">选择对比版本</option>
@@ -371,9 +387,20 @@ export function MediaReview({ call, projectId, close, refresh, initialThumbnails
                 <button disabled={busy || !!current.precheck || ready !== selected}
                   onClick={() => void act({ action: 'precheck', id: selected })}>请求原会话视觉预审</button>
                 <button disabled={busy || !note.trim()} onClick={() => void act({ action: 'revise', id: selected, seconds, note })}>退回修改</button>
-                <button className="media-approve" disabled={busy || ready !== selected}
-                  onClick={() => void act({ action: 'approve', id: selected, seconds, note })}>通过此版本</button>
+                {confirmId !== selected && <button type="button" className="media-approve" disabled={busy}
+                  onClick={() => {
+                    if (ready !== selected) setConfirmId(selected);
+                    else void act({ action: 'approve', id: selected, seconds, note });
+                  }}>通过此版本</button>}
               </div>
+              {confirmId === selected && <div className="review-confirm" role="group" aria-label="确认通过此版本">
+                <p>已查看「{current.title} · V{current.version}」的原件？确认后仅通过这一项，并通知原会话。</p>
+                <div className="review-row">
+                  <button type="button" disabled={busy} onClick={() => setConfirmId('')}>取消</button>
+                  <button type="button" disabled={busy} className="media-approve"
+                    onClick={() => void act({ action: 'approve', id: selected, seconds, note })}>我已查看，确认通过</button>
+                </div>
+              </div>}
             </>}
             {current.decidedAt && <p>{labels[current.state]} · {current.seconds != null && current.seconds.toFixed(2) + ' 秒 · '}
               {current.note} {current.delivery && ' · 意见' + delivery[current.delivery]}</p>}

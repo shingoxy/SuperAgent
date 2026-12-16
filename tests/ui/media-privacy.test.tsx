@@ -41,15 +41,41 @@ it('orders project covers across sessions, keeps chat text-only and waits for ex
     expect(call.mock.calls.map(([arg]) => arg.action)).toEqual(['list', 'thumbnail']);
     expect(el.querySelector('.media-notice img')).toBeNull();
     expect(el.querySelector('.review-thumb img')).not.toBeNull();
+    await click('通过此版本');
+    expect(el.textContent).toContain('我已查看，确认通过');
+    expect(call.mock.calls.map(([arg]) => arg.action)).toEqual(['list', 'thumbnail']);
+    await click('取消');
+    expect(el.textContent).not.toContain('我已查看，确认通过');
+    const visibility = async (hidden: boolean) => {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(hidden);
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    };
+    await visibility(true);
+    expect(el.querySelector('img,video')).toBeNull();
+    await visibility(false);
+    expect(el.querySelector('.review-thumb img')).not.toBeNull();
     await click('隐藏缩略图');
+    await visibility(true);
+    await visibility(false);
     expect(el.querySelector('img,video')).toBeNull();
     await click('用系统打开');
-    expect(call.mock.calls.map(([arg]) => arg.action)).toEqual(['list', 'thumbnail', 'open']);
+    expect(call.mock.calls.map(([arg]) => arg.action)).toEqual(['list', 'thumbnail', 'thumbnail', 'open']);
     expect(el.querySelector('img,video')).toBeNull();
     await click('在 Deck 中预览');
     expect(call).toHaveBeenCalledWith({action:'read', id:'a', offset:0});
     await click('隐藏预览');
     expect(el.querySelector('.review-screen')).toBeNull();
+    await act(async () => {
+      root.render(<MediaReview key="ticket" projectId="p" ticketId="t" call={call} close={() => {}} refresh={async () => {}} />);
+    });
+    expect(call).toHaveBeenCalledWith({action:'list', pendingOnly:true, projectId:'p', ticketId:'t', offset:0});
+    call.mockClear();
+    await click('通过此版本');
+    expect(call).not.toHaveBeenCalled();
+    await click('我已查看，确认通过');
+    expect(call.mock.calls.filter(([arg]) => arg.action === 'approve')).toHaveLength(1);
+    expect(call).toHaveBeenCalledWith(expect.objectContaining({action:'approve',id:'a'}));
+    expect(call.mock.calls.some(([arg]) => arg.action === 'read')).toBe(false);
     const open = vi.fn();
     call.mockClear();
     await act(async () => {
@@ -75,6 +101,7 @@ it('orders project covers across sessions, keeps chat text-only and waits for ex
       else Reflect.deleteProperty(original, key);
     }
     el.remove();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
 });

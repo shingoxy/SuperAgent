@@ -79,6 +79,7 @@ export function resolvePaths(overrides: PathOverrides = {}): ResolvedPaths {
 
 // 计算指定对话的 transcript.jsonl 路径
 export function getTranscriptPath(brainDir: string, conversationId: string): string {
+  if (!/^[\w-]+$/.test(conversationId)) throw new Error('无效的会话 ID');
   return path.join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 

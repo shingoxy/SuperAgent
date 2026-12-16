@@ -232,7 +232,7 @@ export function countActualCommanderWakeupsLastHour(
     .prepare(
       `SELECT COUNT(*) AS c FROM bridge_deliveries
        WHERE direction = 'to_commander'
-         AND status = 'sent'
+         AND trigger_type <> 'direct_chat_sync' AND status = 'sent'
          AND COALESCE(sent_at, created_at) >= ?
          AND (last_error IS NULL OR last_error NOT LIKE 'coalesced_with:%')`,
     )
@@ -252,7 +252,7 @@ export function buildBridgeStatusSummary(
 ): DeckBridgeStatus {
   const nowMs = runtime.nowMs ?? Date.now();
   const policy = loadWatcherPolicy(store);
-  const pendingCount = store.listBridgeDeliveries({ status: 'pending', limit: 200 }).length;
+  const pendingCount = store.countBridgeDeliveriesSince({ status: 'pending', sinceIso: '' });
   const failedList = store.listBridgeDeliveries({ status: 'failed', limit: 200 });
   const sentLastHour = countActualCommanderWakeupsLastHour(store, nowMs);
   return {
@@ -279,6 +279,34 @@ function nextBackoffIso(attemptCountAfterFail: number, nowMs: number): string {
   return new Date(nowMs + delayMs).toISOString();
 }
 
+// 重试时清空上次错误，重新给予完整等待窗口。兼容旧队列中未记录首次忙态时间的项。
+function busyExpired(item: BridgeDeliveryRecord, now: number): boolean {
+  if (!item.lastError?.startsWith('target_busy:')) return false;
+  const start = Number(item.lastError.split(':')[1]) || Date.parse(item.createdAt);
+  return now - start >= 86_400_000;
+}
+
+function busyReason(item: BridgeDeliveryRecord, now: number, state?: string | null): string {
+  const start = item.lastError?.startsWith('target_busy:') && Number(item.lastError.split(':')[1]);
+  return `target_busy:${start || now}:${state ?? 'RUNNING'}`;
+}
+
+// 即时投递和后台批处理共用同一原子抢占。崩溃后租约到期可重试。
+function claimDelivery(store: LedgerStore, item: BridgeDeliveryRecord): (() => void) | null {
+  const key = 'delivery_claim:' + item.id;
+  const now = Date.now();
+  const token = String(now + 120_000);
+  const result = store.raw.prepare(`INSERT INTO schema_meta(key,value)
+    SELECT ?,? FROM bridge_deliveries WHERE id=? AND status='pending'
+    AND attempt_count=? AND next_retry_at IS ?
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(value AS INTEGER)<=?`)
+    .run(key, token, item.id, item.attemptCount, item.nextRetryAt, now);
+  if (!result.changes) return null;
+  return () => {
+    if (store.raw.isOpen) store.raw.prepare('DELETE FROM schema_meta WHERE key=? AND value=?').run(key, token);
+  };
+}
+
 // 执行单条 Outbox 消息的即时投递尝试：忙态留队待补发、成功置 sent、失败按指数退避
 export async function attemptSingleBridgeDelivery(
   ctx: {
@@ -291,19 +319,38 @@ export async function attemptSingleBridgeDelivery(
   },
   delivery: BridgeDeliveryRecord,
 ): Promise<ImmediateBridgeDeliveryOutcome> {
+  const release = claimDelivery(ctx.store, delivery);
+  if (!release) return { delivery: ctx.store.getBridgeDelivery(delivery.id) ?? delivery, delivered: false, mode: 'skipped' };
+  try {
+    return await deliverClaimed(ctx, delivery);
+  } finally {
+    release();
+  }
+}
+
+async function deliverClaimed(
+  ctx: Parameters<typeof attemptSingleBridgeDelivery>[0],
+  delivery: BridgeDeliveryRecord,
+): Promise<ImmediateBridgeDeliveryOutcome> {
   const env = ctx.env ?? process.env;
   const fetchFn = ctx.fetchImpl ?? fetch;
   const nowMs = ctx.nowMs ?? Date.now();
   const nowStr = new Date(nowMs).toISOString();
 
-  // 队列等待期间会话可能被改绑，不能把旧版本意见发给新的工单。
-  if (delivery.triggerType === 'media_review' &&
-      ctx.store.getAssignmentByConversation(delivery.targetConversationId)?.ticketId !== delivery.sourceTicketId) {
+  // 无工单的直聊仅在目标仍未绑定时可投递。主控消息的来源工单不属于目标会话。
+  const stillBound = () => {
+    if (delivery.direction !== 'to_worker') return true;
+    const asg = ctx.store.getAssignmentByConversation(delivery.targetConversationId);
+    if (!asg) return delivery.sourceTicketId === null;
+    return asg.ticketId === delivery.sourceTicketId && ctx.store.getTicket(asg.ticketId)?.projectId === asg.projectId;
+  };
+  const skipRebound = (): ImmediateBridgeDeliveryOutcome => {
     const skipped = ctx.store.updateBridgeDeliveryStatus(delivery.id, {
-      status: 'skipped', lastError: '原会话已改绑，取消媒体审核投递',
+      status: 'skipped', nextRetryAt: null, lastError: '原会话绑定已变更，取消投递',
     }) ?? delivery;
     return { delivery: skipped, delivered: false, mode: 'skipped' };
-  }
+  };
+  if (!stillBound()) return skipRebound();
 
   // 严禁自唤醒：来源会话等于目标会话时直接跳过
   if (
@@ -319,18 +366,25 @@ export async function attemptSingleBridgeDelivery(
     return { delivery: skipped, delivered: false, mode: 'skipped' };
   }
 
+  if (busyExpired(delivery, nowMs)) {
+    const failed = ctx.store.updateBridgeDeliveryStatus(delivery.id, {
+      status: 'failed', nextRetryAt: null, lastError: '目标持续忙碌超过 24 小时，请确认后手动重试',
+    }) ?? delivery;
+    return { delivery: failed, delivered: false, mode: 'unavailable', error: failed.lastError ?? undefined };
+  }
   const busyInfo = await checkConversationBusy(
     ctx.paths,
     env,
     fetchFn,
     delivery.targetConversationId,
   );
+  if (!stillBound()) return skipRebound();
   if (busyInfo.busy) {
     const deferred =
       ctx.store.updateBridgeDeliveryStatus(delivery.id, {
         status: 'pending',
         nextRetryAt: new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString(),
-        lastError: `target_busy:${busyInfo.runState}`,
+        lastError: busyReason(delivery, nowMs, busyInfo.runState),
       }) ?? delivery;
     return {
       delivery: deferred,
@@ -343,6 +397,7 @@ export async function attemptSingleBridgeDelivery(
   }
 
   const masterId = resolveMasterConversationId(ctx.store, ctx.settings);
+  let bindingChanged = false;
   const sendRes = await sendSuperAgentMessage(
     ctx.store,
     ctx.paths,
@@ -356,8 +411,13 @@ export async function attemptSingleBridgeDelivery(
       defaultModels: ctx.settings.models,
       masterConversationId: masterId,
       skipFollowUpContext: true,
+      canSendFollowUp: () => {
+        bindingChanged = !stillBound();
+        return !bindingChanged;
+      },
     },
   );
+  if (bindingChanged) return skipRebound();
 
   if (sendRes.delivered) {
     const sent =
@@ -385,7 +445,7 @@ export async function attemptSingleBridgeDelivery(
       ctx.store.updateBridgeDeliveryStatus(delivery.id, {
         status: 'pending',
         nextRetryAt: new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString(),
-        lastError: sendRes.error ?? `target_busy:${sendRes.targetRunState ?? 'RUNNING'}`,
+        lastError: busyReason(delivery, nowMs, sendRes.targetRunState),
       }) ?? delivery;
     return {
       delivery: deferred,
@@ -476,13 +536,12 @@ export async function flushPendingBridgeDeliveries(
   const env = ctx.env ?? process.env;
   const fetchFn = ctx.fetchImpl ?? fetch;
 
-  const allPending = ctx.store
-    .listBridgeDeliveries({ status: 'pending', limit: 200 })
-    .slice()
-    .reverse();
+  const { deliveries: allPending, deferred } = ctx.store.listPendingBatch(
+    opts.ignoreSchedule ? null : new Date(nowMs).toISOString(),
+  );
 
   let sentCount = 0;
-  let deferredCount = 0;
+  let deferredCount = deferred;
   let suppressedCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
@@ -492,14 +551,7 @@ export async function flushPendingBridgeDeliveries(
   const dueCommanderByTarget = new Map<string, BridgeDeliveryRecord[]>();
 
   for (const item of allPending) {
-    if (!opts.ignoreSchedule && item.nextRetryAt) {
-      const retryMs = Date.parse(item.nextRetryAt) || 0;
-      if (retryMs > nowMs) {
-        deferredCount += 1;
-        continue;
-      }
-    }
-    if (item.direction === 'to_worker') {
+    if (item.direction === 'to_worker' || item.triggerType === 'direct_chat_sync') {
       dueWorker.push(item);
     } else if (item.direction === 'to_commander') {
       const list = dueCommanderByTarget.get(item.targetConversationId) ?? [];
@@ -515,6 +567,7 @@ export async function flushPendingBridgeDeliveries(
       item,
     );
     if (res.delivered) sentCount += 1;
+    else if (res.mode === 'skipped') skippedCount += 1;
     else if (res.delivery.status === 'failed') {
       failedCount += 1;
       lastError = res.error ?? res.delivery.lastError;
@@ -539,145 +592,160 @@ export async function flushPendingBridgeDeliveries(
   const masterId = resolveMasterConversationId(ctx.store, settings);
 
   for (const [targetId, rawBatch] of dueCommanderByTarget.entries()) {
-    const batch: BridgeDeliveryRecord[] = [];
-    for (const item of rawBatch) {
-      if (item.sourceConversationId && item.sourceConversationId === targetId) {
-        ctx.store.updateBridgeDeliveryStatus(item.id, {
-          status: 'skipped',
-          lastError: 'self_wake_blocked',
-        });
-        skippedCount += 1;
-        continue;
-      }
-      batch.push(item);
-    }
-    if (batch.length === 0) continue;
-
-    // 护栏：小时熔断上限
-    if (!opts.ignoreLimits) {
-      const sentLastHour = countActualCommanderWakeupsLastHour(ctx.store, nowMs);
-      if (sentLastHour >= policy.maxWakeupsPerHour) {
-        for (const item of batch) {
+    const releases: Array<() => void> = [];
+    try {
+      const batch: BridgeDeliveryRecord[] = [];
+      for (const item of rawBatch) {
+        const release = claimDelivery(ctx.store, item);
+        if (!release) continue;
+        releases.push(release);
+        if (busyExpired(item, nowMs)) {
           ctx.store.updateBridgeDeliveryStatus(item.id, {
-            status: 'suppressed',
-            lastError: 'circuit_breaker_hourly_limit',
+            status: 'failed', nextRetryAt: null, lastError: '目标持续忙碌超过 24 小时，请确认后手动重试',
           });
-          suppressedCount += 1;
+          failedCount++;
+          continue;
         }
-        appendBridgeLog(ctx.paths.dataDir, {
-          level: 'warn',
-          source: 'watcher',
-          event: 'commander_suppressed_circuit_breaker',
-          direction: 'to_commander',
-          status: 'suppressed',
-          detail: `count=${batch.length} limit=${policy.maxWakeupsPerHour}`,
-        });
-        lastError = `近 1 小时自动唤醒已达上限 (${policy.maxWakeupsPerHour})`;
-        continue;
+        if (item.sourceConversationId && item.sourceConversationId === targetId) {
+          ctx.store.updateBridgeDeliveryStatus(item.id, {
+            status: 'skipped',
+            lastError: 'self_wake_blocked',
+          });
+          skippedCount += 1;
+          continue;
+        }
+        batch.push(item);
+      }
+      if (batch.length === 0) continue;
+
+      // 护栏：小时熔断上限
+      if (!opts.ignoreLimits) {
+        const sentLastHour = countActualCommanderWakeupsLastHour(ctx.store, nowMs);
+        if (sentLastHour >= policy.maxWakeupsPerHour) {
+          for (const item of batch) {
+            ctx.store.updateBridgeDeliveryStatus(item.id, {
+              status: 'suppressed',
+              lastError: 'circuit_breaker_hourly_limit',
+            });
+            suppressedCount += 1;
+          }
+          appendBridgeLog(ctx.paths.dataDir, {
+            level: 'warn',
+            source: 'watcher',
+            event: 'commander_suppressed_circuit_breaker',
+            direction: 'to_commander',
+            status: 'suppressed',
+            detail: `count=${batch.length} limit=${policy.maxWakeupsPerHour}`,
+          });
+          lastError = `近 1 小时自动唤醒已达上限 (${policy.maxWakeupsPerHour})`;
+          continue;
+        }
+
+        // 护栏：同目标冷却间隔
+        if (policy.cooldownSec > 0) {
+          const latestSent = ctx.store.getLatestSentBridgeDelivery(targetId, 'to_commander');
+          const lastSentMs = latestSent?.sentAt ? Date.parse(latestSent.sentAt) || 0 : 0;
+          if (lastSentMs > 0 && nowMs - lastSentMs < policy.cooldownSec * 1000) {
+            deferredCount += batch.length;
+            continue;
+          }
+        }
       }
 
-      // 护栏：同目标冷却间隔
-      if (policy.cooldownSec > 0) {
-        const latestSent = ctx.store.getLatestSentBridgeDelivery(targetId, 'to_commander');
-        const lastSentMs = latestSent?.sentAt ? Date.parse(latestSent.sentAt) || 0 : 0;
-        if (lastSentMs > 0 && nowMs - lastSentMs < policy.cooldownSec * 1000) {
+      // 护栏：10s 批合并窗口（非审核直报类的后台通知均需等待窗口凑齐后合并单次唤醒）
+      if (
+        !opts.ignoreSchedule &&
+        policy.coalesceWindowSec > 0 &&
+        batch.every((item) => item.triggerType !== 'audit_master_report')
+      ) {
+        const earliestCreatedMs = Math.min(...batch.map((item) => Date.parse(item.createdAt) || nowMs));
+        if (nowMs - earliestCreatedMs < policy.coalesceWindowSec * 1000) {
           deferredCount += batch.length;
           continue;
         }
       }
-    }
 
-    // 护栏：10s 批合并窗口（非审核直报类的后台通知均需等待窗口凑齐后合并单次唤醒）
-    if (
-      !opts.ignoreSchedule &&
-      policy.coalesceWindowSec > 0 &&
-      batch.every((item) => item.triggerType !== 'audit_master_report')
-    ) {
-      const earliestCreatedMs = Math.min(...batch.map((item) => Date.parse(item.createdAt) || nowMs));
-      if (nowMs - earliestCreatedMs < policy.coalesceWindowSec * 1000) {
+      // 护栏：目标空闲门禁
+      const busyInfo = await checkConversationBusy(ctx.paths, env, fetchFn, targetId);
+      if (busyInfo.busy) {
+        const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
+        for (const item of batch) {
+          ctx.store.updateBridgeDeliveryStatus(item.id, {
+            status: 'pending',
+            nextRetryAt: retryAt,
+            lastError: busyReason(item, nowMs, busyInfo.runState),
+          });
+        }
         deferredCount += batch.length;
         continue;
       }
-    }
 
-    // 护栏：目标空闲门禁
-    const busyInfo = await checkConversationBusy(ctx.paths, env, fetchFn, targetId);
-    if (busyInfo.busy) {
-      const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
-      for (const item of batch) {
-        ctx.store.updateBridgeDeliveryStatus(item.id, {
-          status: 'pending',
-          nextRetryAt: retryAt,
-          lastError: `target_busy:${busyInfo.runState}`,
-        });
-      }
-      deferredCount += batch.length;
-      continue;
-    }
+      const messageText =
+        batch.length === 1 ? batch[0]!.payloadText : buildCoalescedCommanderText(batch);
+      const sendRes = await sendSuperAgentMessage(
+        ctx.store,
+        ctx.paths,
+        {
+          conversationId: targetId,
+          message: messageText,
+        },
+        {
+          env,
+          fetchImpl: fetchFn,
+          defaultModels: settings.models,
+          masterConversationId: masterId,
+          skipFollowUpContext: true,
+        },
+      );
 
-    const messageText =
-      batch.length === 1 ? batch[0]!.payloadText : buildCoalescedCommanderText(batch);
-    const sendRes = await sendSuperAgentMessage(
-      ctx.store,
-      ctx.paths,
-      {
-        conversationId: targetId,
-        message: messageText,
-      },
-      {
-        env,
-        fetchImpl: fetchFn,
-        defaultModels: settings.models,
-        masterConversationId: masterId,
-        skipFollowUpContext: true,
-      },
-    );
-
-    if (sendRes.delivered) {
-      const sentIso = new Date(nowMs).toISOString();
-      const primary = batch[0]!;
-      ctx.store.updateBridgeDeliveryStatus(primary.id, {
-        status: 'sent',
-        incrementAttempt: true,
-        nextRetryAt: null,
-        lastError: null,
-        sentAt: sentIso,
-      });
-      for (let i = 1; i < batch.length; i += 1) {
-        ctx.store.updateBridgeDeliveryStatus(batch[i]!.id, {
+      if (sendRes.delivered) {
+        const sentIso = new Date(nowMs).toISOString();
+        const primary = batch[0]!;
+        ctx.store.updateBridgeDeliveryStatus(primary.id, {
           status: 'sent',
           incrementAttempt: true,
           nextRetryAt: null,
-          lastError: `coalesced_with:${primary.id}`,
+          lastError: null,
           sentAt: sentIso,
         });
+        for (let i = 1; i < batch.length; i += 1) {
+          ctx.store.updateBridgeDeliveryStatus(batch[i]!.id, {
+            status: 'sent',
+            incrementAttempt: true,
+            nextRetryAt: null,
+            lastError: `coalesced_with:${primary.id}`,
+            sentAt: sentIso,
+          });
+        }
+        sentCount += batch.length;
+      } else if (sendRes.mode === 'busy') {
+        const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
+        for (const item of batch) {
+          ctx.store.updateBridgeDeliveryStatus(item.id, {
+            status: 'pending',
+            nextRetryAt: retryAt,
+            lastError: busyReason(item, nowMs, sendRes.targetRunState),
+          });
+        }
+        deferredCount += batch.length;
+      } else {
+        const errMsg = sendRes.error ?? 'delivery_unavailable';
+        lastError = errMsg;
+        for (const item of batch) {
+          const nextAttempts = item.attemptCount + 1;
+          const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+          ctx.store.updateBridgeDeliveryStatus(item.id, {
+            status: isTerminal ? 'failed' : 'pending',
+            attemptCount: nextAttempts,
+            nextRetryAt: isTerminal ? null : nextBackoffIso(nextAttempts, nowMs),
+            lastError: errMsg,
+          });
+          if (isTerminal) failedCount += 1;
+          else deferredCount += 1;
+        }
       }
-      sentCount += batch.length;
-    } else if (sendRes.mode === 'busy') {
-      const retryAt = new Date(nowMs + BUSY_RETRY_DELAY_MS).toISOString();
-      for (const item of batch) {
-        ctx.store.updateBridgeDeliveryStatus(item.id, {
-          status: 'pending',
-          nextRetryAt: retryAt,
-          lastError: sendRes.error ?? `target_busy:${sendRes.targetRunState ?? 'RUNNING'}`,
-        });
-      }
-      deferredCount += batch.length;
-    } else {
-      const errMsg = sendRes.error ?? 'delivery_unavailable';
-      lastError = errMsg;
-      for (const item of batch) {
-        const nextAttempts = item.attemptCount + 1;
-        const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
-        ctx.store.updateBridgeDeliveryStatus(item.id, {
-          status: isTerminal ? 'failed' : 'pending',
-          attemptCount: nextAttempts,
-          nextRetryAt: isTerminal ? null : nextBackoffIso(nextAttempts, nowMs),
-          lastError: errMsg,
-        });
-        if (isTerminal) failedCount += 1;
-        else deferredCount += 1;
-      }
+    } finally {
+      for (const release of releases) release();
     }
   }
 
@@ -977,21 +1045,32 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
     }
   }
 
-  const flush = await flushPendingBridgeDeliveries({
-    store: ctx.store,
-    paths: ctx.paths,
-    settings,
-    env,
-    fetchImpl: fetchFn,
-    nowMs,
-  });
+  const ttl = ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+  const heartbeat = setInterval(() => {
+    try {
+      if (ctx.store.raw.isOpen) ctx.store.acquireOrRenewWatcherLease(ctx.instanceId, ownerPid, Date.now(), ttl);
+    } catch { /* 单条投递仍有独立抢占保护 */ }
+  }, Math.max(1000, Math.floor(ttl / 3)));
+  heartbeat.unref();
+  try {
+    const flush = await flushPendingBridgeDeliveries({
+      store: ctx.store,
+      paths: ctx.paths,
+      settings,
+      env,
+      fetchImpl: fetchFn,
+      nowMs,
+    });
 
-  return {
-    leaseHeld: true,
-    enqueuedCount,
-    flush,
-    liveState: live,
-  };
+    return {
+      leaseHeld: true,
+      enqueuedCount,
+      flush,
+      liveState: live,
+    };
+  } finally {
+    clearInterval(heartbeat);
+  }
 }
 
 // 创建随 MCP Server 生命周期运行的后台事件桥控制器（支持跨盘切库后动态取最新 store）
@@ -1077,19 +1156,15 @@ export function createWatcherLoop(opts: {
     }
   };
 
-  let intervalMs = opts.pollIntervalMs;
-  if (intervalMs === undefined) {
-    try {
-      intervalMs = loadWatcherPolicy(opts.getStore()).pollIntervalSec * 1000;
-    } catch {
-      intervalMs = DEFAULT_WATCHER_POLICY.pollIntervalSec * 1000;
-    }
-  }
-
-  const timer = setInterval(() => {
-    void executeTick();
-  }, Math.max(1_000, intervalMs));
-  timer.unref();
+  let timer: ReturnType<typeof setTimeout>;
+  const schedule = () => {
+    if (stopped) return;
+    let seconds = DEFAULT_WATCHER_POLICY.pollIntervalSec;
+    try { seconds = loadWatcherPolicy(opts.getStore()).pollIntervalSec; } catch { /* 下轮重新读取 */ }
+    timer = setTimeout(() => { void executeTick().finally(schedule); }, Math.max(1000, opts.pollIntervalMs ?? seconds * 1000));
+    timer.unref();
+  };
+  schedule();
 
   return {
     instanceId,
@@ -1099,7 +1174,7 @@ export function createWatcherLoop(opts: {
     stop(): void {
       if (stopped) return;
       stopped = true;
-      clearInterval(timer);
+      clearTimeout(timer);
       leaseHeld = false;
       try {
         opts.getStore().releaseWatcherLease(instanceId);

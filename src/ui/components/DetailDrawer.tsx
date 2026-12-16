@@ -66,6 +66,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   const [memText, setMemText] = useState('');
   const [memBusy, setMemBusy] = useState(false);
   const [replyText, setReplyText] = useState('');
+  const [replyError, setReplyError] = useState('');
   const [replyBusy, setReplyBusy] = useState(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -130,9 +131,9 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   const memoryProjectId = project?.id ?? ticket?.projectId ?? null;
   const primaryConv = detail.selectedConversationId
     ? detail.conversations.find((c) => c.conversationId === detail.selectedConversationId)
-    : detail.conversations[0];
+    : ticket ? undefined : detail.conversations[0];
   const directConvId =
-    detail.selectedConversationId || primaryConv?.conversationId || detail.turnDigest?.conversationId || audits[0]?.conversationId || '';
+    detail.selectedConversationId || (!ticket && (primaryConv?.conversationId || detail.turnDigest?.conversationId || audits[0]?.conversationId)) || '';
   const directConvTitle =
     primaryConv?.title ||
     detail.turnDigest?.title ||
@@ -144,10 +145,13 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   const handleDrawerQuickReply = async () => {
     const trimmed = replyText.trim();
     if (!trimmed || !turnDigest || !onQuickReply || replyBusy) return;
+    setReplyError('');
     setReplyBusy(true);
     try {
       await onQuickReply(turnDigest.conversationId, trimmed, project?.id ?? 'outside-of-project');
       setReplyText('');
+    } catch (err) {
+      setReplyError(err instanceof Error ? err.message : String(err));
     } finally {
       setReplyBusy(false);
     }
@@ -425,6 +429,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                 <span>{turnDigest.actionNeeded}</span>
               </div>
             )}
+            {replyError && <p role="alert">{replyError}</p>}
             {onQuickReply && (
               <div className="digest-reply-row">
                 <input

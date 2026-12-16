@@ -1,6 +1,7 @@
 import React, { useCallback, useLayoutEffect, useState } from 'react';
 
 export interface TreeEdge {
+  readonly projectId?: string;
   readonly fromId: string;
   readonly toId: string;
   readonly color: string;
@@ -14,7 +15,6 @@ export interface TreeEdge {
 export interface TreeConnectorsProps {
   readonly containerRef: React.RefObject<HTMLDivElement | null>;
   readonly edges: readonly TreeEdge[];
-  readonly pulseNonce: number;
   readonly paused: boolean;
 }
 
@@ -60,13 +60,14 @@ function samePaths(a: readonly ComputedPath[], b: readonly ComputedPath[]): bool
 export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
   containerRef,
   edges,
-  pulseNonce,
   paused,
 }) => {
   const [paths, setPaths] = useState<readonly ComputedPath[]>([]);
   const clipId = React.useId();
   const [clip, setClip] = useState('');
 
+  const signature = JSON.stringify(edges);
+  const stableEdges = React.useMemo<typeof edges>(() => JSON.parse(signature), [signature]);
   const measure = useCallback(() => {
     const root = containerRef.current;
     if (!root) {
@@ -97,10 +98,13 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
     );
     setClip(`M0 0H${box.width}V${box.height}H0Z${cutouts.join('')}`);
 
+    // 折叠的 Worker 没有 DOM 节点，回退到对应项目卡。
     const next: ComputedPath[] = [];
-    for (const edge of edges) {
-      const from = nodeRects.get(edge.fromId);
-      const to = nodeRects.get(edge.toId);
+    for (const edge of stableEdges) {
+      const resolveNode = (id: string) => nodeRects.get(id) ??
+        (edge.projectId && id.startsWith('worker-') ? nodeRects.get('proj-' + edge.projectId) : undefined);
+      const from = resolveNode(edge.fromId);
+      const to = resolveNode(edge.toId);
       if (!from || !to || from.width === 0 || from.height === 0 || to.width === 0 || to.height === 0) {
         continue;
       }
@@ -131,7 +135,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
     }
 
     setPaths((prev) => (samePaths(prev, next) ? prev : next));
-  }, [containerRef, edges]);
+  }, [containerRef, stableEdges]);
 
   useLayoutEffect(() => {
     measure();
@@ -150,7 +154,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
       window.removeEventListener('resize', handleResize);
       observer?.disconnect();
     };
-  }, [containerRef, measure, pulseNonce]);
+  }, [containerRef, measure]);
 
   return (
     <svg className="tree-links" data-testid="org-tree-links" aria-hidden="true">
@@ -166,7 +170,6 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
             strokeWidth={p.alert ? 1.9 : 1.6}
             fill="none"
           />
-          <circle cx={p.x} cy={p.y} r={3} fill={p.color} />
           {p.active && !paused && p.eventKey && (
             <path
               key={p.eventKey}
@@ -205,6 +208,7 @@ export const TreeConnectors: React.FC<TreeConnectorsProps> = ({
           )}
         </g>
       ))}
+      {paths.map(p => <circle key={'dot:' + p.key} cx={p.x} cy={p.y} r={3} fill={p.color} />)}
     </svg>
   );
 };

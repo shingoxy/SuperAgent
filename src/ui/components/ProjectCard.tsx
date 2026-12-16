@@ -1,5 +1,6 @@
 import { Glyph } from './DeckArt';
 import React, { useRef, useState } from 'react';
+import { isOpenStage } from '../../core/ticket-stage.js';
 import type {
   AuditVerdict,
   MessageAttachmentInput,
@@ -7,7 +8,6 @@ import type {
   ProjectDeckCard,
   ProjectStatus,
   TicketControlAction,
-  TicketStage,
 } from '../../core/types.js';
 import {
   extractFilesFromClipboard,
@@ -84,14 +84,6 @@ const VERDICT_LABELS: Readonly<Record<AuditVerdict, string>> = {
   failed: '验证失败 ✕',
 };
 
-const OPEN_TICKET_STAGES = new Set<TicketStage>([
-  'person/attention',
-  'person/review',
-  'person/blocked',
-  'working/queued',
-  'working/active',
-]);
-
 function formatRelativeTime(ms: number): string {
   if (!ms) return '暂无活动';
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -130,9 +122,9 @@ function workerStateForStatus(
 
 // 从真实工单、活跃对话与轨迹快照中萃取子 Worker 节点，供卡片与 SVG 连线复用
 export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
-  const openTickets = card.tickets.filter((t) => OPEN_TICKET_STAGES.has(t.stage));
+  const openTickets = card.tickets.filter((t) => isOpenStage(t.stage));
   const primaryTickets =
-    openTickets.length > 0 ? openTickets : card.activeTicket ? [card.activeTicket] : [];
+    openTickets.length > 0 ? openTickets : card.activeTicket && isOpenStage(card.activeTicket.stage) ? [card.activeTicket] : [];
 
   const workers: WorkerNodeItem[] = [];
   const usedConvIds = new Set<string>();
@@ -170,7 +162,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
             ? 'review'
             : 'working';
     const isTicketFinished =
-      !conv && (ticket.stage === 'person/review' || !OPEN_TICKET_STAGES.has(ticket.stage));
+      !conv && ticket.stage === 'person/review';
     const meta = workerStateForStatus(st, i === 0 && heartbeatOverdue);
 
     const summary = snap?.isStalled

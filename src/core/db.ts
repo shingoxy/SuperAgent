@@ -93,6 +93,20 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE INDEX IF NOT EXISTS idx_reports_ticket ON reports(ticket_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_conv ON reports(conversation_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS text_results (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, project_name TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, ticket_id TEXT, step INTEGER NOT NULL,
+  title TEXT NOT NULL, excerpt TEXT NOT NULL, body TEXT NOT NULL,
+  finished_at TEXT NOT NULL, read_at TEXT, needs_action INTEGER NOT NULL,
+  UNIQUE(conversation_id, step)
+);
+CREATE INDEX IF NOT EXISTS idx_text_unread ON text_results(read_at, finished_at DESC);
+CREATE TABLE IF NOT EXISTS result_summaries (
+  result_id TEXT NOT NULL REFERENCES text_results(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, status TEXT NOT NULL, conversation_id TEXT,
+  body TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+  PRIMARY KEY(result_id, model)
+);
 CREATE TABLE IF NOT EXISTS media_reviews (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -671,6 +685,7 @@ export interface LedgerStore {
   };
   getBridgeDelivery(id: string): BridgeDeliveryRecord | null;
   getBridgeDeliveryByDedupeKey(dedupeKey: string): BridgeDeliveryRecord | null;
+  listPendingBatch(dueBy: string | null): { deliveries: BridgeDeliveryRecord[]; deferred: number };
   listBridgeDeliveries(filter?: {
     status?: BridgeDeliveryStatus;
     direction?: BridgeDirection;
@@ -707,7 +722,7 @@ function ensureColumn(db: DatabaseSync, table: string, column: string, sqlDef: s
 // 打开并迁移 SuperAgent 插件自有 SQLite WAL 账本
 export function openLedgerDb(
   dbPath: string,
-  opts: { readonly busyTimeoutMs?: number } = {},
+  opts: { readonly busyTimeoutMs?: number; readonly hook?: boolean } = {},
 ): LedgerStore {
   const busyTimeout = Math.max(100, opts.busyTimeoutMs ?? 3000);
   if (dbPath !== ':memory:') {
@@ -719,28 +734,58 @@ export function openLedgerDb(
     enableForeignKeyConstraints: true,
   });
 
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = ${busyTimeout};
-    PRAGMA foreign_keys = ON;
-  `);
-  db.exec(SCHEMA_SQL);
-  ensureColumn(db, 'tickets', 'heartbeat_interval_sec', 'INTEGER NOT NULL DEFAULT 300');
-  ensureColumn(db, 'assignments', 'start_step_index', 'INTEGER');
-  ensureColumn(db, 'reports', 'progress_pct', 'INTEGER');
-  ensureColumn(db, 'reports', 'next_step', 'TEXT');
-  ensureColumn(db, 'audits', 'audit_tier', "TEXT NOT NULL DEFAULT 'rule_auto'");
-  ensureColumn(db, 'audits', 'deep_status', "TEXT NOT NULL DEFAULT 'none'");
-  ensureColumn(db, 'audits', 'recommendation', 'TEXT');
-  ensureColumn(db, 'audits', 'requirement_summary', 'TEXT');
-  ensureColumn(db, 'audits', 'auditor_conversation_id', 'TEXT');
-  ensureColumn(db, 'audits', 'risk_level', "TEXT NOT NULL DEFAULT 'low'");
-  ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
-  ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
-  db.prepare(
-    'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-  ).run('schema_version', '5');
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = ${busyTimeout};
+      PRAGMA foreign_keys = ON;
+    `);
+    const initialized = opts.hook && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()
+      && db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value === '6';
+    if (!initialized) {
+      db.exec(SCHEMA_SQL);
+      // 不替用户选择历史重复事实；旧库有冲突时继续使用写事务保护。
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_memory_active_fact'").get()
+          && !db.prepare(`SELECT 1 FROM project_memories WHERE fact_key IS NOT NULL AND status='active'
+            GROUP BY project_id, fact_key HAVING COUNT(*)>1 LIMIT 1`).get()) {
+        db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_active_fact ON project_memories(project_id, fact_key)
+          WHERE fact_key IS NOT NULL AND status='active'`);
+      }
+      ensureColumn(db, 'tickets', 'heartbeat_interval_sec', 'INTEGER NOT NULL DEFAULT 300');
+      ensureColumn(db, 'assignments', 'start_step_index', 'INTEGER');
+      ensureColumn(db, 'reports', 'progress_pct', 'INTEGER');
+      ensureColumn(db, 'reports', 'next_step', 'TEXT');
+      ensureColumn(db, 'audits', 'audit_tier', "TEXT NOT NULL DEFAULT 'rule_auto'");
+      ensureColumn(db, 'audits', 'deep_status', "TEXT NOT NULL DEFAULT 'none'");
+      ensureColumn(db, 'audits', 'recommendation', 'TEXT');
+      ensureColumn(db, 'audits', 'requirement_summary', 'TEXT');
+      ensureColumn(db, 'audits', 'auditor_conversation_id', 'TEXT');
+      ensureColumn(db, 'audits', 'risk_level', "TEXT NOT NULL DEFAULT 'low'");
+      ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
+      db.prepare(
+        'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
+      ).run('schema_version', '6');
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
+  // 先取得写锁再读当前绑定或事实，防止不同进程并发读到同一旧记录。
+  function writeAtomic<T>(fn: () => T): T {
+    if (db.isTransaction) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db
@@ -768,7 +813,7 @@ export function openLedgerDb(
     raw: db,
     close(): void {
       try {
-        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        if (!opts.hook) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       } catch {
         // 忽略只读或关闭过程中的 checkpoint 异常
       }
@@ -888,76 +933,84 @@ export function openLedgerDb(
     },
 
     createAssignment(input: CreateAssignmentInput): AssignmentRecord {
-      const id = input.id ?? createId('asg');
-      const now = nowIso();
-      const status = input.status ?? 'running';
-      db.prepare(
-        `INSERT INTO assignments (
-          id, ticket_id, conversation_id, project_id, status, start_step_index, started_at, ended_at, last_heartbeat_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-      ).run(
-        id,
-        input.ticketId,
-        input.conversationId,
-        input.projectId,
-        status,
-        input.startStepIndex ?? null,
-        now,
-        now,
-      );
+      return writeAtomic(() => {
+        const id = input.id ?? createId('asg');
+        const now = nowIso();
+        const status = input.status ?? 'running';
+        db.prepare(
+          `INSERT INTO assignments (
+            id, ticket_id, conversation_id, project_id, status, start_step_index, started_at, ended_at, last_heartbeat_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+        ).run(
+          id,
+          input.ticketId,
+          input.conversationId,
+          input.projectId,
+          status,
+          input.startStepIndex ?? null,
+          now,
+          now,
+        );
 
-      db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
-        id,
-        now,
-        input.ticketId,
-      );
+        db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
+          id,
+          now,
+          input.ticketId,
+        );
 
-      return getAssignmentByConversation(input.conversationId)!;
+        return getAssignmentByConversation(input.conversationId)!;
+      });
     },
 
     upsertAssignmentForConversation(input: CreateAssignmentInput): AssignmentRecord {
-      const existing = getAssignmentByConversation(input.conversationId);
-      if (!existing) {
-        return this.createAssignment(input);
-      }
+      return writeAtomic(() => {
+        const existing = getAssignmentByConversation(input.conversationId);
+        if (!existing) {
+          return this.createAssignment(input);
+        }
 
-      const now = nowIso();
-      const status = input.status ?? 'running';
-      if (input.startStepIndex !== undefined) {
-        db.prepare(
-          `UPDATE assignments
-           SET ticket_id = ?, project_id = ?, status = ?, start_step_index = ?, ended_at = NULL, last_heartbeat_at = ?
-           WHERE conversation_id = ?`,
-        ).run(
-          input.ticketId,
-          input.projectId,
-          status,
-          input.startStepIndex,
+        const now = nowIso();
+        const status = input.status ?? 'running';
+        if (existing.ticketId !== input.ticketId) {
+          db.prepare('UPDATE tickets SET active_assignment_id=NULL WHERE id=? AND active_assignment_id=?').run(existing.ticketId, existing.id);
+          db.prepare('UPDATE assignments SET started_at=? WHERE id=?').run(now, existing.id);
+        }
+        if (input.startStepIndex !== undefined) {
+          db.prepare(
+            `UPDATE assignments
+             SET ticket_id = ?, project_id = ?, status = ?, start_step_index = ?, ended_at = NULL, last_heartbeat_at = ?
+             WHERE conversation_id = ?`,
+          ).run(
+            input.ticketId,
+            input.projectId,
+            status,
+            input.startStepIndex,
+            now,
+            input.conversationId,
+          );
+        } else {
+          db.prepare(
+            `UPDATE assignments
+             SET ticket_id = ?, project_id = ?, status = ?, ended_at = NULL, last_heartbeat_at = ?
+             WHERE conversation_id = ?`,
+          ).run(input.ticketId, input.projectId, status, now, input.conversationId);
+        }
+
+        db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
+          existing.id,
           now,
-          input.conversationId,
+          input.ticketId,
         );
-      } else {
-        db.prepare(
-          `UPDATE assignments
-           SET ticket_id = ?, project_id = ?, status = ?, ended_at = NULL, last_heartbeat_at = ?
-           WHERE conversation_id = ?`,
-        ).run(input.ticketId, input.projectId, status, now, input.conversationId);
-      }
 
-      db.prepare('UPDATE tickets SET active_assignment_id = ?, updated_at = ? WHERE id = ?').run(
-        existing.id,
-        now,
-        input.ticketId,
-      );
-
-      return getAssignmentByConversation(input.conversationId)!;
+        return getAssignmentByConversation(input.conversationId)!;
+      });
     },
 
     getAssignmentByConversation,
 
     listAssignmentsByTicket(ticketId: string): AssignmentRecord[] {
       const rows = db
-        .prepare('SELECT * FROM assignments WHERE ticket_id = ? ORDER BY started_at DESC')
+        .prepare('SELECT * FROM assignments WHERE ticket_id = ? ORDER BY (id = (SELECT active_assignment_id FROM tickets WHERE id = assignments.ticket_id)) DESC, started_at DESC')
         .all(ticketId) as Record<string, unknown>[];
       return rows.map(mapAssignmentRow);
     },
@@ -1032,7 +1085,7 @@ export function openLedgerDb(
       const row = db
         .prepare(
           `SELECT 1 AS hit FROM reports
-           WHERE conversation_id = ? AND source = 'worker_tool' AND created_at >= ?
+           WHERE conversation_id = ? AND source = 'worker_tool' AND kind <> 'progress' AND created_at >= ?
            LIMIT 1`,
         )
         .get(conversationId, afterIso) as { hit?: number } | undefined;
@@ -1134,7 +1187,7 @@ export function openLedgerDb(
       if (!existing) return null;
       db.prepare(
         `UPDATE audits
-         SET deep_status = ?, audit_tier = ?, auditor_conversation_id = ?,
+         SET deep_status = ?, audit_tier = ?, auditor_conversation_id = ?, audited_at = ?,
              risk_level = ?, risk_score = ?, risk_reasons_json = ?
          WHERE id = ?`,
       ).run(
@@ -1142,7 +1195,8 @@ export function openLedgerDb(
         patch.auditTier ?? existing.auditTier ?? 'rule_auto',
         patch.auditorConversationId !== undefined
           ? patch.auditorConversationId
-          : (existing.auditorConversationId ?? null),
+          : (patch.deepStatus === 'running' && existing.deepStatus !== 'running' ? null : existing.auditorConversationId ?? null),
+        patch.deepStatus === 'running' && existing.deepStatus !== 'running' ? nowIso() : existing.auditedAt,
         patch.riskLevel ?? existing.riskLevel ?? 'low',
         patch.riskScore ?? existing.riskScore ?? 0,
         patch.riskReasons !== undefined
@@ -1304,60 +1358,59 @@ export function openLedgerDb(
     },
 
     saveMemory(input: SaveMemoryInput): ProjectMemoryRecord {
-      const content = input.content.trim();
-      if (!content) {
-        throw new Error('记忆内容不能为空');
-      }
-      const title =
-        input.title?.trim() ||
-        content
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find(Boolean)
-          ?.slice(0, 60) ||
-        input.kind;
-      const factKey = input.factKey?.trim() || null;
-      const verificationTier: MemoryVerificationTier = input.verificationTier ?? 'user_stated';
-      const sourceType: MemorySourceType = input.sourceType ?? 'superagent';
-      const sourceConversationId = input.sourceConversationId?.trim() || null;
-      const sourceRef = input.sourceRef?.trim() || null;
-      const evidence = input.evidence?.trim() ?? '';
-      const now = nowIso();
+      return writeAtomic(() => {
+        const content = input.content.trim();
+        if (!content) {
+          throw new Error('记忆内容不能为空');
+        }
+        const title =
+          input.title?.trim() ||
+          content
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find(Boolean)
+            ?.slice(0, 60) ||
+          input.kind;
+        const factKey = input.factKey?.trim() || null;
+        const verificationTier: MemoryVerificationTier = input.verificationTier ?? 'user_stated';
+        const sourceType: MemorySourceType = input.sourceType ?? 'superagent';
+        const sourceConversationId = input.sourceConversationId?.trim() || null;
+        const sourceRef = input.sourceRef?.trim() || null;
+        const evidence = input.evidence?.trim() ?? '';
+        const now = nowIso();
 
-      const getMemory = (memoryId: string): ProjectMemoryRecord | null => {
-        const row = db
-          .prepare('SELECT * FROM project_memories WHERE id = ?')
-          .get(memoryId) as Record<string, unknown> | undefined;
-        return row ? mapMemoryRow(row) : null;
-      };
+        const getMemory = (memoryId: string): ProjectMemoryRecord | null => {
+          const row = db
+            .prepare('SELECT * FROM project_memories WHERE id = ?')
+            .get(memoryId) as Record<string, unknown> | undefined;
+          return row ? mapMemoryRow(row) : null;
+        };
 
-      if (factKey) {
-        const existingRow = db
-          .prepare(
-            `SELECT * FROM project_memories
-             WHERE project_id = ? AND fact_key = ? AND status = 'active'
-             ORDER BY updated_at DESC LIMIT 1`,
-          )
-          .get(input.projectId, factKey) as Record<string, unknown> | undefined;
+        if (factKey) {
+          const existingRow = db
+            .prepare(
+              `SELECT * FROM project_memories
+               WHERE project_id = ? AND fact_key = ? AND status = 'active'
+               ORDER BY updated_at DESC LIMIT 1`,
+            )
+            .get(input.projectId, factKey) as Record<string, unknown> | undefined;
 
-        if (existingRow) {
-          const existing = mapMemoryRow(existingRow);
-          if (
-            existing.content === content &&
-            existing.title === title &&
-            existing.kind === input.kind &&
-            existing.verificationTier === verificationTier &&
-            existing.projectName === input.projectName
-          ) {
-            // 内容与等级完全一致时幂等更新时间戳，避免产生无意义 superseded 历史
-            db.prepare('UPDATE project_memories SET updated_at = ? WHERE id = ?').run(now, existing.id);
-            return getMemory(existing.id)!;
-          }
+          if (existingRow) {
+            const existing = mapMemoryRow(existingRow);
+            if (
+              existing.content === content &&
+              existing.title === title &&
+              existing.kind === input.kind &&
+              existing.verificationTier === verificationTier &&
+              existing.projectName === input.projectName
+            ) {
+              // 内容与等级完全一致时幂等更新时间戳，避免产生无意义 superseded 历史
+              db.prepare('UPDATE project_memories SET updated_at = ? WHERE id = ?').run(now, existing.id);
+              return getMemory(existing.id)!;
+            }
 
-          if (factKey === 'system:project_brief') {
-            // 系统生成的项目摘要原地刷新并同步 FTS5，避免每次全量同步积累大量 superseded 历史行
-            db.exec('BEGIN IMMEDIATE');
-            try {
+            if (factKey === 'system:project_brief') {
+              // 系统生成的项目摘要原地刷新并同步 FTS5，避免每次全量同步积累大量 superseded 历史行
               db.prepare(
                 `UPDATE project_memories
                  SET project_name = ?, kind = ?, title = ?, content = ?, verification_tier = ?,
@@ -1382,17 +1435,10 @@ export function openLedgerDb(
                 `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
                  VALUES (?, ?, ?, ?, ?)`,
               ).run(existing.id, input.projectId, input.projectName, title, content);
-              db.exec('COMMIT');
               return getMemory(existing.id)!;
-            } catch (err) {
-              db.exec('ROLLBACK');
-              throw err;
             }
-          }
 
-          const newId = input.id ?? createId('mem');
-          db.exec('BEGIN IMMEDIATE');
-          try {
+            const newId = input.id ?? createId('mem');
             db.prepare(
               `UPDATE project_memories SET status = 'superseded', updated_at = ? WHERE id = ?`,
             ).run(now, existing.id);
@@ -1424,18 +1470,11 @@ export function openLedgerDb(
               `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
                VALUES (?, ?, ?, ?, ?)`,
             ).run(newId, input.projectId, input.projectName, title, content);
-            db.exec('COMMIT');
             return getMemory(newId)!;
-          } catch (err) {
-            db.exec('ROLLBACK');
-            throw err;
           }
         }
-      }
 
-      const id = input.id ?? createId('mem');
-      db.exec('BEGIN IMMEDIATE');
-      try {
+        const id = input.id ?? createId('mem');
         db.prepare(
           `INSERT INTO project_memories (
             id, project_id, project_name, kind, fact_key, title, content,
@@ -1462,12 +1501,8 @@ export function openLedgerDb(
           `INSERT INTO project_memories_fts (memory_id, project_id, project_name, title, content)
            VALUES (?, ?, ?, ?, ?)`,
         ).run(id, input.projectId, input.projectName, title, content);
-        db.exec('COMMIT');
         return getMemory(id)!;
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
     },
 
     getMemory(memoryId: string): ProjectMemoryRecord | null {
@@ -1624,12 +1659,14 @@ export function openLedgerDb(
     },
 
     updateMemoryStatus(memoryId: string, status: MemoryStatus): ProjectMemoryRecord | null {
-      const existing = this.getMemory(memoryId);
-      if (!existing) return null;
+      return writeAtomic(() => {
+        const existing = this.getMemory(memoryId);
+        if (!existing) return null;
 
-      const now = nowIso();
-      db.exec('BEGIN IMMEDIATE');
-      try {
+        if (status === 'active' && existing.factKey && db.prepare(
+          "SELECT 1 FROM project_memories WHERE project_id=? AND fact_key=? AND status='active' AND id<>?",
+        ).get(existing.projectId, existing.factKey, memoryId)) throw new Error('同一事实已有生效版本，请先停用当前版本');
+        const now = nowIso();
         db.prepare('UPDATE project_memories SET status = ?, updated_at = ? WHERE id = ?').run(
           status,
           now,
@@ -1642,12 +1679,8 @@ export function openLedgerDb(
              VALUES (?, ?, ?, ?, ?)`,
           ).run(existing.id, existing.projectId, existing.projectName, existing.title, existing.content);
         }
-        db.exec('COMMIT');
         return this.getMemory(memoryId);
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
     },
 
     upsertSessionCatalogEntry(entry: SessionCatalogRecord): void {
@@ -1798,6 +1831,17 @@ export function openLedgerDb(
         .prepare('SELECT * FROM bridge_deliveries WHERE dedupe_key = ?')
         .get(dedupeKey) as Record<string, unknown> | undefined;
       return row ? mapBridgeDeliveryRow(row) : null;
+    },
+
+    listPendingBatch(dueBy) {
+      // 先过滤尚未到期的重试，再按入队顺序截取；同毫秒写入用 rowid 打破平局。
+      const rows = db.prepare(`SELECT * FROM bridge_deliveries WHERE status='pending'
+        AND (? IS NULL OR next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY created_at ASC, rowid ASC LIMIT 200`).all(dueBy, dueBy);
+      const deferred = dueBy === null ? 0 : Number(db.prepare(
+        "SELECT COUNT(*) AS n FROM bridge_deliveries WHERE status='pending' AND next_retry_at > ?",
+      ).get(dueBy)?.n);
+      return { deliveries: rows.map(mapBridgeDeliveryRow), deferred };
     },
 
     listBridgeDeliveries(filter = {}): BridgeDeliveryRecord[] {

@@ -193,6 +193,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [themeMode, setThemeMode] = useState<DeckThemeMode>(settings.themeMode ?? 'system');
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
+  const [autoTextSummary, setAutoTextSummary] = useState(settings.autoTextSummary ?? false);
+  const [summaryModel, setSummaryModel] = useState(settings.summaryModel ?? 'flash');
   const [liveBridgeStatus, setLiveBridgeStatus] = useState<DeckBridgeStatus | null>(
     bridgeStatus ?? null,
   );
@@ -249,6 +251,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setAuditorCleanupPolicy(settings.auditorCleanupPolicy ?? 'archive_then_delete');
       setThemeMode(settings.themeMode ?? 'system');
       setModels(settings.models);
+      setAutoTextSummary(settings.autoTextSummary ?? false);
+      setSummaryModel(settings.summaryModel ?? 'flash');
       setLiveBridgeStatus(bridgeStatus ?? null);
       setPolicyDirty(false);
       policyDirtyRef.current = false;
@@ -286,7 +290,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               SuperAgent Deck 运行配置
             </div>
             <h2 className="card-title" style={{ fontSize: 16, marginTop: 2 }}>
-              三角色模型选择 & 长期记忆存储位置
+              模型与长期记忆
             </h2>
           </div>
           <button type="button" className="btn" onClick={onClose}>
@@ -295,7 +299,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <section className="drawer-section" style={{ marginTop: 12 }}>
-          <strong style={{ fontSize: 13 }}>🎭 三角色默认模型与主控会话</strong>
+          <strong style={{ fontSize: 13 }}>主控、执行、审核与总结模型</strong>
           <div className="settings-field" style={{ marginTop: 8 }}>
             <label htmlFor="settings-master-conv-input">SuperAgent 主控会话 ID</label>
             <input
@@ -364,6 +368,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </option>
               ))}
             </select>
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="model-select-summary">文字成果 · 二次总结模型</label>
+              <select className="tree-select" id="model-select-summary" value={summaryModel} disabled={busy}
+                onChange={e => setSummaryModel(e.target.value)}>
+                {buildOptionsWithCurrent(availableModels, summaryModel).map(opt =>
+                  <option key={opt.id} value={opt.id}>{formatModelOptionLabel(opt)}</option>)}
+              </select>
+              <label><input type="checkbox" checked={autoTextSummary} disabled={busy}
+                onChange={e => setAutoTextSummary(e.target.checked)} /> 自动总结新文字成果</label>
+              <small>默认关闭。开启后会将新成果正文交给所选模型，消耗 Token。历史成果可在阅读时手动比较不同模型。</small>
+            </div>
             <div className="settings-field" style={{ marginTop: 6 }}>
               <label htmlFor="settings-audit-policy">自动独立二审触发策略（省 Token 门禁）</label>
               <select
@@ -654,7 +669,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               {d.lastError}
                             </div>
                           )}
-                          {(d.status === 'failed' || d.status === 'pending' || d.status === 'suppressed') && (
+                          {d.status === 'failed' && (
                             <button
                               type="button"
                               className="btn btn-compact"
@@ -724,7 +739,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   watcherEnabled,
                   auditorCleanupPolicy,
                   themeMode,
-                  models,
+                  models, summaryModel, autoTextSummary,
                 })
               }
             >
@@ -748,7 +763,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     watcherEnabled,
                     auditorCleanupPolicy,
                     themeMode,
-                    models,
+                    models, summaryModel, autoTextSummary,
                     includeCodex: true,
                   })
                 }

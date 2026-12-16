@@ -130,22 +130,23 @@ export function registerMedia(store: LedgerStore, ticket: TicketRecord, conversa
 }
 
 export function pendingMedia(store: LedgerStore): DeckLiveState['mediaPending'] {
-  // 保留按会话统计的口径，封面额度按项目共享。轮询仅返回 ID 与类型。
+  // 同一会话可能先后绑定多张工单，验收按工单隔离，封面额度按项目共享。
   type Group = NonNullable<DeckLiveState['mediaPending']>[number];
   const groups = new Map<string, Group>();
   const counts = new Map<string, number>();
   const rows = store.raw.prepare(
-    "SELECT project_id,conversation_id,id,mime FROM media_reviews WHERE state='pending' ORDER BY rowid DESC",
+    "SELECT project_id,ticket_id,conversation_id,id,mime FROM media_reviews WHERE state='pending' ORDER BY rowid DESC",
   ).iterate();
   for (const row of rows) {
     const projectId = String(row.project_id);
     const conversationId = String(row.conversation_id);
     const id = String(row.id);
     const mime = String(row.mime);
-    const key = JSON.stringify([projectId, conversationId]);
+    const ticketId = String(row.ticket_id);
+    const key = JSON.stringify([projectId, ticketId, conversationId]);
     let group = groups.get(key);
     if (!group) {
-      group = { projectId, conversationId, images: 0, videos: 0, firstId: id, firstMime: mime, covers: [] };
+      group = { projectId, ticketId, conversationId, images: 0, videos: 0, firstId: id, firstMime: mime, covers: [] };
       groups.set(key, group);
     }
     if (mime.startsWith('video/')) group.videos++;
@@ -215,9 +216,9 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   if (args.action === 'discover') return { discovered: discover(store, projects, brainDir) };
   if (args.action === 'list') {
     const filter = args.pendingOnly ? "m.state='pending'" : "m.state!='dismissed'";
-    const where = filter + (args.projectId ? ' AND m.project_id=?' : '');
+    const where = filter + (args.projectId ? ' AND m.project_id=?' : '') + (args.ticketId ? ' AND m.ticket_id=?' : '');
     const rows = db.prepare(selectMedia + "WHERE " + where + " ORDER BY m.rowid DESC LIMIT 61 OFFSET ?")
-      .all(...(args.projectId ? [args.projectId] : []), args.offset ?? 0) as unknown as MediaItem[];
+      .all(...(args.projectId ? [args.projectId] : []), ...(args.ticketId ? [args.ticketId] : []), args.offset ?? 0) as unknown as MediaItem[];
     return { items: rows.slice(0, 60), more: rows.length > 60 };
   }
 
@@ -237,7 +238,7 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   if (args.action === 'thumbnail') {
     // 仅为明确打开的成果库解码一帧，前后校验文件版本，不写缩略图缓存。
     read(0, 1);
-    const format = item.mime === 'video/webm' ? 'matroska' : item.mime.startsWith('video/') ? 'mov' : 'image2';
+    const format = item.mime === 'image/gif' ? 'gif' : item.mime === 'video/webm' ? 'matroska' : item.mime.startsWith('video/') ? 'mov' : 'image2';
     const { stdout } = await run('ffmpeg', [
       '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
       '-f', format, ...(format === 'image2' ? ['-pattern_type', 'none'] : []), '-i', file,

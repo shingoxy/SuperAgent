@@ -183,6 +183,102 @@ afterEach(() => {
 });
 
 describe('SuperAgent MCP Server', () => {
+  it('keeps queued ticket controls independent of a recent conversation and its attention', async () => {
+    const srv = createSuperAgentServer({ ...createTestFixtureEnv(), env: {} });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'queue', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const projectId = 'proj-1', conversationId = 'conv-rpc-1';
+      const make = (title: string) => srv.store.createTicket({ projectId, projectName: 'demo', title, goal: title });
+      const old = make('old'), queue = make('queue');
+      srv.store.createAssignment({ projectId, conversationId, ticketId: old.id });
+      const att = srv.store.createAttention({ ticketId: old.id, conversationId, question: 'test' });
+      const detail = await client.callTool({ name: 'ui_get_ticket_detail', arguments: { ticketId: queue.id, projectId } });
+      expect(detail.structuredContent).toMatchObject({ selectedConversationId: null, assignments: [], evidence: null });
+      const control = (action: string, extra = {}) => client.callTool({ name: 'ui_ticket_control',
+        arguments: { action, ticketId: queue.id, ...extra } });
+      expect((await control('stop', { attentionId: att.id })).isError).toBe(true);
+      expect(srv.store.getAttention(att.id)?.status).toBe('pending');
+      expect(srv.store.getTicket(queue.id)?.stage).toBe('working/queued');
+      expect((await client.callTool({ name: 'ui_ticket_control',
+        arguments: { action: 'pin', conversationId } })).isError).toBe(true);
+      expect((await control('pin')).isError).not.toBe(true);
+      expect(srv.store.getTicket(queue.id)?.pinned).toBe(true);
+      expect(srv.store.getTicket(old.id)?.pinned).toBe(false);
+      const other = srv.store.createTicket({projectId:'other', projectName:'Other', title:'other', goal:'test'});
+      srv.store.createAssignment({ projectId, conversationId: 'no-summary', ticketId: queue.id });
+      expect((await client.callTool({ name: 'ticket_dispatch', arguments: {
+        bindTicketId: other.id, conversationId: 'no-summary',
+      } })).isError).toBe(true);
+    } finally { await client.close(); await srv.close(); }
+  });
+
+  it('isolates unbound decisions, blocks busy rebinds and keeps the old store usable on migration failure', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({ ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41999', ANTIGRAVITY_CSRF_TOKEN: 'test' },
+      fetchImpl: async () => new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_RUNNING' } } })),
+    });
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'isolation', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const projectId = 'proj-1', conversationId = 'conv-rpc-1';
+      const ticket = srv.store.createTicket({ projectId, projectName: 'Demo', title: 'active', goal: 'test', stage: 'working/active' });
+      await client.callTool({ name: 'attention_resolve', arguments: { projectId, conversationId, decision: 'approve', notifyWorker: false } });
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('working/active');
+      expect((await client.callTool({ name: 'ticket_dispatch', arguments: {
+        bindTicketId: ticket.id, conversationId, deliverPrompt: true,
+      } })).isError).toBe(true);
+      expect(srv.store.getAssignmentByConversation(conversationId)).toBeNull();
+      const memoryStorageDir = path.join(fx.root, 'invalid-ledger');
+      fs.mkdirSync(memoryStorageDir);
+      fs.writeFileSync(path.join(memoryStorageDir, 'superagent.db'), 'not-sqlite'.repeat(100));
+      expect((await client.callTool({ name: 'ui_settings_control', arguments: { action: 'update', memoryStorageDir } })).isError).toBe(true);
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('working/active');
+      expect((await client.callTool({ name: 'ui_get_live_state', arguments: {} })).isError).not.toBe(true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('rejects stale, missing and unbound explicit worker tickets without mutating the ledger', async () => {
+    const srv = createSuperAgentServer({ ...createTestFixtureEnv(), env: {} });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'binding', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const { store } = srv;
+      const projectId = 'proj-1';
+      const make = (title: string) => store.createTicket({ projectId, projectName: 'Demo', title, goal: title });
+      const old = make('old'), current = make('current');
+      const conversationId = 'conv-rpc-1';
+      store.createAssignment({ projectId, conversationId, ticketId: current.id });
+      const report = (ticketId: string, cid = conversationId) => client.callTool({
+        name: 'worker_report', arguments: { conversationId: cid, ticketId, kind: 'ready', summary: 'delayed' },
+      });
+      expect((await report(old.id)).isError).toBe(true);
+      expect((await report('missing')).isError).toBe(true);
+      expect((await report(current.id, 'unbound')).isError).toBe(true);
+      expect((await client.callTool({ name: 'worker_ask_attention',
+        arguments: { conversationId, ticketId: old.id, question: 'delayed?' } })).isError).toBe(true);
+      expect(store.getAssignmentByConversation('unbound')).toBeNull();
+      expect(store.raw.prepare('SELECT COUNT(*) AS n FROM reports').get()?.n).toBe(0);
+      expect(store.getTicket(old.id)?.stage).toBe(old.stage);
+      expect(store.getTicket(current.id)?.stage).toBe(current.stage);
+      const other = store.createTicket({ projectId: 'proj-2', projectName: 'Other', title: 'other', goal: 'test' });
+      store.upsertAssignmentForConversation({ conversationId, projectId: other.projectId, ticketId: other.id });
+      expect((await report(other.id)).isError).toBe(true);
+      store.upsertAssignmentForConversation({ conversationId, projectId, ticketId: current.id });
+      expect((await report(current.id)).isError).not.toBe(true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
   it('routes media review by registered version and rejects stale, outside and duplicate decisions', async () => {
     const fx = createTestFixtureEnv();
     const folder = path.join(fx.root, 'art');
@@ -219,13 +315,16 @@ describe('SuperAgent MCP Server', () => {
       expect(items.map((m) => m.version)).toEqual([2, 1]);
       const { id, ticketId } = items[0]!;
       const control = () => client.callTool({ name: 'ui_ticket_control', arguments: { action: 'approve', ticketId } });
+      expect((await client.callTool({ name: 'ui_ticket_control', arguments: { action: 'ack', ticketId } })).isError).toBe(true);
       expect((await control()).isError).toBe(true);
       expect((await client.callTool({ name: 'attention_resolve', arguments: { ticketId, decision: 'approve' } })).isError).toBe(true);
       const live = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
       expect(live.structuredContent).toMatchObject({ mediaPending: [{
-        images: 2, videos: 0, conversationId: 'conv-rpc-1',
+        ticketId, images: 2, videos: 0, conversationId: 'conv-rpc-1',
         covers: items.map(({ id }, order) => ({ id, order, mime: 'image/png' })),
       }] });
+      expect((await media('list', { ticketId, pendingOnly: true })).structuredContent?.items).toHaveLength(2);
+      expect((await media('list', { ticketId: 'unrelated', pendingOnly: true })).structuredContent?.items).toEqual([]);
       expect((await media('read', { id })).structuredContent?.data).toBe(image.toString('base64'));
       expect((await media('read', { id, offset: image.length })).isError).toBe(true);
       expect((await media('precheck', { id })).isError).not.toBe(true);
@@ -314,6 +413,7 @@ describe('SuperAgent MCP Server', () => {
           'ui_get_conversation_thread',
           'ui_route_preview',
           'ui_media_review',
+          'ui_text_results',
         ].sort(),
       );
 
@@ -338,6 +438,7 @@ describe('SuperAgent MCP Server', () => {
         'ui_get_conversation_thread',
         'ui_route_preview',
         'ui_media_review',
+        'ui_text_results',
       ]) {
         const meta = toolMap.get(appTool)?._meta as { ui?: { visibility?: string[] } };
         expect(meta.ui?.visibility).toEqual(['app']);
@@ -1585,6 +1686,11 @@ describe('SuperAgent MCP Server', () => {
     await Promise.all([srv.mcpServer.connect(serverTransport), client.connect(clientTransport)]);
 
     try {
+      // 项目留有已完成工单，当前普通会话不能借用历史工单或它的会话。
+      const historical = srv.store.createTicket({
+        projectId: 'proj-1', projectName: 'DemoProject', title: '历史任务', goal: '历史任务', stage: 'completed',
+      });
+      srv.store.createAssignment({ projectId: 'proj-1', ticketId: historical.id, conversationId: 'conv-old', status: 'ended' });
       // 1) 第 1 轮完成时产出 turnDigest 与 pass_offline 审计
       const live1 = await client.callTool({ name: 'ui_get_live_state', arguments: {} });
       const proj1 = (
@@ -1601,6 +1707,17 @@ describe('SuperAgent MCP Server', () => {
       expect(proj1.latestAudit?.verdict).toBe('pass_offline');
       expect(proj1.turnDigest?.whatGenerated).toContain('第一轮构建与测试已完成');
       expect(proj1.turnDigest?.needsUserAction).toBe(false);
+      expect(proj1).toMatchObject({
+        activeTicket: null, tickets: [{ id: historical.id }], ticketConversations: [],
+        turnDigest: { conversationId: convId }, latestAudit: { ticketId: null, conversationId: convId },
+      });
+      const detail = await client.callTool({ name: 'ui_get_ticket_detail', arguments: { projectId: 'proj-1' } });
+      expect(detail.structuredContent).toMatchObject({ ticket: null, selectedConversationId: convId });
+      const audit = await client.callTool({ name: 'ui_ticket_control', arguments: { action: 'reaudit', conversationId: convId } });
+      expect(audit.structuredContent).toMatchObject({ audit: { ticketId: null, conversationId: convId } });
+      expect(srv.store.listAuditsByTicket(historical.id)).toHaveLength(0);
+      const history = await client.callTool({ name: 'ui_get_ticket_detail', arguments: { ticketId: historical.id } });
+      expect(history.structuredContent).toMatchObject({ ticket: { id: historical.id }, selectedConversationId: 'conv-old' });
 
       // 2) 用户直接去原会话续派第 2 轮（不经 Deck，且未点 ack）：会话进入运行中，旧 digest 与旧审计立即消失
       await new Promise((r) => setTimeout(r, 20));
@@ -3853,6 +3970,10 @@ describe('SuperAgent MCP Server', () => {
         goal: '验证 B 会话',
         stage: 'person/review',
       });
+      const unrelated = await client.callTool({ name: 'ui_ticket_control',
+        arguments: { action: 'deep_audit', ticketId: tkt.id, conversationId: 'conv-man-b' } });
+      expect(unrelated.isError).toBe(true);
+      srv.store.createAssignment({ projectId: 'proj-1', ticketId: tkt.id, conversationId: 'conv-man-b' });
       const triggerOk = await client.callTool({
         name: 'ui_ticket_control',
         arguments: {
@@ -4321,7 +4442,7 @@ describe('SuperAgent MCP Server', () => {
       expect((manualRule.structuredContent as { reviseDelivery?: unknown }).reviseDelivery).toBeUndefined();
 
       // 2) deep_ai + recommendation='revise' (第 1/1 轮) -> 自动投递结构化 findings 给原 Worker，且可从 live-state/detail 查到 reviseStatus
-      const rev1 = await c1.callTool({
+      const reviseRequest = {
         name: 'ticket_audit_evidence',
         arguments: {
           ticketId: tkt.id,
@@ -4340,7 +4461,14 @@ describe('SuperAgent MCP Server', () => {
           ],
           notes: '请补单测后再审',
         },
-      });
+      };
+      const rev1 = await c1.callTool(reviseRequest);
+      const beforeRetry = srv.store.listAuditsByTicket(tkt.id, 50).length;
+      const sentBeforeRetry = deliveredMsgs.length;
+      const duplicate = await c1.callTool(reviseRequest);
+      expect(duplicate.structuredContent).toMatchObject({ deduplicated: true });
+      expect(srv.store.listAuditsByTicket(tkt.id, 50)).toHaveLength(beforeRetry);
+      expect(deliveredMsgs).toHaveLength(sentBeforeRetry);
       const rev1Sc = rev1.structuredContent as {
         audit: { id: string };
         reviseDelivery?: { deliveryId: string; status: string; delivered: boolean; round: number; maxRounds: number };
@@ -4373,10 +4501,10 @@ describe('SuperAgent MCP Server', () => {
       ).toMatchObject({ status: 'sent', round: 1 });
 
       // 对同一条 audit_revise 执行 ui_bridge_control(retry) 不应增加轮次计数
-      await c1.callTool({
+      expect((await c1.callTool({
         name: 'ui_bridge_control',
         arguments: { action: 'retry', deliveryId: rev1Sc.reviseDelivery!.deliveryId },
-      });
+      })).isError).toBe(true);
 
       await c1.close();
       await srv.close();
@@ -4437,6 +4565,10 @@ describe('SuperAgent MCP Server', () => {
         goal: 'approve 不跳过人工确认',
         stage: 'person/review',
       });
+      const mismatch = await c2.callTool({ name: 'ticket_audit_evidence',
+        arguments: { ticketId: tktApp.id, conversationId: 'conv-w-rev-ok', recommendation: 'approve' } });
+      expect(mismatch.isError).toBe(true);
+      srv.store.upsertAssignmentForConversation({ ticketId: tktApp.id, conversationId: 'conv-w-rev-ok', projectId: 'proj-1' });
       const appRes = await c2.callTool({
         name: 'ticket_audit_evidence',
         arguments: {

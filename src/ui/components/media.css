@@ -79,6 +79,15 @@
 .media-dialog::backdrop { background: #0509209c; }
 .media-dialog h2 { margin: 0 12px 0 0; font-size: 19px; }
 .review-row { flex-wrap: wrap; }
+.review-confirm {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--c-blue-bg);
+  overflow-wrap: anywhere;
+}
+.review-confirm p { margin: 0 0 10px; }
+.review-confirm .review-row { justify-content: flex-end; }
 .media-dialog button, .media-dialog select, .media-dialog textarea {
   background: var(--node-bg);
   color: var(--ink);

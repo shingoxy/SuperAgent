@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { appendBridgeLog } from '../core/bridge-log.js';
+import { appendBridgeLog, sanitizeBridgeLogText, DEFAULT_BRIDGE_LOG_MAX_BYTES } from '../core/bridge-log.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import {
   getTranscriptPath,
@@ -29,7 +29,11 @@ export interface HookPayload {
 }
 
 function appendHookLog(logPath: string, message: string): void {
+  message = sanitizeBridgeLogText(message);
   try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= DEFAULT_BRIDGE_LOG_MAX_BYTES) {
+      fs.renameSync(logPath, logPath + '.1');
+    }
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
   } catch {
@@ -102,7 +106,7 @@ export function handleHookEvent(
   try {
     const settings = loadDeckSettings(paths);
     store = openLedgerDb(settings.activeDbPath, {
-      busyTimeoutMs: opts.busyTimeoutMs ?? 800,
+      hook: true, busyTimeoutMs: opts.busyTimeoutMs ?? 800,
     });
     const assignment = store.getAssignmentByConversation(conversationId);
     const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
@@ -165,10 +169,10 @@ export function handleHookEvent(
       });
 
       // 检查本轮自最近一次 session_start 或 assignment 启动以来是否已有显式 worker_report
-      const recentStarts = store
-        .listActivityEvents({ conversationId, limit: 10 })
-        .filter((e) => e.eventType === 'session_start');
-      const sinceIso = recentStarts[0]?.createdAt ?? assignment.startedAt;
+      const lastStart = store.raw.prepare(
+        "SELECT MAX(created_at) AS ts FROM activity_events WHERE conversation_id=? AND event_type='session_start'",
+      ).get(conversationId)?.ts;
+      const sinceIso = typeof lastStart === 'string' && lastStart > assignment.startedAt ? lastStart : assignment.startedAt;
 
       if (!store.hasWorkerToolReportAfter(conversationId, sinceIso)) {
         const safeTail = tail ?? readTailSummary(txPath, 65_536);

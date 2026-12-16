@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { isOpenStage } from './ticket-stage.js';
+export { isOpenStage };
 import type {
   AttentionRecord,
   AttentionUrgency,
@@ -54,21 +56,8 @@ export const PROJECT_STATUS_PRIORITY: Readonly<Record<ProjectStatus, number>> = 
   idle: 5,
 };
 
-const OPEN_STAGES: ReadonlySet<TicketStage> = new Set([
-  'person/attention',
-  'person/blocked',
-  'person/review',
-  'working/active',
-  'working/queued',
-  'idle',
-]);
-
 export function isValidStage(value: string): value is TicketStage {
   return (TICKET_STAGES as readonly string[]).includes(value);
-}
-
-export function isOpenStage(stage: TicketStage): boolean {
-  return OPEN_STAGES.has(stage);
 }
 
 // 生成带前缀且大体按时间单调有序的实体 ID

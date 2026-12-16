@@ -231,7 +231,7 @@ describe('SQLite WAL ledger & state machine', () => {
       const row = inspectDb
         .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get() as { value: string };
-      expect(row.value).toBe('5');
+      expect(row.value).toBe('6');
 
       const asgCols = inspectDb.prepare('PRAGMA table_info(assignments)').all() as Array<{
         name: string;

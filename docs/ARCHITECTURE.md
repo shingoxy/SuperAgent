@@ -71,7 +71,7 @@
 │  ├── agents/superagent.md   (mainAgent: true — 唯一总控指挥官对话入口)     │
 │  ├── agents/auditor.md      (subagent: true  — 只读独立证据审核员)         │
 │  ├── skills/superagent/SKILL.md (工作流规范、/superagent 快捷指令)         │
-│  └── MCP App UI: ui://superagent-deck/deck.html (单文件 HTML，预算<560KB)  │
+│  └── MCP App UI: ui://superagent-deck/deck.html (单文件 HTML，阶段优化目标 <560 KiB，平台上限 10 MiB)  │
 │       ├── 左侧栏全屏 (global): 22+ 项目三主题流光矩阵 + 多Scope协同/排障队列│
 │       ├── 侧边栏分屏 (aux_pane): 紧贴 SuperAgent 右侧，联动直连或主控对话  │
 │       └── 对话内嵌卡 (inline): 调用 deck_overview 时在聊天流内嵌紧凑摘要卡  │
@@ -80,7 +80,7 @@
                                 │ (app-only 零Token)    │ (model 可见工具)
 ┌───────────────────────────────┴───────────────────────┴───────────────────┐
 │  Layer 2: 控制面、事件桥与数据层 (dist/mcp-server.mjs)                     │
-│  ├── 持久化账本 (SQLite WAL v5): ${PLUGIN_DATA}/superagent.db             │
+│  ├── 持久化账本 (SQLite WAL v6): ${PLUGIN_DATA}/superagent.db             │
 │  ├── 长期记忆与路由器: project_memories_fts + session_catalog + router.ts │
 │  ├── 内嵌事件桥与 Outbox: watcher.ts (PID+TTL租约) + bridge_deliveries    │
 │  ├── 证据抽取与分级门禁: transcript.ts + audit-risk.ts + bounded revise   │
@@ -110,7 +110,7 @@ superagent-deck/
 ├── hooks.json                 # 仅挂 SessionStart 和 Stop，命令使用相对路径 node ./dist/hook-lifecycle.mjs
 ├── agents/
 │   ├── superagent.md          # mainAgent: true，配备控制面与只读工具，负责汇总、派单、二审、拍板
-│   └── auditor.md             # subagent: true，tools 仅限只读检查与证据核对工具
+│   └── auditor.md             # subagent: true，提示词要求只读核验，未配置工具白名单
 ├── skills/
 │   └── superagent/SKILL.md    # /superagent 技能与标准汇报/派单 SOP
 └── dist/
@@ -135,7 +135,7 @@ superagent-deck/
 
 ---
 
-## 5. SQLite WAL 数据模型（`superagent.db`，Schema `v5`）
+## 5. SQLite WAL 数据模型（`superagent.db`，Schema `v6`）
 
 数据库路径优先级：`--data-dir` 参数 > `process.env.PLUGIN_DATA` > `settings.json` 指定的自定义存储目录 > `path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'superagent-deck')` 下的 `superagent.db`。
 连接时启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;`。当前实装 **`12` 张基础表 + `1` 张 FTS5 虚表**：
@@ -143,7 +143,7 @@ superagent-deck/
 ### 5.1 核心表与扩展表设计
 
 1. **`schema_meta`（元数据与单活租约）**
-   - 存放 `schema_version = '4'`、`watcher_lease`（JSON 租约：`ownerPid`, `instanceId`, `acquiredAtMs`, `expiresAtMs`，默认 TTL `30_000ms`）与 `watcher_policy_json`（持久化守护策略）。
+   - 存放 `schema_version = '6'`、`watcher_lease_json`（JSON 租约：`ownerPid`, `instanceId`, `acquiredAtMs`, `expiresAtMs`，默认 TTL `30_000ms`）与 `watcher_policy_json`（持久化守护策略）。
 
 2. **`tickets`（工单主表）**
    - `id` TEXT PK（如 `tkt_...`）、`project_id`、`project_name`、`title`、`goal`
@@ -162,7 +162,7 @@ superagent-deck/
 
 6. **`audits`（独立证据二审记录，Schema v4 结构化扩展）**
    - `id`、`ticket_id`、`conversation_id`、`verdict`（`pass_offline` | `pass_with_pending` | `incomplete` | `contradiction` | `failed`）、`evidence_json`、`notes`、`audited_at`
-   - 结构化列（替代字符串硬匹配）：`audit_tier`（`l1` | `deep_ai`）、`deep_status`（`none` | `queued` | `running` | `completed` | `failed`）、`recommendation`（`approve` | `revise` | `block`）、`requirement_summary`、`auditor_conversation_id`、`risk_level`（`none` | `low` | `medium` | `high`）、`risk_score`、`risk_reasons_json`、`findings_json`
+   - 结构化列（替代字符串硬匹配）：`audit_tier`（`rule_auto` | `manual_rule` | `deep_ai`）、`deep_status`（`none` | `queued` | `running` | `completed` | `failed`）、`recommendation`（`approve` | `revise` | `needs_human`）、`requirement_summary`、`auditor_conversation_id`、`risk_level`（`none` | `low` | `medium` | `high`）、`risk_score`、`risk_reasons_json`、`findings_json`
 
 7. **`activity_events`（轻量生命周期与异常事件流）**
    - `id` AUTOINCREMENT、`conversation_id`、`project_id`、`event_type`（含 `session_start` | `stop` | `dispatch` | `report` | `attention` | `audit` | `revise` | `bridge` 等）、`payload_json`、`created_at`
@@ -185,6 +185,9 @@ superagent-deck/
 
 `media_reviews` 按工单、会话、规范文件路径和文件指纹去重，记录版本、预审意见、人工决定及时间点。以 `media_review` 类型的事件桥记录回传原 Worker。
 
+13. **`text_results`** 保存项目答复、轮次、摘录和已阅时间。
+14. **`result_summaries`** 按成果 ID 与模型 ID 保存独立总结会话和执行状态。
+
 ## 6. MCP 工具面契约设计（1 UI 资源 + 21 注册工具）
 
 所有模型可见工具返回值控制精简（严格远低于 1 MiB 轨迹限制），大段原始轨迹、多轮会话和列表筛选由 `["app"]` 工具按需取用。
@@ -196,11 +199,11 @@ superagent-deck/
 | `deck_overview` | 在 SuperAgent 对话内渲染内联态势摘要卡 | 可选 `filter`/`limit`，返回待拍板/待验收/运行中摘要及内联 UI 数据 |
 | `project_inspect` | 查询 22+ 项目概况、近期对话与 `conversations_fts` 历史检索 | 可选 `projectId`、`query`、`limit` |
 | `ticket_dispatch` | 创建工单并派发或绑定 Worker 对话 | `projectId`、`title`、`prompt`、`model?`、`targetConversationId?`、`bindTicketId?`（支持 `direct_rpc` 与 `shell_fallback`） |
-| `ticket_audit_evidence` | 提取对话/工单证据或提交独立二审裁决与发现 | 支持 `ticketId`/`conversationId` 抽证与 `recommendation`（`approve`/`revise`/`block`）、`findings` 写入；`revise` 按 `maxAutoReviseRounds` 有界自动回推原 Worker |
+| `ticket_audit_evidence` | 提取对话/工单证据或提交独立二审裁决与发现 | 支持 `ticketId`/`conversationId` 抽证与 `recommendation`（`approve`/`revise`/`needs_human`）、`findings` 写入；`revise` 按 `maxAutoReviseRounds` 有界自动回推原 Worker |
 | `attention_resolve` | 记录用户拍板或验收决定（支持无工单普通会话） | `attentionId`/`ticketId`/`conversationId`/`projectId`、`decision`；可按策略自动向原 Worker 下发 `attention_resolved` |
 | `worker_report` | Worker 显式结构化上报进度/结果/阻塞 | `conversationId`、`kind`、`summary`、`verifiedOffline[]`、`pendingExternal[]`、`artifacts[]`、`mediaAnalysis` |
 | `worker_ask_attention` | Worker 提交唯一一个需人拍板的问题 | `conversationId`、`question`、`options?` |
-| `memory_recall` | 按查询与项目召回活跃记忆及关联会话预算包 | `query`、`projectId?`、`maxChars?`、`includeCodex?` |
+| `memory_recall` | 按查询与项目召回活跃记忆及关联会话预算包 | `query?`、`projectId?`、`kind?`、`limit?`、`budgetChars?` |
 | `memory_save` | 沉淀决策、约束、踩坑与里程碑（同 `factKey` 自动取代） | `projectId`、`kind`、`title`、`content`、`verificationTier` |
 | `memory_sync` | 全机扫描项目列表、`session_catalog` 与只读 Codex 归档 | `includeCodex?` |
 
@@ -215,6 +218,7 @@ superagent-deck/
 | `ui_settings_control` | 读取/更新授权状态、跨盘迁库、三角色默认模型、`autoAuditPolicy`、`maxAutoAuditsPerHour`、`maxAutoReviseRounds`、`themeMode` 与清理策略 |
 | `ui_bridge_control` | 事件桥状态查询、启停切换、`WatcherPolicy` 阈值与 6 个唤醒开关更新、Outbox `list_deliveries` / `retry` / `flush` |
 | `ui_get_conversation_thread` | 读取任意主控/审核/项目会话的多轮消息正文、中间步骤折叠与 `ConversationDispatchLink` 派单回执 |
+| `ui_text_results` | [文字成果](./TEXT_RESULTS.md) · 分轮阅读、已阅、原会话追问和按模型保存总结 |
 | `ui_media_review` | [成果审核](./MEDIA_REVIEW.md) · 候选、版本、原消息媒体链接、外部打开、视频时间索引、384 KiB 文件分块、预审与人工裁决 |
 | `ui_route_preview` | 输入防抖调用确定性路由器 `router.ts` 返回多候选分数、依据与高置信安全会话建议（零 Token） |
 
@@ -248,7 +252,7 @@ superagent-deck/
 
 ## 8. 运行边界、门禁与后续保留事项
 
-1. **事件桥取代独立 Sidecar**：`watcher.ts` 直接内嵌在单 MCP Server 进程内，通过 `schema_meta.watcher_lease` 抢占单活并经 `SendUserCascadeMessage` 投递；遇 `target_busy:RUNNING` 时进入 `bridge_deliveries`（`BUSY_RETRY_DELAY_MS = 5_000`），超过 `MAX_DELIVERY_ATTEMPTS = 12` 标记 `failed` 并写入 `activity_events` 与脱敏 `bridge.log`。`to_worker` 通道（人工拍板回推与 `audit_revise`）绕过对主控的小时唤醒熔断，但仍受 `maxAutoReviseRounds` 上限约束。
+1. **事件桥取代独立 Sidecar**：`watcher.ts` 直接内嵌在单 MCP Server 进程内，通过 `schema_meta.watcher_lease_json` 抢占单活并经 `SendUserCascadeMessage` 投递；遇目标忙态时进入 `bridge_deliveries`（`BUSY_RETRY_DELAY_MS = 5_000`），持续忙碌 24 小时转为可手动重试的失败项。发送失败达到 `MAX_DELIVERY_ATTEMPTS = 12` 标记 `failed` 并写入 `activity_events` 与脱敏 `bridge.log`。`to_worker` 通道（人工拍板回推与 `audit_revise`）绕过对主控的小时唤醒熔断，但仍受 `maxAutoReviseRounds` 上限约束。
 2. **明确延后的能力边界**：
    - `ExternalSourceAdapter` 外部只读数据源联邦（如 `On-Going Projects` `PROJECTS.md`、`ZeroMemory`、`Orca` 工作区状态）；
    - 冷启动 `DISABLED_BY_ADMIN` 自动调用 `RefreshMcpServers` 自愈实测；

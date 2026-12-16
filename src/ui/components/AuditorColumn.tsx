@@ -14,7 +14,8 @@ export interface AuditorColumnProps {
   readonly capabilities: HostCapabilitiesSummary;
   readonly auditorModelLabel?: string;
   readonly controlBusy?: boolean;
-  readonly onSelect: (card: ProjectDeckCard) => void;
+  readonly expanded?: boolean;
+  readonly onSelect: (card: ProjectDeckCard, conversationId?: string) => void;
   readonly onControl: (
     action: TicketControlAction,
     card: ProjectDeckCard,
@@ -40,7 +41,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
   capabilities,
   auditorModelLabel,
   controlBusy = false,
-  onSelect,
+  onSelect, expanded,
   onControl,
   onSendMessage,
   onDeepAudit,
@@ -54,7 +55,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
 
   return (
     <aside className="branch-col audit-branch" aria-label="独立审核 Agent" data-testid="auditor-column">
-      <details className="audit-panel" onKeyDown={(e) => {
+      <details open={expanded} className="audit-panel" onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.currentTarget.open = false;
           e.currentTarget.querySelector('summary')?.focus();
@@ -162,7 +163,7 @@ export const AuditorColumn: React.FC<AuditorColumnProps> = ({
               <button
                 type="button"
                 className="audit-item-btn"
-                onClick={() => onSelect(card)}
+                onClick={() => onSelect(card, audit.conversationId)}
               >
                 <div className="card-head">
                   <strong>{card.project.name}</strong>

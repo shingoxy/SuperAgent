@@ -22,6 +22,9 @@ export const DEFAULT_MAX_AUTO_REVISE_ROUNDS = 2;
 export const DEFAULT_THEME_MODE: DeckThemeMode = 'system';
 
 interface PersistedSettingsFile {
+  autoTextSummary?: boolean;
+  summaryEnabledAt?: string | null;
+  summaryModel?: string;
   memoryConsent?: MemoryConsentStatus;
   memoryConsentAt?: string | null;
   memoryStorageDir?: string | null;
@@ -37,6 +40,8 @@ interface PersistedSettingsFile {
 }
 
 export interface SaveDeckSettingsPatch {
+  readonly autoTextSummary?: boolean;
+  readonly summaryModel?: string;
   readonly memoryConsent?: MemoryConsentStatus;
   readonly memoryConsentAt?: string | null;
   readonly memoryStorageDir?: string | null;
@@ -138,6 +143,9 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
   };
 
   return {
+    autoTextSummary: raw.autoTextSummary === true,
+    summaryEnabledAt: raw.autoTextSummary === true && typeof raw.summaryEnabledAt === 'string' ? raw.summaryEnabledAt : null,
+    summaryModel: normalizeModelId(raw.summaryModel, 'flash'),
     memoryConsent: consent,
     memoryConsentAt: consentAt,
     memoryStorageDir: storageDir,
@@ -159,6 +167,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
 export function saveDeckSettings(
   paths: ResolvedPaths,
   patch: SaveDeckSettingsPatch,
+  persist = true,
 ): DeckUserSettings {
   const current = loadDeckSettings(paths);
 
@@ -232,7 +241,14 @@ export function saveDeckSettings(
       ? normalizeThemeMode(patch.themeMode)
       : normalizeThemeMode(current.themeMode);
 
+  const autoTextSummary = patch.autoTextSummary ?? current.autoTextSummary ?? false;
+  const summarySettings = {
+    autoTextSummary,
+    summaryEnabledAt: autoTextSummary ? current.summaryEnabledAt ?? new Date().toISOString() : null,
+    summaryModel: normalizeModelId(patch.summaryModel, current.summaryModel || 'flash'),
+  };
   const toPersist: PersistedSettingsFile = {
+    ...summarySettings,
     memoryConsent: nextConsent,
     memoryConsentAt: nextConsentAt,
     memoryStorageDir: nextStorageDir,
@@ -248,9 +264,15 @@ export function saveDeckSettings(
   };
 
   fs.mkdirSync(paths.dataDir, { recursive: true });
-  fs.writeFileSync(getSettingsFilePath(paths.dataDir), JSON.stringify(toPersist, null, 2), 'utf8');
+  if (persist) {
+    const target = getSettingsFilePath(paths.dataDir);
+    const tmp = target + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(toPersist, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
+  }
 
   return {
+    ...summarySettings,
     memoryConsent: nextConsent,
     memoryConsentAt: nextConsentAt,
     memoryStorageDir: nextStorageDir,
@@ -268,29 +290,8 @@ export function saveDeckSettings(
   };
 }
 
-function isSameFsPath(a: string, b: string): boolean {
+export function isSameFsPath(a: string, b: string): boolean {
   const ra = path.resolve(a);
   const rb = path.resolve(b);
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-}
-
-// 切换存储目录时先刷盘并关闭当前库句柄，再平滑迁移既有 superagent.db
-export function migrateLedgerDbIfNeeded(
-  fromDbPath: string,
-  toDbPath: string,
-  closeCurrent?: () => void,
-): { readonly migrated: boolean; readonly targetPath: string } {
-  if (isSameFsPath(fromDbPath, toDbPath)) {
-    return { migrated: false, targetPath: toDbPath };
-  }
-
-  fs.mkdirSync(path.dirname(toDbPath), { recursive: true });
-  closeCurrent?.();
-
-  if (fs.existsSync(fromDbPath) && !fs.existsSync(toDbPath)) {
-    fs.copyFileSync(fromDbPath, toDbPath);
-    return { migrated: true, targetPath: toDbPath };
-  }
-
-  return { migrated: false, targetPath: toDbPath };
 }

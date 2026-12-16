@@ -690,6 +690,49 @@ afterEach(async () => {
 });
 
 describe('SuperAgent Deck UI', () => {
+  it.each(['completed', 'stopped', 'dropped', 'working/queued', 'person/review'] as const)(
+    'targets the current conversation or open ticket for audit and default detail (%s)',
+    async stage => {
+      const base = makeCard('p_target', 'Target', 'review', { withAudit: false });
+      const ticket = { ...base.activeTicket!, stage, activeAssignmentId: stage === 'working/queued' ? null : 'asg' };
+      const bound = stage === 'person/review';
+      const open = bound || stage === 'working/queued';
+      const card: ProjectDeckCard = {
+        ...base, activeTicket: ticket, tickets: [ticket], latestReport: null, liveSnapshots: [],
+        ticketConversations: bound ? [{ ticketId: ticket.id, conversationId: 'bound' }] : [],
+        turnDigest: {
+          conversationId: 'new', title: '当前普通会话', whatGenerated: '本轮产出', actionNeeded: '确认',
+          needsUserAction: true, modifiedFilesCount: 0, commandsCount: 0, finishedAt: ticket.updatedAt, acknowledged: false,
+        },
+      };
+      const state = makeMockState([card], 'global');
+      const mock = createMockBridge({
+        state, surfaceHint: 'global',
+        capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false },
+      });
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+      });
+      const click = async (label: string) => {
+        const btn = Array.from(container!.querySelectorAll<HTMLButtonElement>('.audit-item button'))
+          .find(b => b.textContent?.trim() === label);
+        expect(btn).toBeDefined();
+        await act(async () => { btn!.click(); });
+      };
+      const expected = {
+        ticketId: open ? ticket.id : undefined,
+        conversationId: bound ? 'bound' : open ? undefined : 'new',
+      };
+      await click('执行对拍审核');
+      await click('对照');
+      expect(mock.controlTicket).toHaveBeenCalledWith(expect.objectContaining({ action: 'reaudit', ...expected }));
+      expect(mock.getTicketDetail).toHaveBeenCalledWith(expect.objectContaining({ projectId: card.project.id, ...expected }));
+    },
+  );
+
   it('hides conversation buttons in global surface and enables them in aux_pane', async () => {
     const cards = [makeCard('p1', 'DemoProject', 'working')];
     const state = makeMockState(cards, 'global');
@@ -2436,7 +2479,13 @@ describe('SuperAgent Deck UI', () => {
   });
 
   it('enforces Apple Liquid Glass split-pane separation, GPU layer discipline, and accessibility fallbacks', () => {
-    const rawCss = fs.readFileSync(path.resolve(__dirname, '../../src/ui/styles.css'), 'utf8');
+    const rawCss = ['styles.css', 'dispatch.css', 'components/media.css']
+      .map(name => fs.readFileSync(path.resolve(__dirname, '../../src/ui', name), 'utf8')).join('\n');
+    for (const block of rawCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (/\.(?:deck-right-col|worker-node|fx-working|media-strip|review-thumb)\b/.test(block[1]!)) {
+        expect(block[2]).not.toMatch(/backdrop-filter:\s*(?!none\b)blur/);
+      }
+    }
     const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
     const ruleBody = (selector: string): string => {
       const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

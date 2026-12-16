@@ -114,6 +114,8 @@ export interface UiSettingsControlInput {
   readonly memoryStorageDir?: string | null;
   readonly masterConversationId?: string | null;
   readonly autoLlmAudit?: boolean;
+  readonly autoTextSummary?: boolean;
+  readonly summaryModel?: string;
   readonly autoAuditPolicy?: AutoAuditPolicy;
   readonly maxAutoAuditsPerHour?: number;
   readonly maxAutoReviseRounds?: number;
@@ -171,6 +173,7 @@ export interface BridgeCallbacks {
 
 export interface DeckBridge {
   mediaReview?(input: import('../core/types.js').MediaRequest): Promise<import('../core/types.js').MediaResponse>;
+  textResults?(input: import('../core/types.js').ResultRequest): Promise<import('../core/types.js').ResultResponse>;
   connect(): Promise<{
     readonly capabilities: HostCapabilitiesSummary;
     readonly surfaceHint: DeckSurface;
@@ -233,7 +236,8 @@ function localPathToFileUri(localPath: string): string {
 const appliedHostVarKeys = new Set<string>();
 let currentAppliedTheme: 'light' | 'dark' | null = null;
 let currentDeckThemeMode: DeckThemeMode = 'system';
-let lastObservedHostTheme: 'light' | 'dark' = 'light';
+let lastObservedHostTheme: 'light' | 'dark' =
+  typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 
 export function resolveEffectiveDeckTheme(
   mode: DeckThemeMode,
@@ -424,12 +428,12 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
       await app.connect();
       connected = true;
       const hostCtx = app.getHostContext();
-      const applied = applyThemeContext(hostCtx);
+      applyThemeContext(hostCtx);
       const mql =
         typeof window !== 'undefined' && typeof window.matchMedia === 'function'
           ? window.matchMedia('(prefers-color-scheme: dark)')
           : null;
-      if (!applied && mql) {
+      if (!hostCtx?.theme && !hostCtx?.styles?.variables?.['--color-background-primary'] && !hostCtx?.styles?.variables?.['--color-background-secondary'] && mql) {
         applyThemeContext({ theme: mql.matches ? 'dark' : 'light' });
       }
       if (mql && !removeSystemThemeListener) {
@@ -600,6 +604,16 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error(textMsg || 'ui_bridge_control 操作失败');
       }
       return res.structuredContent as unknown as UiBridgeControlResult;
+    },
+
+    async textResults(input) {
+      const args = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+      const res = await app.callServerTool({ name: 'ui_text_results', arguments: args });
+      if (res.isError || !res.structuredContent) {
+        const part = res.content?.find(p => p.type === 'text');
+        throw new Error(part?.type === 'text' ? String(part.text) : '无法读取文字成果');
+      }
+      return res.structuredContent;
     },
 
     async mediaReview(input) {

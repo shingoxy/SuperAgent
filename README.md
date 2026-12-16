@@ -6,6 +6,12 @@
 
 ---
 
+## 文字成果中心
+
+项目普通会话和已派单会话完成后，左侧主控与右侧项目卡会显示最新未读摘录。打开「成果中心」可按项目回看每轮完整答复、追问原会话、复制全文或保存选中的结论。标记已阅不改变工单验收状态。
+
+本地摘录不调用模型。二次总结默认关闭，可在「模型与记忆」中单独选择总结模型，或在「模型对比」中手动比较不同模型与原文。详见[文字成果中心与费用说明](./docs/TEXT_RESULTS.md)。
+
 ## 图片与视频审核
 
 Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多少图片和视频待审。点击右侧项目卡上的缩略图，就能直接选中对应版本，无需切回原会话。
@@ -51,11 +57,15 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 - **零侵入态势感知与多信号路由**
   - 以 `{ readOnly: true }` 只读读取 `conversation_summaries.db`，并通过字节游标增量尾读 `transcript.jsonl`（安全处理并发半行），实时提取当前工具动作与「静默超时卡弹窗」告警。
   - 内置确定性多信号路由器 `router.ts` 与零 Token 预览接口 `ui_route_preview`，融合项目名称、路径边界、FTS5 长期记忆与会话活跃度识别跨项目意图并抑制误高置信路由。
+- **会话与工单归属**
+  - 二审回传按目标会话查找绑定工单。项目卡中的其他活跃工单不会代替该绑定。主控聊天根据回传标题显示项目，正文引用的路由分数不会额外生成项目标签。
+  - 已派单的 Worker 上报进度或请求拍板时应携带原始 `ticketId`。工单与会话不匹配时停止上报并检查绑定。
 - **风险分级独立二审与有界自动整改**
   - `audit-risk.ts` 对改动文件做确定性风险分级（纯文档变更走 L1 自动放行）；中高风险改动按小时熔断配额拉起独立 `auditor` 只读子 Agent 核对真实命令、退出码与文件改动，严格区分「离线验证通过」与「真机/硬件/人工目视待验」。
   - 独立二审给出 `revise` 结论时，支持按 `maxAutoReviseRounds`（`1..5`，默认 `2`）自动将结构化 `findings` 退回原 Worker 整改；达到轮次上限或目标会话失效时自动升级为 `person/attention` 交由人工拍板。
 - **防忙丢 Outbox 事件桥与轻量生命周期 Hook**
-  - 后台事件桥 `watcher.ts` 直接内嵌于 `dist/mcp-server.mjs`，通过 SQLite `schema_meta.watcher_lease`（PID + TTL）实现单活抢占，并经 `bridge_deliveries` Outbox 队列处理目标忙态延迟补发、人工拍板回推原 Worker 与高优唤醒；配套按 `512 KB` 自动轮转的脱敏 `bridge.log`。
+  - 后台事件桥 `watcher.ts` 直接内嵌于 `dist/mcp-server.mjs`，通过 SQLite `schema_meta.watcher_lease_json`（PID + TTL）实现单活抢占，并经 `bridge_deliveries` Outbox 队列处理目标忙态延迟补发、人工拍板回推原 Worker 与高优唤醒；配套按 `512 KB` 自动轮转的脱敏 `bridge.log`。
+  - 事件桥按入队先后分批处理已到期消息，同一条消息由一个投递者抢占。目标持续忙碌 24 小时后进入失败列表，可在事件桥手动重试。已发送消息不能重复重试。
   - `hooks.json` 仅挂载低频 `SessionStart` 与 `Stop`（`< 50ms` 预算，严格 fail-open），绝不拦截高频工具调用。
 - **跨项目长期记忆与会话目录**
   - 基于 `project_memories` 与 `project_memories_fts`（FTS5 `unicode61` + 中文 2-gram 自动回退）持久化项目决策、背景约束与踩坑经验（同 `factKey` 自动版本取代），支持只读索引全机项目与历史归档。
@@ -69,8 +79,8 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 | 层级 / 模块 | 实现形态与规模说明 |
 | :--- | :--- |
 | **交互与表现层** | `agents/superagent.md`（`mainAgent`）、`agents/auditor.md`（只读 `subagent`）、`skills/superagent/SKILL.md`（`/superagent`）与单文件 MCP App UI `ui://superagent-deck/deck.html` |
-| **MCP 工具面** | 总计 **21 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **10 个纯前端零 Token 工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview`、`ui_media_review` |
-| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v5`**，零 C++ 原生依赖）：<br>**12 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
+| **MCP 工具面** | 总计 **22 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **11 个仅前端可用工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview`、`ui_media_review`、`ui_text_results` |
+| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v6`**，零 C++ 原生依赖）：<br>**14 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`、`text_results`、`result_summaries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
 | **生命周期 Hook** | `dist/hook-lifecycle.mjs`（仅挂载 `SessionStart` 与 `Stop`，异步写状态并 fail-open 退出） |
 
 ### 三目录严格分离约定
@@ -121,7 +131,7 @@ pnpm run deploy:local
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [AGENTS.md](./AGENTS.md) | 技术栈基线、编码偏好、Antigravity 数据边界、UI 显存纪律与 MCP Apps 强制约束 |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v5`、21 个 MCP 工具契约与流光视觉规范 |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v6`、22 个 MCP 工具契约与流光视觉规范 |
 | [docs/MEDIA_REVIEW.md](./docs/MEDIA_REVIEW.md) | 图片与视频上报示例、版本对照、审核回传、历史候选及隐私边界 |
 | [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) / [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) | 第一阶段（M0–M5）实施拆解、成果清单与交接摘要 |
 | [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) / [PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md) | 第二阶段（内嵌 Outbox 事件桥、风险分级二审、`v4` Schema、多信号路由）计划与总结 |
