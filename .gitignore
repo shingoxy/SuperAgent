@@ -8,3 +8,4 @@ dist-plugin/
 .vite/
 coverage/
 tmp/
+/AGENTS.md
