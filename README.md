@@ -1,4 +1,4 @@
-# SuperAgent Deck (`superagent-deck`)
+# SuperAgent Deck 1.0.0 (`superagent-deck`)
 
 一个运行在 **Antigravity** 内部的多项目统一指挥官与嵌入式流光实时态势工作台（**MCP Server + MCP App UI + 定制 Agent + 轻量 Hook**）。
 

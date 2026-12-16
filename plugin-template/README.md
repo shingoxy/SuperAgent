@@ -1,4 +1,4 @@
-# SuperAgent Deck (`superagent-deck`)
+# SuperAgent Deck 1.0.0 (`superagent-deck`)
 
 面向单人同时推进 20+ Antigravity 项目的流光实时态势指挥台与跨项目调度插件。
 
