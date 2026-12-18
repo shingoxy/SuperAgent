@@ -491,6 +491,9 @@ describe('SuperAgent MCP Server', () => {
     try {
       // open_deck({}) 不再强制覆写 viewHint='aux_pane'，交由前端按宿主能力识别 global/aux_pane
       const openEmpty = await client.callTool({ name: 'open_deck', arguments: {} });
+      expect(openEmpty.structuredContent).toMatchObject({ initialFilter: 'attention' });
+      const openAll = await client.callTool({ name: 'open_deck', arguments: { filter: 'all' } });
+      expect(openAll.structuredContent).toMatchObject({ initialFilter: 'all' });
       expect(openEmpty.isError).not.toBe(true);
       const openSc = openEmpty.structuredContent as {
         viewHint?: string;
@@ -577,6 +580,22 @@ describe('SuperAgent MCP Server', () => {
         attentionQueue: Array<{ id: string }>;
       };
       expect(liveSc.kpis.attention).toBe(1);
+      const ticketId = rpcSc.ticket.id;
+      const ask = (question: string) => client.callTool({
+        name: 'worker_ask_attention',
+        arguments: { conversationId: 'conv-rpc-1', ticketId, question, options: ['使用默认', '加大步长'] },
+      });
+      const lateReport = (kind: string) => client.callTool({
+        name: 'worker_report', arguments: { conversationId: 'conv-rpc-1', ticketId, kind, summary: '迟到上报' },
+      });
+      expect((await ask('是否使用默认增益步长？')).structuredContent)
+        .toMatchObject({ attention: { id: liveSc.attentionQueue[0]!.id } });
+      expect((await ask('另一个问题？')).isError).toBe(true);
+      expect(srv.store.listAttentions({ ticketId, status: 'pending' })).toHaveLength(1);
+      expect(srv.store.listActivityEvents({ projectId: 'proj-1' }).filter(e => e.eventType === 'attention')).toHaveLength(1);
+      for (const kind of ['progress', 'ready', 'blocked', 'dropped']) expect((await lateReport(kind)).isError).toBe(true);
+      expect(srv.store.getTicket(ticketId)?.stage).toBe('person/attention');
+      expect(srv.store.listReportsByTicket(ticketId)).toHaveLength(1);
 
       await client.callTool({
         name: 'attention_resolve',
@@ -587,7 +606,11 @@ describe('SuperAgent MCP Server', () => {
         },
       });
 
-      const readyRes = await client.callTool({
+      expect((await client.callTool({ name: 'attention_resolve', arguments: {
+        attentionId: liveSc.attentionQueue[0]!.id, decision: 'reject',
+      } })).isError).toBe(true);
+      expect(srv.store.getTicket(ticketId)?.stage).toBe('working/active');
+      const submitReady = () => client.callTool({
         name: 'worker_report',
         arguments: {
           conversationId: 'conv-rpc-1',
@@ -599,6 +622,11 @@ describe('SuperAgent MCP Server', () => {
           pendingExternal: ['外部硬件真机验收'],
         },
       });
+      const readyRes = await submitReady();
+      expect((await submitReady()).isError).toBe(true);
+      expect((await lateReport('progress')).isError).toBe(true);
+      expect(srv.store.getTicket(ticketId)?.stage).toBe('person/review');
+      expect(srv.store.listReportsByTicket(ticketId)).toHaveLength(2);
       const readySc = readyRes.structuredContent as {
         audit?: { verdict: string; notes: string };
       };
@@ -673,6 +701,9 @@ describe('SuperAgent MCP Server', () => {
         arguments: { action: 'approve', ticketId: rpcSc.ticket.id },
       });
       expect(srv.store.getTicket(rpcSc.ticket.id)?.stage).toBe('completed');
+      expect((await lateReport('progress')).isError).toBe(true);
+      expect((await ask('重新打开？')).isError).toBe(true);
+      expect(srv.store.getTicket(ticketId)?.stage).toBe('completed');
 
       // role='superagent' 统筹派单：注入 /superagent 编排契约与 superagent-orchestrate 标签
       const saDispatch = await client.callTool({

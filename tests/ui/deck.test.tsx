@@ -733,6 +733,14 @@ describe('SuperAgent Deck UI', () => {
     },
   );
 
+  async function showFullWorkspace() {
+    expect(container!.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    const all = [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
+      .find(b => b.textContent?.includes('全部'));
+    await act(async () => { all!.click(); });
+    expect(container!.querySelector('.filter-pill.is-active')?.textContent).toContain('全部');
+  }
+
   it('hides conversation buttons in global surface and enables them in aux_pane', async () => {
     const cards = [makeCard('p1', 'DemoProject', 'working')];
     const state = makeMockState(cards, 'global');
@@ -753,6 +761,9 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => globalMock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    expect(container.querySelector('.fx-working')).toBeNull();
+    expect(container.querySelector('[data-testid="empty-active-state"]')?.textContent).toContain('当前没有需要你处理的事项');
+    await showFullWorkspace();
 
     expect(container.textContent).not.toContain('发给 SuperAgent 二审');
     expect(container.textContent).not.toContain('附加为上下文');
@@ -993,6 +1004,36 @@ describe('SuperAgent Deck UI', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   });
 
+  it('shows only decisions, overdue work, pending media and actionable results by default', async () => {
+    const cards = [
+      makeCard('busy', 'Busy', 'working'), makeCard('ordinary', 'Ordinary', 'idle'),
+      makeCard('reply', 'Reply', 'idle'), makeCard('media', 'Media', 'idle'),
+      makeCard('late', 'Late', 'working', { heartbeatOverdue: true }), makeCard('decision', 'Decision', 'attention'),
+    ];
+    const state: DeckLiveState = {
+      ...makeMockState(cards, 'global'),
+      mediaPending: [{ projectId: 'media', conversationId: 'm', images: 1, videos: 0, firstId: 'image' }],
+      textInbox: { unread: 2, latest: ['reply', 'ordinary'].map(id => ({
+        id, projectId: id, projectName: id, conversationId: id, ticketId: null, step: 1, title: id,
+        excerpt: id, chars: 5, finishedAt: new Date().toISOString(), readAt: null, needsAction: id === 'reply',
+      })) },
+    };
+    const mock = createMockBridge({ state, surfaceHint: 'global',
+      capabilities: { canCallTools: true, canMessage: false, canUpdateContext: false } });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
+    });
+    const visible = () => [...container!.querySelectorAll('[data-testid="parallel-dept-grid"] .branch-project')]
+      .map(el => el.getAttribute('data-project-id')).sort();
+    expect(visible()).toEqual(['decision', 'late', 'media', 'reply']);
+    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理 (4)');
+    await showFullWorkspace();
+    expect(visible()).toEqual(['busy', 'decision', 'late', 'media', 'ordinary', 'reply']);
+  });
+
   it('renders empty active state cleanly when all projects are idle', async () => {
     const state = makeMockState([], 'global');
     const mock = createMockBridge({
@@ -1143,6 +1184,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
 
     const promptInput = container.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;
     const submitBtn = container.querySelector('[data-testid="composer-submit-btn"]') as HTMLButtonElement;
@@ -1342,6 +1384,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
 
     const statsEl = container.querySelector('[data-testid="hub-memory-stats"]');
     expect(statsEl?.textContent).toContain('记忆 4');
@@ -1839,6 +1882,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
 
     const w0 = container.querySelector('[data-node-id="worker-p_multi-conv_765b3d03-4942-4ecd-8500-d6008588ccb7"]');
     const w1 = container.querySelector('[data-node-id="worker-p_multi-snap_49177c9c-cb73-43c1-aa6f-00a33dd2abdb"]');
@@ -1889,6 +1933,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={ackedState} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
     expect(
       container.querySelector('[data-node-id="worker-p_multi-conv_765b3d03-4942-4ecd-8500-d6008588ccb7"]'),
     ).not.toBeNull();
@@ -2042,6 +2087,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
 
     expect(container.querySelector('[data-testid="highlight-banner"]')).toBeNull();
     expect(container.querySelector('[data-testid="triage-note"]')?.textContent).toContain(
@@ -2194,6 +2240,7 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
+    await showFullWorkspace();
 
     expect(container.querySelector('[data-testid="deck-split-shell"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="composer-advanced-panel"]')).toBeNull();
@@ -2486,7 +2533,7 @@ describe('SuperAgent Deck UI', () => {
         expect(block[2]).not.toMatch(/backdrop-filter:\s*(?!none\b)blur/);
       }
     }
-    const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = rawCss.replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '');
     const ruleBody = (selector: string): string => {
       const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const m = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
@@ -3123,6 +3170,7 @@ describe('SuperAgent Deck UI', () => {
       await act(async () => {
         root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
       });
+      await showFullWorkspace();
 
       // 1) 重开恢复 Aurora 极光主题，且宿主切换 light 不覆盖手选主题
       expect(document.documentElement.getAttribute('data-deck-theme')).toBe('aurora');
@@ -3785,6 +3833,7 @@ describe('SuperAgent Deck UI', () => {
     await act(async () => {
       root!.render(<App bridgeFactory={() => mock.bridge} initialState={state} pollIntervalMs={0} />);
     });
+    await showFullWorkspace();
 
     // 1) 在主控写一段未发送草稿与附件，随后打开 A 空直聊直接返回（空直聊不回传，主控草稿与附件保持完整）
     const masterInput = rootEl.querySelector('[data-testid="composer-prompt-input"]') as HTMLTextAreaElement;

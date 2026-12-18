@@ -616,6 +616,11 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    await act(async () => {
+      [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
+        .find(b => b.textContent?.includes('全部'))!.click();
+    });
 
     expect(container.querySelectorAll('[data-testid="parallel-dept-grid"] .branch-project')).toHaveLength(6);
     expect(container.textContent).toContain('嵌入式硬件自动化标定与光学稳像闭环平台OISCal');
@@ -664,6 +669,11 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
           pollIntervalMs={0}
         />,
       );
+    });
+    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    await act(async () => {
+      [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
+        .find(b => b.textContent?.includes('全部'))!.click();
     });
     expect(container.querySelector('.deck-root.surface-inline')).not.toBeNull();
     expect(container.querySelectorAll('.project-branches-grid .branch-project')).toHaveLength(5);

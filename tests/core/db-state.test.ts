@@ -30,6 +30,42 @@ afterEach(() => {
 });
 
 describe('SQLite WAL ledger & state machine', () => {
+  it('serializes attention retries across ledger connections and retains the first decision', () => {
+    const file = makeTempDbPath();
+    const first = openLedgerDb(file);
+    const second = openLedgerDb(file);
+    try {
+      const ticket = first.createTicket({ projectId: 'p', projectName: 'P', title: '测试', goal: '测试' });
+      const input = { ticketId: ticket.id, conversationId: 'c', question: '是否继续？' };
+      const pending = first.createAttention(input);
+      expect(second.createAttention(input).id).toBe(pending.id);
+      expect(() => second.createAttention({ ...input, question: '是否修改？' })).toThrow('已有待拍板');
+      first.resolveAttention(pending.id, 'resolved', '继续');
+      expect(() => second.resolveAttention(pending.id, 'dismissed', '忽略')).toThrow('已处理');
+      expect(second.getAttention(pending.id)?.resolution).toBe('继续');
+      expect(second.createAttention({ ...input, question: '是否修改？' }).id).not.toBe(pending.id);
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  it.each(['completed', 'stopped', 'dropped'] as const)('protects %s until explicitly reopened', stage => {
+    const db = openLedgerDb(makeTempDbPath());
+    try {
+      const { id } = db.createTicket({ projectId: 'p', projectName: 'P', title: '测试', goal: '测试', stage });
+      for (const next of ['working/active', 'working/queued', 'person/review', 'person/attention'] as const) {
+        expect(() => db.updateTicketStage(id, next)).toThrow('已结束');
+      }
+      expect(db.getTicket(id)?.stage).toBe(stage);
+      expect(db.updateTicketStage(id, 'working/queued', undefined, 'requeue')?.stage).toBe('working/queued');
+      db.updateTicketStage(id, 'stopped');
+      expect(db.updateTicketStage(id, 'working/active', undefined, 'resume')?.stage).toBe('working/active');
+    } finally {
+      db.close();
+    }
+  });
+
   it('supports full ticket/assignment/report/attention/audit lifecycle and cascade delete', () => {
     const db = openLedgerDb(makeTempDbPath());
     try {

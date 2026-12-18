@@ -450,6 +450,9 @@ export async function dispatchTicket(
       throw new Error(`未找到待绑定的工单: ${bindTicketId}`);
     }
 
+    if (!isOpenStage(existing.stage) || existing.stage.startsWith('person/')) {
+      throw new Error('工单已结束或等待人工处理，请先恢复或重新排队');
+    }
     const actualProject = getConversationSummary(paths.summariesDbPath, convId)?.projectId
       || store.getAssignmentByConversation(convId)?.projectId;
     if (actualProject && existing.projectId !== 'outside-of-project' && actualProject !== existing.projectId) {
@@ -493,19 +496,22 @@ export async function dispatchTicket(
       startStepIndex = prevAsg.startStepIndex;
     }
 
-    const assignment = store.upsertAssignmentForConversation({
-      ticketId: reconciled.ticket.id,
-      conversationId: convId,
-      projectId: reconciled.ticket.projectId,
-      status: 'running',
-      startStepIndex,
-    });
-    const updatedTicket = store.updateTicketStage(
-      reconciled.ticket.id,
-      'working/active',
-      assignment.id,
-    )!;
+    const { assignment, updatedTicket } = store.writeAtomic(() => {
+      const assignment = store.upsertAssignmentForConversation({
+        ticketId: reconciled.ticket.id,
+        conversationId: convId,
+        projectId: reconciled.ticket.projectId,
+        status: 'running',
+        startStepIndex,
+      });
+      const updatedTicket = store.updateTicketStage(
+        reconciled.ticket.id,
+        'working/active',
+        assignment.id,
+      )!;
 
+      return { assignment, updatedTicket };
+    });
     if (input.deliverPrompt === true) {
       const hbMin = Math.max(1, Math.round(updatedTicket.heartbeatIntervalSec / 60));
       const useSuperAgent =

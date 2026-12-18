@@ -144,7 +144,7 @@ export const App: React.FC<AppProps> = ({
   }, [snapshot]);
   const [surface, setSurface] = useState<DeckSurface>(initialState?.viewHint ?? initialSurface);
   const [capabilities, setCapabilities] = useState<HostCapabilitiesSummary>(initialCapabilities);
-  const [filter, setFilter] = useState<FilterKey>('all');
+  const [filter, setFilter] = useState<FilterKey>('needs_action');
   const [auxTab, setAuxTab] = useState<'workers' | 'auditor'>('workers');
   const [showIdle, setShowIdle] = useState(false);
   const [idleSearch, setIdleSearch] = useState('');
@@ -943,16 +943,20 @@ export const App: React.FC<AppProps> = ({
     if (!ok) setNoticeMsg(`无法在侧栏打开路径: ${localPath}`);
   }, []);
 
-  const { activeCards, idleCards, filteredIdleCards } = useMemo(() => {
+  const { activeCards, idleCards, filteredIdleCards, actionCount } = useMemo(() => {
     const all = liveState?.projects ?? [];
     const active: ProjectDeckCard[] = [];
     const idle: ProjectDeckCard[] = [];
+    let actionCount = 0;
 
     for (const card of all) {
       const needsMedia = liveState?.mediaPending?.some((m) => m.projectId === card.project.id);
       const hasText = liveState?.textInbox?.latest.some(m => m.projectId === card.project.id);
+      const needsAction = card.attentionAssessment.highlighted || needsMedia ||
+        liveState?.textInbox?.latest.some(m => m.projectId === card.project.id && m.needsAction && !m.readAt);
+      if (needsAction) actionCount++;
       if (filter === 'needs_action') {
-        if (card.attentionAssessment.highlighted || needsMedia) active.push(card);
+        if (needsAction) active.push(card);
       } else if (filter === 'blocked') {
         if (card.status === 'blocked' || card.status === 'stalled' || card.heartbeatOverdue) {
           active.push(card);
@@ -973,7 +977,7 @@ export const App: React.FC<AppProps> = ({
       ? idle.filter((c) => c.project.name.toLowerCase().includes(q))
       : idle;
 
-    return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle };
+    return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle, actionCount };
   }, [liveState, filter, idleSearch]);
 
   const handleToggleThreadFilter = useCallback((projectId: string) => {
@@ -1702,8 +1706,6 @@ export const App: React.FC<AppProps> = ({
     const mem = liveState?.memoryStats;
     const settings = liveState?.settings;
     const blockedCount = kpis ? kpis.blockedOrStalled + kpis.reportOverdue : 0;
-    const actionCount = liveState?.projects.filter((c) =>
-      c.attentionAssessment.highlighted || mediaProjects.has(c.project.id)).length ?? 0;
     const statsTitle = kpis
       ? `活跃对话 ${kpis.activeConversations}${
           mem ? ` · 记忆 ${mem.totalActiveMemories} · 会话 ${mem.indexedSessionsCount}` : ''
@@ -1941,9 +1943,11 @@ export const App: React.FC<AppProps> = ({
         data-testid="empty-active-state"
         style={{ textAlign: 'center', padding: '18px 14px', width: '100%' }}
       >
-        <div>当前筛选下暂无活跃或需处理项目</div>
+        <div>{filter === 'needs_action' ? '当前没有需要你处理的事项' : '当前筛选下暂无活跃或需处理项目'}</div>
         <div className="card-meta">
-          {idleCards.length > 0
+          {filter === 'needs_action'
+            ? '选择「全部」查看完整工作台。'
+            : idleCards.length > 0
             ? `下方折叠索引收纳了 ${idleCards.length} 个空闲项目，可随时展开查看。`
             : '派发任务或启动对话后，各项目将在此并列呈现在组织树上。'}
         </div>
@@ -2020,7 +2024,7 @@ export const App: React.FC<AppProps> = ({
           close={() => { setMediaTicket(undefined); setMediaProject(null); }} refresh={refreshLiveState} />}
         <div className="project-branches-grid" style={{ marginTop: 12 }}>
           {topInline.length === 0 ? (
-            <div className="card-meta">当前所有项目均处于平稳空闲状态。</div>
+            <div className="card-meta">当前筛选下暂无项目。</div>
           ) : (
             topInline.map((card, idx) => (
               <ProjectCard

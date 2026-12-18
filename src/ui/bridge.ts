@@ -399,7 +399,7 @@ export function applyThemeContext(
 }
 
 export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge {
-  const app = new App({ name: 'SuperAgent Deck', version: '1.0.0' }, {});
+  const app = new App({ name: 'SuperAgent Deck', version: '1.0.1' }, {});
   let connected = false;
   let inFlightLiveState: Promise<DeckLiveState> | null = null;
   let removeSystemThemeListener: (() => void) | null = null;

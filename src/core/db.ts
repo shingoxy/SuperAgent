@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sanitizeFtsQuery } from './antigravity-read.js';
 import { isPidAlive } from './ls-discovery.js';
-import { createId, STAGE_PRIORITY } from './state-machine.js';
+import { createId, isOpenStage, STAGE_PRIORITY } from './state-machine.js';
 import type {
   ActivityEventRecord,
   ActivityEventType,
@@ -596,11 +596,12 @@ export interface SearchMemoriesOptions {
 export interface LedgerStore {
   readonly dbPath: string;
   readonly raw: DatabaseSync;
+  writeAtomic<T>(fn: () => T): T;
   close(): void;
   createTicket(input: CreateTicketInput): TicketRecord;
   getTicket(ticketId: string): TicketRecord | null;
   listTickets(filter?: { projectId?: string; stages?: readonly TicketStage[] }): TicketRecord[];
-  updateTicketStage(ticketId: string, stage: TicketStage, activeAssignmentId?: string | null): TicketRecord | null;
+  updateTicketStage(ticketId: string, stage: TicketStage, activeAssignmentId?: string | null, control?: 'resume' | 'requeue' | 'decision'): TicketRecord | null;
   updateTicketProject(ticketId: string, projectId: string, projectName: string): TicketRecord | null;
   setTicketPinned(ticketId: string, pinned: boolean): TicketRecord | null;
   deleteTicket(ticketId: string): boolean;
@@ -811,6 +812,7 @@ export function openLedgerDb(
   return {
     dbPath,
     raw: db,
+    writeAtomic,
     close(): void {
       try {
         if (!opts.hook) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -880,20 +882,36 @@ export function openLedgerDb(
       ticketId: string,
       stage: TicketStage,
       activeAssignmentId?: string | null,
+      control?: 'resume' | 'requeue' | 'decision',
     ): TicketRecord | null {
-      const now = nowIso();
-      if (activeAssignmentId !== undefined) {
-        db.prepare(
-          'UPDATE tickets SET stage = ?, active_assignment_id = ?, updated_at = ? WHERE id = ?',
-        ).run(stage, activeAssignmentId, now, ticketId);
-      } else {
-        db.prepare('UPDATE tickets SET stage = ?, updated_at = ? WHERE id = ?').run(
-          stage,
-          now,
-          ticketId,
-        );
-      }
-      return getTicket(ticketId);
+      return writeAtomic(() => {
+        const ticket = getTicket(ticketId);
+        if (!ticket) return null;
+        const reopen = (control === 'resume' && stage === 'working/active') ||
+          (control === 'requeue' && stage === 'working/queued');
+        if (!isOpenStage(ticket.stage) && ticket.stage !== stage && !reopen) {
+          throw new Error('工单已结束，请显式恢复或重新排队');
+        }
+        if (!control && stage === 'working/active' && ticket.stage.startsWith('person/')) {
+          throw new Error('工单等待人工处理，不能自动恢复');
+        }
+        if (!control && stage !== 'person/attention' && ticket.stage === 'person/attention') {
+          throw new Error('工单等待拍板，不能覆盖当前状态');
+        }
+        const now = nowIso();
+        if (activeAssignmentId !== undefined) {
+          db.prepare(
+            'UPDATE tickets SET stage = ?, active_assignment_id = ?, updated_at = ? WHERE id = ?',
+          ).run(stage, activeAssignmentId, now, ticketId);
+        } else {
+          db.prepare('UPDATE tickets SET stage = ?, updated_at = ? WHERE id = ?').run(
+            stage,
+            now,
+            ticketId,
+          );
+        }
+        return getTicket(ticketId);
+      });
     },
 
     updateTicketProject(ticketId: string, projectId: string, projectName: string): TicketRecord | null {
@@ -1093,21 +1111,36 @@ export function openLedgerDb(
     },
 
     createAttention(input: CreateAttentionInput): AttentionRecord {
-      const id = input.id ?? createId('att');
-      const now = nowIso();
-      db.prepare(
-        `INSERT INTO attentions (
-          id, ticket_id, conversation_id, question, options_json, status, resolution, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
-      ).run(
-        id,
-        input.ticketId,
-        input.conversationId,
-        input.question,
-        JSON.stringify(input.options ?? []),
-        now,
-      );
-      return getAttention(id)!;
+      return writeAtomic(() => {
+        const ticket = getTicket(input.ticketId);
+        if (!ticket || !isOpenStage(ticket.stage)) throw new Error('工单已结束，不能请求拍板');
+        // 持写锁检查，兼容历史账本中尚未处理的多条问题。
+        const pending = db.prepare(
+          "SELECT * FROM attentions WHERE ticket_id = ? AND status = 'pending' ORDER BY created_at LIMIT 1",
+        ).get(input.ticketId) as Record<string, unknown> | undefined;
+        if (pending) {
+          const current = mapAttentionRow(pending);
+          if (current.conversationId === input.conversationId &&
+              current.question.trim() === input.question.trim() &&
+              JSON.stringify(current.options) === JSON.stringify(input.options ?? [])) return current;
+          throw new Error('工单已有待拍板问题，请等待解决后再提问');
+        }
+        const id = input.id ?? createId('att');
+        const now = nowIso();
+        db.prepare(
+          `INSERT INTO attentions (
+            id, ticket_id, conversation_id, question, options_json, status, resolution, created_at, resolved_at
+          ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+        ).run(
+          id,
+          input.ticketId,
+          input.conversationId,
+          input.question,
+          JSON.stringify(input.options ?? []),
+          now,
+        );
+        return getAttention(id)!;
+      });
     },
 
     getAttention,
@@ -1136,9 +1169,10 @@ export function openLedgerDb(
       resolution: string,
     ): AttentionRecord | null {
       const now = nowIso();
-      db.prepare(
-        'UPDATE attentions SET status = ?, resolution = ?, resolved_at = ? WHERE id = ?',
+      const result = db.prepare(
+        "UPDATE attentions SET status = ?, resolution = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
       ).run(status, resolution, now, attentionId);
+      if (!result.changes) throw new Error('拍板事项已处理或不存在');
       return getAttention(attentionId);
     },
 

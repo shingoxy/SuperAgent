@@ -50,6 +50,7 @@ import {
 import {
   deriveStageFromControlAction,
   deriveStageFromReportKind,
+  createId,
   isOpenStage,
 } from '../core/state-machine.js';
 import { extractAuditEvidence } from '../core/transcript.js';
@@ -751,7 +752,7 @@ export function createSuperAgentServer(
   }
 
   const mcpServer = new McpServer(
-    { name: 'superagent-deck', version: '1.0.0' },
+    { name: 'superagent-deck', version: '1.0.1' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -844,7 +845,7 @@ export function createSuperAgentServer(
         content: [{ type: 'text', text }],
         structuredContent: modelPayload({
           ...live,
-          initialFilter: args.filter ?? 'all',
+          initialFilter: args.filter ?? (args.projectId ? 'all' : 'attention'),
           initialProjectId: args.projectId ?? null,
         }),
       };
@@ -1380,6 +1381,13 @@ export function createSuperAgentServer(
             return { isError: true, content: [{ type: 'text', text: '审核回传期间目标已改绑，停止整改' }] };
           }
 
+          if (ticketId) {
+            const current = store.getTicket(ticketId);
+            if (!current || !isOpenStage(current.stage) || current.stage === 'person/attention' ||
+                store.listAttentions({ ticketId, status: 'pending' }).length) {
+              throw new Error('工单已结束或等待拍板，停止自动整改');
+            }
+          }
           if (targetInvalid || nextRound > maxRounds) {
             const escReason = targetInvalid
               ? 'target_conversation_invalid'
@@ -1402,17 +1410,18 @@ export function createSuperAgentServer(
               if (!targetInvalid && !store.getAssignmentByConversation(convId)) {
                 store.createAssignment({ ticketId: escTicket.id, conversationId: convId, projectId: escTicket.projectId, status: 'idle' });
               }
-            } else {
-              store.updateTicketStage(escTicketId, 'person/attention');
             }
             const escQuestion = targetInvalid
               ? `独立二审裁决退回整改，但原 Worker 会话 (${convId.slice(0, 8)}) 已不存在或已失效，请人工接管：${rawCustomNotes || notes}`
               : `独立二审连续退回整改将达上限（当前已完成 ${prevRound}/${maxRounds} 轮自动整改，第 ${nextRound} 次仍被退回），停止自动循环并转人工裁决：${rawCustomNotes || notes}`;
-            const att = store.createAttention({
-              ticketId: escTicketId,
-              conversationId: convId,
-              question: escQuestion.slice(0, 500),
-              options: ['人工介入接管', '手动重试整改', '驳回审核意见'],
+            const att = store.writeAtomic(() => {
+              store.updateTicketStage(escTicketId, 'person/attention');
+              return store.createAttention({
+                ticketId: escTicketId,
+                conversationId: convId,
+                question: escQuestion.slice(0, 500),
+                options: ['人工介入接管', '手动重试整改', '驳回审核意见'],
+              });
             });
             store.insertActivityEvent(convId, targetProjectId, 'attention', {
               attentionId: att.id,
@@ -1549,7 +1558,7 @@ export function createSuperAgentServer(
       const inputProjectId = args.projectId?.trim();
 
       let attention = args.attentionId ? store.getAttention(args.attentionId) : null;
-      if (!attention && args.ticketId) {
+      if (!args.attentionId && args.ticketId) {
         attention =
           store.listAttentions({ ticketId: args.ticketId, status: 'pending' })[0] ?? null;
       }
@@ -1575,40 +1584,51 @@ export function createSuperAgentServer(
       if (reviewTicketId && ['approve', 'ack'].includes(args.decision) && hasPendingMedia(store, reviewTicketId)) {
         return { isError: true, content: [{ type: 'text', text: '请先在成果审核中逐项处理图片或视频' }] };
       }
-      const wasAttentionPending = attention?.status === 'pending';
-      const resolvedAttention = attention
-        ? store.resolveAttention(
-            attention.id,
-            args.decision === 'dismiss' || args.decision === 'reject' ? 'dismissed' : 'resolved',
-            note,
-          )
-        : null;
-
-      const targetTicketId =
-        args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id ?? null;
-      let updatedTicket: TicketRecord | null = null;
-      if (targetTicketId) {
-        if (args.decision === 'ack') {
-          const existingTicket = store.getTicket(targetTicketId);
-          updatedTicket =
-            existingTicket?.stage === 'person/review'
-              ? store.updateTicketStage(targetTicketId, 'completed')
-              : existingTicket;
-        } else {
-          const nextStage: TicketStage =
-            args.decision === 'approve'
-              ? 'completed'
-              : args.decision === 'reject'
-                ? 'person/blocked'
-                : args.decision === 'requeue'
-                  ? 'working/queued'
-                  : args.decision === 'dismiss'
-                    ? 'idle'
-                    : 'working/active';
-          updatedTicket = store.updateTicketStage(targetTicketId, nextStage);
+      if (!attention && reviewTicketId) {
+        attention = store.listAttentions({ ticketId: reviewTicketId, status: 'pending' })[0] ?? null;
+        if (attention && inputConvId && attention.conversationId !== inputConvId) {
+          throw new Error('待拍板问题不属于指定会话');
         }
       }
+      if (attention && args.decision === 'ack') throw new Error('已阅不能代替拍板，请明确处理问题');
+      const wasAttentionPending = attention?.status === 'pending';
+      const { resolvedAttention, targetTicketId, updatedTicket } = store.writeAtomic(() => {
+        const resolvedAttention = attention
+          ? store.resolveAttention(
+              attention.id,
+              args.decision === 'dismiss' || args.decision === 'reject' ? 'dismissed' : 'resolved',
+              note,
+            )
+          : null;
 
+        const targetTicketId =
+          args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id ?? null;
+        let updatedTicket: TicketRecord | null = null;
+        if (targetTicketId) {
+          if (args.decision === 'ack') {
+            const existingTicket = store.getTicket(targetTicketId);
+            updatedTicket =
+              existingTicket?.stage === 'person/review'
+                ? store.updateTicketStage(targetTicketId, 'completed')
+                : existingTicket;
+          } else {
+            const nextStage: TicketStage =
+              args.decision === 'approve'
+                ? 'completed'
+                : args.decision === 'reject'
+                  ? 'person/blocked'
+                  : args.decision === 'requeue'
+                    ? 'working/queued'
+                    : args.decision === 'dismiss'
+                      ? 'idle'
+                      : 'working/active';
+            updatedTicket = store.updateTicketStage(targetTicketId, nextStage, undefined,
+              args.decision === 'requeue' ? 'requeue' : 'decision');
+          }
+        }
+
+        return { resolvedAttention, targetTicketId, updatedTicket };
+      });
       const acknowledgedConversations: Array<{
         readonly conversationId: string;
         readonly ackTs: number;
@@ -1773,52 +1793,70 @@ export function createSuperAgentServer(
           : undefined;
         const project = mediaProjectId ? loadProjects(paths.projectsDir).find((p) => p.id === mediaProjectId) : undefined;
         const inputs = artifacts.map((a) => prepareMedia(project, a));
-        const { ticket, assignmentId } = ensureTicketForConversation(
-          store,
-          paths,
-          args.conversationId,
-          args.ticketId,
-          args.summary.slice(0, 60),
-        );
-        if (artifacts.length && (ticket.projectId !== mediaProjectId ||
-            store.getAssignmentByConversation(args.conversationId)?.ticketId !== ticket.id)) {
-          throw new Error('上报会话不属于此工单');
-        }
-        const report = store.insertReport({
-          ticketId: ticket.id,
-          assignmentId,
-          conversationId: args.conversationId,
-          kind: args.kind,
-          summary: args.summary,
-          progressPct: args.progressPct ?? null,
-          nextStep: args.nextStep ?? null,
-          verifiedOffline: args.verifiedOffline ?? [],
-          pendingExternal: [...(args.pendingExternal ?? []),
-            ...inputs.filter((i) => i.requiresReview).map((i) => '待人工目视：' + i.title)],
-          source: 'worker_tool',
+        const { ticket, report, registered, updatedTicket } = store.writeAtomic(() => {
+          const { ticket, assignmentId } = ensureTicketForConversation(
+            store,
+            paths,
+            args.conversationId,
+            args.ticketId,
+            args.summary.slice(0, 60),
+          );
+          if (!isOpenStage(ticket.stage)) throw new Error('工单已结束，拒绝迟到上报');
+          if (store.listAttentions({ ticketId: ticket.id, status: 'pending' }).length ||
+              (ticket.stage === 'person/attention' && args.kind !== 'waiting')) {
+            throw new Error('工单等待拍板，不能覆盖当前状态');
+          }
+          if (ticket.stage === 'person/review' && args.kind === 'ready' && !artifacts.length) {
+            const last = store.listReportsByTicket(ticket.id, 1)[0];
+            if (last?.kind === 'ready' && last.conversationId === args.conversationId &&
+                last.summary === args.summary && last.nextStep === (args.nextStep ?? null) &&
+                last.progressPct === (args.progressPct ?? null) &&
+                JSON.stringify(last.verifiedOffline) === JSON.stringify(args.verifiedOffline ?? []) &&
+                JSON.stringify(last.pendingExternal) === JSON.stringify(args.pendingExternal ?? [])) {
+              throw new Error('相同的交付已提交，请等待验收');
+            }
+          }
+          if (artifacts.length && (ticket.projectId !== mediaProjectId ||
+              store.getAssignmentByConversation(args.conversationId)?.ticketId !== ticket.id)) {
+            throw new Error('上报会话不属于此工单');
+          }
+          const report = store.insertReport({
+            ticketId: ticket.id,
+            assignmentId,
+            conversationId: args.conversationId,
+            kind: args.kind,
+            summary: args.summary,
+            progressPct: args.progressPct ?? null,
+            nextStep: args.nextStep ?? null,
+            verifiedOffline: args.verifiedOffline ?? [],
+            pendingExternal: [...(args.pendingExternal ?? []),
+              ...inputs.filter((i) => i.requiresReview).map((i) => '待人工目视：' + i.title)],
+            source: 'worker_tool',
+          });
+
+          const registered = inputs.map((input) => registerMedia(store, ticket, args.conversationId, input));
+          const nextStage = deriveStageFromReportKind(args.kind);
+          const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
+          store.updateAssignmentStatus(
+            args.conversationId,
+            args.kind === 'progress'
+              ? 'running'
+              : args.kind === 'failed'
+                ? 'failed'
+                : args.kind === 'ready' || args.kind === 'dropped'
+                  ? 'ended'
+                  : 'idle',
+            { ended: args.kind === 'ready' || args.kind === 'dropped' || args.kind === 'failed' },
+          );
+
+          store.insertActivityEvent(args.conversationId, ticket.projectId, 'report', {
+            reportId: report.id,
+            ticketId: ticket.id,
+            kind: args.kind,
+          });
+
+          return { ticket, report, registered, updatedTicket };
         });
-
-        const registered = inputs.map((input) => registerMedia(store, ticket, args.conversationId, input));
-        const nextStage = deriveStageFromReportKind(args.kind);
-        const updatedTicket = store.updateTicketStage(ticket.id, nextStage);
-        store.updateAssignmentStatus(
-          args.conversationId,
-          args.kind === 'progress'
-            ? 'running'
-            : args.kind === 'failed'
-              ? 'failed'
-              : args.kind === 'ready' || args.kind === 'dropped'
-                ? 'ended'
-                : 'idle',
-          { ended: args.kind === 'ready' || args.kind === 'dropped' || args.kind === 'failed' },
-        );
-
-        store.insertActivityEvent(args.conversationId, ticket.projectId, 'report', {
-          reportId: report.id,
-          ticketId: ticket.id,
-          kind: args.kind,
-        });
-
         const autoAudit =
           args.kind === 'ready'
             ? runAutoEvidenceAudit(store, paths, {
@@ -1857,7 +1895,7 @@ export function createSuperAgentServer(
       description: '当需要人工做决策时由 Worker 提交单个明确问题与可选选项',
       inputSchema: {
         conversationId: z.string().describe('当前 Worker 对话 ID'),
-        question: z.string().describe('需要用户拍板的唯一明确问题'),
+        question: z.string().trim().min(1).describe('需要用户拍板的唯一明确问题'),
         options: z.array(z.string()).optional().describe('可选建议选项'),
         ticketId: z.string().trim().min(1).optional().describe('已派单会话请传原派单的 ticketId，禁止改用其他工单'),
       },
@@ -1867,28 +1905,32 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
-        const { ticket } = ensureTicketForConversation(
-          store,
-          paths,
-          args.conversationId,
-          args.ticketId,
-          args.question.slice(0, 60),
-        );
-        const attention = store.createAttention({
-          ticketId: ticket.id,
-          conversationId: args.conversationId,
-          question: args.question,
-          options: args.options ?? [],
+        const payload = store.writeAtomic(() => {
+          const { ticket } = ensureTicketForConversation(
+            store,
+            paths,
+            args.conversationId,
+            args.ticketId,
+            args.question.slice(0, 60),
+          );
+          const requestId = createId('att');
+          const attention = store.createAttention({
+            id: requestId,
+            ticketId: ticket.id,
+            conversationId: args.conversationId,
+            question: args.question,
+            options: args.options ?? [],
+          });
+          if (attention.id !== requestId) return { ticket, attention };
+          const updatedTicket = store.updateTicketStage(ticket.id, 'person/attention');
+          store.updateAssignmentStatus(args.conversationId, 'idle');
+          store.insertActivityEvent(args.conversationId, ticket.projectId, 'attention', {
+            attentionId: attention.id,
+            ticketId: ticket.id,
+            question: args.question,
+          });
+          return { ticket: updatedTicket, attention };
         });
-        const updatedTicket = store.updateTicketStage(ticket.id, 'person/attention');
-        store.updateAssignmentStatus(args.conversationId, 'idle');
-        store.insertActivityEvent(args.conversationId, ticket.projectId, 'attention', {
-          attentionId: attention.id,
-          ticketId: ticket.id,
-          question: args.question,
-        });
-
-        const payload = { ticket: updatedTicket, attention };
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
           structuredContent: modelPayload(payload),
@@ -2118,7 +2160,7 @@ export function createSuperAgentServer(
       }
       if (args.attentionId) {
         const target = store.getAttention(args.attentionId);
-        if (!target || target.ticketId !== ticket?.id ||
+        if (!target || target.status !== 'pending' || target.ticketId !== ticket?.id ||
             (args.conversationId && target.conversationId !== args.conversationId)) {
           return { isError: true, content: [{ type: 'text', text: '待拍板事项不属于目标工单或会话' }] };
         }
@@ -2300,31 +2342,38 @@ export function createSuperAgentServer(
       if (action === 'pin' || action === 'unpin') {
         ticket = store.setTicketPinned(ticket.id, action === 'pin');
       } else {
-        const nextStage = deriveStageFromControlAction(action);
-        if (nextStage) {
-          ticket = store.updateTicketStage(ticket.id, nextStage);
-        }
-        const newlyResolvedAttentions: AttentionRecord[] = [];
-        if (args.attentionId) {
-          const prevAtt = store.getAttention(args.attentionId);
-          const resolvedAtt = store.resolveAttention(
-            args.attentionId,
-            action === 'stop' || action === 'drop' ? 'dismissed' : 'resolved',
-            args.note?.trim() || action,
-          );
-          if (prevAtt?.status === 'pending' && resolvedAtt) {
-            newlyResolvedAttentions.push(resolvedAtt);
+        const newlyResolvedAttentions = store.writeAtomic(() => {
+          const nextStage = deriveStageFromControlAction(action);
+          if (action === 'review' && store.listAttentions({ ticketId: ticket!.id, status: 'pending' }).length) {
+            throw new Error('请先处理待拍板问题');
           }
-        } else if (action === 'approve') {
-          for (const att of store.listAttentions({ ticketId: ticket!.id, status: 'pending' })) {
+          if (nextStage) {
+            ticket = store.updateTicketStage(ticket!.id, nextStage, undefined,
+              action === 'resume' || action === 'requeue' ? action : 'decision');
+          }
+          const newlyResolvedAttentions: AttentionRecord[] = [];
+          if (args.attentionId) {
+            const prevAtt = store.getAttention(args.attentionId);
             const resolvedAtt = store.resolveAttention(
-              att.id,
-              'resolved',
-              args.note?.trim() || 'approve',
+              args.attentionId,
+              action === 'stop' || action === 'drop' ? 'dismissed' : 'resolved',
+              args.note?.trim() || action,
             );
-            if (resolvedAtt) newlyResolvedAttentions.push(resolvedAtt);
+            if (prevAtt?.status === 'pending' && resolvedAtt) {
+              newlyResolvedAttentions.push(resolvedAtt);
+            }
+          } else if (nextStage && action !== 'review') {
+            for (const att of store.listAttentions({ ticketId: ticket!.id, status: 'pending' })) {
+              const resolvedAtt = store.resolveAttention(
+                att.id,
+                action === 'stop' || action === 'drop' ? 'dismissed' : 'resolved',
+                args.note?.trim() || action,
+              );
+              if (resolvedAtt) newlyResolvedAttentions.push(resolvedAtt);
+            }
           }
-        }
+          return newlyResolvedAttentions;
+        });
         if (
           newlyResolvedAttentions.length > 0 &&
           (action === 'resume' || action === 'approve' || action === 'requeue' || action === 'stop') &&
