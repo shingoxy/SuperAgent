@@ -373,8 +373,8 @@ export function assessProjectForSuperAgent(input: {
     return makeEscalated(
       'critical',
       'stalled_approval',
-      '静默卡死',
-      `已静默 ${sec}s，疑似卡在命令行审批弹窗或等待人工确认`,
+      liveSnapshot?.runtimeHint || '执行待查',
+      `${liveSnapshot?.runtimeHint || '执行待查'}，上次轨迹更新在 ${sec}s 前`,
     );
   }
 

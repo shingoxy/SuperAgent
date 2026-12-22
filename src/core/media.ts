@@ -7,6 +7,7 @@ import type { LedgerStore } from './db.js';
 import type { DeckLiveState, MediaItem, MediaRequest, MediaResponse, ProjectInfo, TicketRecord } from './types.js';
 import { decodeFileUriToPath, getTranscriptPath } from './paths.js';
 import { parseTranscriptLine } from './transcript.js';
+import { reportAttachments } from './media-links.js';
 
 const run = promisify(execFile);
 const formats = new Map([
@@ -98,7 +99,59 @@ function inspect<T>(project: ProjectInfo | undefined, input: string, use: (meta:
       fs.closeSync(fd);
     }
   }
-  throw new Error('文件不存在或位于所属项目之外，请将审阅副本放在项目目录内');
+  throw new Error('文件不存在或不在允许的目录内，请确认文件已同步或将副本放在项目目录内');
+}
+
+async function thumbnail(file: string, mime: string) {
+  const format = mime === 'image/gif' ? 'gif' : mime === 'video/webm' ? 'matroska' : mime.startsWith('video/') ? 'mov' : 'image2';
+  const { stdout } = await run('ffmpeg', [
+    '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
+    '-f', format, ...(format === 'image2' ? ['-pattern_type', 'none'] : []), '-i', file,
+    '-frames:v', '1', '-vf', 'scale=160:112:force_original_aspect_ratio=decrease',
+    '-threads', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+  ], { timeout: 8000, windowsHide: true, encoding: 'buffer', maxBuffer: 128 * 1024 });
+  return stdout.toString('base64');
+}
+
+// 仅对当前项目报告里的显式链接开放额外交付目录，不修改派单、文件登记或审核的项目边界。
+export function reportProject(project: ProjectInfo | undefined, dataDir: string) {
+  if (!project || project.isSystem || project.isOutsideProject) return project;
+  const config = path.join(dataDir, 'report-media-roots.json');
+  if (!fs.existsSync(config)) return project;
+  try {
+    const roots: unknown = JSON.parse(fs.readFileSync(config, 'utf8'));
+    if (!roots || typeof roots !== 'object' || !Object.hasOwn(roots, project.id)) return project;
+    const dir = (roots as Record<string, unknown>)[project.id];
+    if (typeof dir !== 'string' || !path.isAbsolute(dir) || /^[\\/]{2}/.test(dir) ||
+        path.resolve(dir) === path.parse(dir).root || !fs.statSync(dir).isDirectory()) return project;
+    const real = fs.realpathSync.native(dir);
+    if (path.relative(path.resolve(dir), real) !== '') return project;
+    return { ...project, folderPaths: [...project.folderPaths, real] };
+  } catch {
+    return project;
+  }
+}
+
+export async function reportAttachment(project: ProjectInfo | undefined, body: string, index: number,
+  action: 'thumbnail' | 'attachment', offset?: number, fingerprint?: string) {
+  const link = reportAttachments(body)[index];
+  if (!link) throw new Error('本轮答复未引用该媒体');
+  const meta = inspect(project, link.file, m => m);
+  if (action === 'thumbnail') {
+    const data = await thumbnail(meta.file, meta.mime);
+    if (inspect(project, link.file, m => m.fingerprint) !== meta.fingerprint) throw new Error('媒体已变化，请刷新');
+    return { data };
+  }
+  if (offset === undefined) {
+    return { attachment: { mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint } };
+  }
+  return inspect(project, link.file, (m, fd) => {
+    if (m.fingerprint !== fingerprint) throw new Error('媒体已变化，请重新打开');
+    if (offset >= m.bytes) throw new Error('媒体读取位置越界');
+    const buf = Buffer.alloc(Math.min(384 * 1024, m.bytes - offset));
+    if (fs.readSync(fd, buf, 0, buf.length, offset) !== buf.length) throw new Error('媒体读取不完整');
+    return { data: buf.toString('base64') };
+  });
 }
 
 export function prepareMedia(project: ProjectInfo | undefined, input: ArtifactInput) {
@@ -238,15 +291,9 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   if (args.action === 'thumbnail') {
     // 仅为明确打开的成果库解码一帧，前后校验文件版本，不写缩略图缓存。
     read(0, 1);
-    const format = item.mime === 'image/gif' ? 'gif' : item.mime === 'video/webm' ? 'matroska' : item.mime.startsWith('video/') ? 'mov' : 'image2';
-    const { stdout } = await run('ffmpeg', [
-      '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
-      '-f', format, ...(format === 'image2' ? ['-pattern_type', 'none'] : []), '-i', file,
-      '-frames:v', '1', '-vf', 'scale=160:112:force_original_aspect_ratio=decrease',
-      '-threads', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
-    ], { timeout: 8000, windowsHide: true, encoding: 'buffer', maxBuffer: 128 * 1024 });
+    const data = await thumbnail(file, item.mime);
     read(0, 1);
-    return { data: stdout.toString('base64') };
+    return { data };
   }
   if (args.action === 'frames') {
     read(0, 1);

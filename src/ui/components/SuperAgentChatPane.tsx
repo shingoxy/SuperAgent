@@ -80,7 +80,7 @@ const AUDIT_STATUS_LABEL: Readonly<Record<string, string>> = {
 const STATUS_BADGE: Readonly<Record<ProjectStatus, string>> = {
   attention: '待拍板',
   blocked: '受阻',
-  stalled: '卡死',
+  stalled: '执行待查',
   review: '待验收',
   working: '执行中',
   idle: '空闲',

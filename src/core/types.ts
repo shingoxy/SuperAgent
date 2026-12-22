@@ -294,6 +294,8 @@ export interface LiveActionSnapshot {
   readonly model: string | null;
   readonly isStalled: boolean;
   readonly silentSeconds: number;
+  readonly runtimeHint?: string;
+  readonly backgroundSteps?: readonly number[];
 }
 
 export interface CommandEvidence {
@@ -333,6 +335,8 @@ export interface AuditEvidence {
 }
 
 export interface TicketRecord {
+  readonly accessMode?: 'read' | 'write';
+  readonly dispatchState?: 'waiting' | 'sending' | 'issued';
   readonly id: string;
   readonly projectId: string;
   readonly projectName: string;
@@ -724,6 +728,7 @@ export interface MediaResponse {
 }
 
 export interface TextResult {
+  attachments?: string[];
   id: string;
   projectId: string;
   projectName: string;
@@ -744,7 +749,9 @@ export interface ResultSummary {
   createdAt: string;
 }
 export interface ResultRequest {
-  action: 'list' | 'read' | 'mark' | 'summarize' | 'follow';
+  action: 'list' | 'read' | 'mark' | 'summarize' | 'follow' | 'thumbnail' | 'attachment';
+  index?: number;
+  fingerprint?: string;
   id?: string;
   projectId?: string;
   unread?: boolean;
@@ -753,6 +760,8 @@ export interface ResultRequest {
   message?: string;
 }
 export interface ResultResponse {
+  data?: string;
+  attachment?: { mime: string; bytes: number; fingerprint: string };
   items?: TextResult[];
   more?: boolean;
   body?: string;
@@ -760,7 +769,7 @@ export interface ResultResponse {
   notice?: string;
 }
 export interface DeckLiveState {
-  readonly textInbox?: { unread: number; latest: TextResult[] };
+  readonly textInbox?: { unread: number; latest: TextResult[]; illustrated?: TextResult[] };
   readonly mediaPending?: {
     projectId: string;
     ticketId?: string;

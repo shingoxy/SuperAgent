@@ -46,7 +46,7 @@ export function MediaNotice({ pending, open, projectName, thumbnailCall }: {
 
 // 串行解码可见条目，避免打开长列表时同时启动多个 FFmpeg。
 let thumbnailQueue = Promise.resolve();
-function Thumbnail({ item, call }: { item: Pick<MediaItem, 'id' | 'mime'>; call: Call }) {
+export function Thumbnail({ item, call }: { item: Pick<MediaItem, 'id' | 'mime'>; call: Call }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [data, setData] = useState('');
   const video = item.mime.startsWith('video/');
@@ -82,8 +82,8 @@ function Thumbnail({ item, call }: { item: Pick<MediaItem, 'id' | 'mime'>; call:
 }
 
 // 分块只在主动点击预览后发起。切换、关闭、卸载时停止后续读取，回收临时 URL。
-function Preview({ item, call, video, peer, loaded }: {
-  item: MediaItem; call: Call; video: React.RefObject<HTMLVideoElement | null>;
+export function Preview({ item, call, video, peer, loaded }: {
+  item: Pick<MediaItem, 'id' | 'mime' | 'title' | 'bytes'> & { version?: number }; call: Call; video: React.RefObject<HTMLVideoElement | null>;
   peer?: React.RefObject<HTMLVideoElement | null>; loaded?: (id: string) => void;
 }) {
   const [src, setSrc] = useState('');
@@ -150,7 +150,7 @@ function Preview({ item, call, video, peer, loaded }: {
   }
   return (
     <section className="review-frame">
-      <strong>{item.title} · V{item.version}</strong>
+      <strong>{item.title}{item.version != null && ' · V' + item.version}</strong>
       <div className="review-screen">
         {error ? <span role="alert">{error}</span> : !src ? <span>载入 {progress}%</span> : isVideo ? (
           <video ref={video} src={src} playsInline controls muted={!loaded}

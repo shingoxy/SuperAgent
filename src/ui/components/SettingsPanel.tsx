@@ -616,7 +616,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     [
                       ['notifyWorkerOnResolve', '拍板回推原 Worker', 'bridge-policy-notify-worker'],
                       ['wakeOnAttention', '待拍板唤醒主控', 'bridge-policy-wake-attention'],
-                      ['wakeOnStalled', '卡死告警唤醒主控', 'bridge-policy-wake-stalled'],
+                      ['wakeOnStalled', '执行待查时唤醒主控', 'bridge-policy-wake-stalled'],
                       ['wakeOnAuditHighRisk', '高危二审唤醒主控', 'bridge-policy-wake-audit'],
                       ['wakeOnWorkerReady', 'Worker 完工自动汇报', 'bridge-policy-wake-ready'],
                       ['wakeOnReportOverdue', '进度逾期唤醒主控', 'bridge-policy-wake-overdue'],

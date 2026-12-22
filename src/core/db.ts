@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS tickets (
 CREATE INDEX IF NOT EXISTS idx_tickets_project_stage ON tickets(project_id, stage);
 CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS ticket_dispatches (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ticket_id TEXT NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE CASCADE,
+  access_mode TEXT NOT NULL CHECK(access_mode IN ('read','write')),
+  dispatch_state TEXT NOT NULL CHECK(dispatch_state IN ('waiting','sending','issued')),
+  payload TEXT,
+  started_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_dispatch_state ON ticket_dispatches(dispatch_state, seq);
+
 CREATE TABLE IF NOT EXISTS assignments (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -267,6 +277,18 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+const ticketSelect = `SELECT t.*, d.access_mode, d.dispatch_state FROM tickets t
+  LEFT JOIN ticket_dispatches d ON d.ticket_id=t.id`;
+
+// 调用者在 BEGIN IMMEDIATE 内检查，排队中的工单也占顺序，防止新请求抢跑。
+export function hasProjectWriter(db: DatabaseSync, projectId: string, except: string, before = false) {
+  return !!db.prepare(`SELECT 1 FROM tickets t JOIN ticket_dispatches d ON d.ticket_id=t.id
+    WHERE t.project_id=? AND t.id<>? AND d.access_mode='write'
+      AND t.stage NOT IN ('completed','stopped','dropped')
+      AND (d.dispatch_state<>'waiting' OR ?=0 OR d.seq < (SELECT seq FROM ticket_dispatches WHERE ticket_id=?))
+    LIMIT 1`).get(projectId, except, Number(before), except);
+}
+
 function mapTicketRow(row: Record<string, unknown>): TicketRecord {
   return {
     id: String(row.id),
@@ -275,6 +297,10 @@ function mapTicketRow(row: Record<string, unknown>): TicketRecord {
     title: String(row.title),
     goal: String(row.goal),
     stage: String(row.stage) as TicketStage,
+    ...(row.access_mode ? {
+      accessMode: row.access_mode as 'read' | 'write',
+      dispatchState: row.dispatch_state as 'waiting' | 'sending' | 'issued',
+    } : {}),
     priority: Number(row.priority ?? 0),
     pinned: Boolean(row.pinned),
     heartbeatIntervalSec: Number(row.heartbeat_interval_sec ?? 300),
@@ -742,7 +768,7 @@ export function openLedgerDb(
       PRAGMA foreign_keys = ON;
     `);
     const initialized = opts.hook && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()
-      && db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value === '6';
+      && db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value === '7';
     if (!initialized) {
       db.exec(SCHEMA_SQL);
       // 不替用户选择历史重复事实；旧库有冲突时继续使用写事务保护。
@@ -765,9 +791,18 @@ export function openLedgerDb(
       ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
       ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
       ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
+      // 升级前已有的受管工单没有模式记录，按写入保守接管，绝不重发旧工单。
+      if (db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value !== '7') {
+        db.exec(`INSERT OR IGNORE INTO ticket_dispatches(ticket_id, access_mode, dispatch_state)
+          SELECT t.id,'write','issued' FROM tickets t
+          WHERE t.stage NOT IN ('completed','stopped','dropped') AND t.project_id <> 'outside-of-project'
+          AND (t.active_assignment_id IS NOT NULL OR EXISTS (
+            SELECT 1 FROM activity_events e WHERE e.conversation_id=t.id AND e.event_type='dispatch'
+          ))`);
+      }
       db.prepare(
         'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-      ).run('schema_version', '6');
+      ).run('schema_version', '7');
     }
   } catch (err) {
     db.close();
@@ -790,7 +825,7 @@ export function openLedgerDb(
 
   const getTicket = (ticketId: string): TicketRecord | null => {
     const row = db
-      .prepare('SELECT * FROM tickets WHERE id = ?')
+      .prepare(ticketSelect + ' WHERE t.id = ?')
       .get(ticketId) as Record<string, unknown> | undefined;
     return row ? mapTicketRow(row) : null;
   };
@@ -866,7 +901,7 @@ export function openLedgerDb(
 
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       const rows = db
-        .prepare(`SELECT * FROM tickets ${where} ORDER BY pinned DESC, updated_at DESC`)
+        .prepare(`${ticketSelect} ${where} ORDER BY pinned DESC, updated_at DESC`)
         .all(...params) as Record<string, unknown>[];
 
       return rows.map(mapTicketRow).sort((a, b) => {
@@ -887,6 +922,16 @@ export function openLedgerDb(
       return writeAtomic(() => {
         const ticket = getTicket(ticketId);
         if (!ticket) return null;
+        if (ticket.dispatchState === 'waiting' && !['stopped', 'dropped'].includes(stage)) {
+          throw new Error('该写入工单尚在排队，只能停止或放弃');
+        }
+        if (ticket.dispatchState === 'sending' && stage !== 'working/active') {
+          throw new Error('正在派发，请稍后重试');
+        }
+        if (ticket.accessMode === 'write' && !isOpenStage(ticket.stage) && isOpenStage(stage) &&
+            hasProjectWriter(db, ticket.projectId, ticketId)) {
+          throw new Error('该项目有其他写入工单，请等待队列完成后恢复');
+        }
         const reopen = (control === 'resume' && stage === 'working/active') ||
           (control === 'requeue' && stage === 'working/queued');
         if (!isOpenStage(ticket.stage) && ticket.stage !== stage && !reopen) {
@@ -937,6 +982,7 @@ export function openLedgerDb(
     deleteTicket(ticketId: string): boolean {
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (getTicket(ticketId)?.dispatchState === 'sending') throw new Error('正在派发，请稍后重试');
         db.prepare('DELETE FROM audits WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM attentions WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM reports WHERE ticket_id = ?').run(ticketId);

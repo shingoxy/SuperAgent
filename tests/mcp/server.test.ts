@@ -4,10 +4,10 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { handleHookEvent } from '../../src/hooks/lifecycle.js';
-import { cleanupAuditorConversations } from '../../src/mcp/dispatch.js';
+import { cleanupAuditorConversations, dispatchTicket, drainWriteQueue } from '../../src/mcp/dispatch.js';
 import { APP_RESOURCE_URI, createSuperAgentServer } from '../../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -183,6 +183,143 @@ afterEach(() => {
 });
 
 describe('SuperAgent MCP Server', () => {
+  it('serializes writes per project and dispatches the next ticket automatically on acceptance', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(path.join(fx.projectsDir, 'proj-2.json'), JSON.stringify({id:'proj-2', name:'Other'}));
+    const calls: {title:string; prompt:{text:string}[]}[] = [];
+    const srv = createSuperAgentServer({...fx, env: {
+      ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN:'test',
+    }, fetchImpl: async (url, init) => {
+      expect(String(url)).toContain('CreateConversation');
+      calls.push(JSON.parse(String(init?.body)));
+      return Response.json({conversation:{id:'worker-'+calls.length}});
+    }});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({name:'parallel',version:'1'});
+    await Promise.all([srv.mcpServer.connect(b),client.connect(a)]);
+    const call = (name:string, args:Record<string,unknown>) => client.callTool({name,arguments:args});
+    const dispatch = async (title:string, extra={}) => {
+      const response = await call('ticket_dispatch',{projectId:'proj-1', title, prompt:title, ...extra});
+      expect(response.isError).not.toBe(true);
+      return response.structuredContent as {mode:string;ticket:{id:string}; conversationId:string|null};
+    };
+    try {
+      const first = await dispatch('first');
+      const second = await dispatch('second');
+      const third = await dispatch('third');
+      expect(second).toMatchObject({mode:'queued',conversationId:null,ticket:{stage:'working/queued'}});
+      expect(third.mode).toBe('queued');
+      expect((await dispatch('inspect',{accessMode:'read'})).mode).toBe('direct_rpc');
+      expect((await dispatch('other',{projectId:'proj-2'})).mode).toBe('direct_rpc');
+      expect(calls.map(c=>c.title)).toEqual(['first','inspect','other']);
+      expect(calls[1]!.prompt[0]!.text).toContain('只读工单');
+      expect((await call('ticket_dispatch',{bindTicketId:second.ticket.id,conversationId:'bypass'})).isError).toBe(true);
+      const control = (ticketId:string,action:string)=>call('ui_ticket_control',{ticketId,action});
+      expect((await control(second.ticket.id,'resume')).isError).toBe(true);
+      expect((await control(first.ticket.id,'review')).isError).not.toBe(true);
+      expect(calls).toHaveLength(3);
+      await control(first.ticket.id,'approve');
+      await vi.waitFor(()=>expect(srv.store.getTicket(second.ticket.id)?.stage).toBe('working/active'));
+      expect((await control(first.ticket.id,'requeue')).isError).toBe(true);
+      await control(second.ticket.id,'stop');
+      await vi.waitFor(()=>expect(srv.store.getTicket(third.ticket.id)?.stage).toBe('working/active'));
+      expect(calls.map(c=>c.title)).toEqual(['first','inspect','other','second','third']);
+    } finally { await client.close(); await srv.close(); }
+  });
+
+  it('persists queued writes across restart, skips cancelled work and claims once across connections', async () => {
+    const fx = createTestFixtureEnv();
+    const env = {ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:59999',ANTIGRAVITY_CSRF_TOKEN:'test'};
+    const sent:string[] = [];
+    const opts = {env,fetchImpl: async (_url:unknown, init?:RequestInit)=>{
+      sent.push(JSON.parse(String(init?.body)).title);
+      return Response.json({conversation:{id:'conv-'+sent.length}});
+    }};
+    const start = () => createSuperAgentServer({...fx,...opts});
+    const srv = start();
+    const send = (title:string)=>dispatchTicket(srv.store,srv.paths,{projectId:'proj-1',title,prompt:title},opts);
+    const [first,cancel,next] = await Promise.all([send('first'),send('cancel'),send('next')]);
+    expect(sent).toEqual(['first']);
+    srv.store.updateTicketStage(cancel.ticket.id,'dropped');
+    srv.store.updateTicketStage(first.ticket.id,'completed');
+    await srv.close();
+    const a=start(), b=start();
+    try {
+      await Promise.all([a,b].map(server=>drainWriteQueue(server.store,server.paths,opts,()=>false)));
+      expect(sent).toEqual(['first','next']);
+      expect(a.store.getTicket(next.ticket.id)?.stage).toBe('working/active');
+      expect(b.store.getTicket(cancel.ticket.id)?.stage).toBe('dropped');
+    } finally { await a.close(); await b.close(); }
+  });
+
+  it('defers busy targets, detects rebinding and never replays an interrupted send or changed attachment', async () => {
+    const fx = createTestFixtureEnv();
+    let busy = true;
+    const sent:string[] = [];
+    const opts = {
+      env:{ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:59999',ANTIGRAVITY_CSRF_TOKEN:'test'},
+      fetchImpl: async (url:unknown,init?:RequestInit)=>{
+        if (String(url).endsWith('GetConversation')) {
+          return Response.json({conversation:{state:{runState:busy?'RUN_STATE_RUNNING':'RUN_STATE_IDLE'}}});
+        }
+        const body = JSON.parse(String(init?.body));
+        sent.push(body.title ?? body.cascadeId);
+        return Response.json({conversation:{id:'conv-'+sent.length}});
+      },
+    };
+    const srv = createSuperAgentServer({...fx,...opts});
+    const {store,paths} = srv;
+    const drain = () => drainWriteQueue(store,paths,opts,()=>false);
+    const send = (title:string,extra={}) => dispatchTicket(store,paths,{projectId:'proj-1',title,prompt:title,...extra},opts);
+    try {
+      const a = await send('a');
+      const b = await send('b',{targetConversationId:'busy-target'});
+      const c = await send('c',{attachments:[{name:'data.txt',mimeType:'text/plain',dataBase64:'YWJj'}]});
+      const d = await send('d');
+      const e = await send('e',{targetConversationId:'rebound'});
+      expect(b.mode).toBe('queued');
+      store.updateTicketStage(a.ticket.id,'stopped');
+      await drain();
+      expect(store.getTicket(b.ticket.id)?.dispatchState).toBe('waiting');
+      expect(sent).toEqual(['a']);
+      busy=false;
+      await drain();
+      expect(sent).toEqual(['a','busy-target']);
+      const payload = String(store.raw.prepare('SELECT payload FROM ticket_dispatches WHERE ticket_id=?').get(c.ticket.id)?.payload);
+      expect(payload).not.toContain('YWJj');
+      fs.writeFileSync(JSON.parse(payload).files[0].localPath,'xyz');
+      store.updateTicketStage(b.ticket.id,'completed');
+      await drain();
+      expect(store.getTicket(c.ticket.id)?.stage).toBe('person/blocked');
+      store.updateTicketStage(c.ticket.id,'dropped');
+      store.raw.prepare("UPDATE ticket_dispatches SET dispatch_state='sending',started_ms=1 WHERE ticket_id=?").run(d.ticket.id);
+      await drain();
+      expect(store.getTicket(d.ticket.id)?.stage).toBe('person/blocked');
+      store.updateTicketStage(d.ticket.id,'stopped');
+      store.createAssignment({ticketId:a.ticket.id,projectId:'proj-1',conversationId:'rebound'});
+      await drain();
+      expect(store.getTicket(e.ticket.id)?.stage).toBe('person/blocked');
+      expect(sent).toEqual(['a','busy-target']);
+    } finally { await srv.close(); }
+  });
+
+  it('keeps a stopped writer fenced while the host still reports its session running', async () => {
+    const fx = createTestFixtureEnv();
+    const srv = createSuperAgentServer({...fx,env:{}});
+    const {store,paths} = srv;
+    const opts = {env:{ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:59999',ANTIGRAVITY_CSRF_TOKEN:'test'},
+      fetchImpl:vi.fn(async()=>Response.json({conversation:{id:'conv-rpc-1'}}))};
+    try {
+      const send = () => dispatchTicket(store,paths,{projectId:'proj-1',title:'write',prompt:'write'},opts);
+      const first = await send();
+      store.updateTicketStage(first.ticket.id,'stopped');
+      const next = await send();
+      expect(next.mode).toBe('queued');
+      await drainWriteQueue(store,paths,opts,()=>false);
+      expect(opts.fetchImpl).toHaveBeenCalledTimes(1);
+    } finally { await srv.close(); }
+  });
+
   it('keeps queued ticket controls independent of a recent conversation and its attention', async () => {
     const srv = createSuperAgentServer({ ...createTestFixtureEnv(), env: {} });
     const [a, b] = InMemoryTransport.createLinkedPair();
@@ -491,7 +628,7 @@ describe('SuperAgent MCP Server', () => {
     try {
       // open_deck({}) 不再强制覆写 viewHint='aux_pane'，交由前端按宿主能力识别 global/aux_pane
       const openEmpty = await client.callTool({ name: 'open_deck', arguments: {} });
-      expect(openEmpty.structuredContent).toMatchObject({ initialFilter: 'attention' });
+      expect(openEmpty.structuredContent).toMatchObject({ initialFilter: 'overview' });
       const openAll = await client.callTool({ name: 'open_deck', arguments: { filter: 'all' } });
       expect(openAll.structuredContent).toMatchObject({ initialFilter: 'all' });
       expect(openEmpty.isError).not.toBe(true);
@@ -844,6 +981,7 @@ describe('SuperAgent MCP Server', () => {
         arguments: {
           projectId: 'proj-1',
           title: '自动发现派单',
+          accessMode: 'read',
           prompt: '执行巡检',
         },
       });
@@ -882,6 +1020,7 @@ describe('SuperAgent MCP Server', () => {
       expect(cascadeRequests[0]?.body.cascadeId).toBe('conv-rpc-1');
       expect(cascadeRequests[0]?.body.blocking).toBe(false);
 
+      await client.callTool({name:'ui_ticket_control', arguments:{ticketId:targetSc.ticket.id, action:'approve'}});
       // 4) bindTicketId + deliverPrompt=true 自动修正 outside-of-project 归属、复用 assignment 并推送消息
       const queuedTicket = srv.store.createTicket({
         projectId: 'outside-of-project',
@@ -3387,6 +3526,7 @@ describe('SuperAgent MCP Server', () => {
       expect(sentMessages[0]?.cascadeId).toBe('conv-w-idle');
       expect(sentMessages[0]?.text).toContain('确认采用方案 B');
 
+      await client.callTool({name:'ui_ticket_control', arguments:{ticketId:t1, action:'approve'}});
       // 2) busy Worker 拍板先入队，转 idle 后通过 flush 补发
       const d2 = await client.callTool({
         name: 'ticket_dispatch',
@@ -3442,6 +3582,7 @@ describe('SuperAgent MCP Server', () => {
       ).toBeUndefined();
       expect(sentMessages).toHaveLength(msgCountBeforeAck);
 
+      await client.callTool({name:'ui_ticket_control', arguments:{ticketId:t2, action:'approve'}});
       // 4) ui_ticket_control(resume) 解决 pending attention 时自动把指令发回 Worker
       const d3 = await client.callTool({
         name: 'ticket_dispatch',

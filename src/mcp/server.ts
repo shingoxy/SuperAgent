@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import {
-  checkFollowTarget, collectTextResults, getResult, listTextResults, readTextResult,
+  checkFollowTarget, collectTextResults, currentReport, getResult, listTextResults, readTextResult,
   requestResultSummary, textInbox, updateResultSummaries,
 } from '../core/text-results.js';
 import fs from 'node:fs';
-import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia } from '../core/media.js';
+import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia, reportAttachment, reportProject } from '../core/media.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -92,6 +92,7 @@ import {
   buildAuditorReviewPrompt,
   cleanupAuditorConversations,
   dispatchTicket,
+  drainWriteQueue,
   sendSuperAgentMessage,
 } from './dispatch.js';
 import { buildConversationThread, buildLiveState, buildTicketDetail } from './live-state.js';
@@ -688,7 +689,9 @@ export function createSuperAgentServer(
       `- 决策动作：${actionLabelMap[input.decision] ?? input.decision}`,
       ...(input.question ? [`- 原请示问题：${input.question}`] : []),
       `- 批复指令：${input.note}`,
-      input.decision === 'stop'
+      input.decision === 'approve'
+        ? '本工单已验收结束，请勿继续修改项目。'
+        : input.decision === 'stop'
         ? '请立即停止当前实现收尾，不要继续修改代码。'
         : '请按上述批复继续执行，并按需调用 worker_report 上报最新进展。',
     ].join('\n');
@@ -729,6 +732,18 @@ export function createSuperAgentServer(
     };
   };
 
+  // 人工收口后立即尝试接续，后台巡检负责重启恢复及忙态延迟。
+  const advanceQueue = () => {
+    if (isClosed) return;
+    const settings = loadDeckSettings(paths);
+    const ledger = store;
+    trackBgTask(drainWriteQueue(ledger, paths, {
+      env, fetchImpl: options.fetchImpl, defaultModels: settings.models,
+      attachmentsDir: path.join(path.dirname(settings.activeDbPath), 'attachments'),
+    }, id => id === resolveMasterConversationId(ledger, settings) || isAuditorConv(id))
+      .catch(error => { console.error('写入队列巡检失败', error); }));
+  };
+
   // 仅在独立 stdio 服务（或显式启用）时拉起无头事件桥定时巡检，脱离 UI 2s 轮询
   if (options.enableBackgroundWatcher === true) {
     watcherLoop = createWatcherLoop({
@@ -739,6 +754,7 @@ export function createSuperAgentServer(
       pollIntervalMs: options.watcherPollIntervalMs,
       getActiveAuditProjectIds: () => new Set(inFlightLlmAudits.values()),
       onLiveState: (live, currentSettings, lsEndpoint, nowMs) => {
+        if (lsEndpoint) advanceQueue();
         try {
           collectTextResults(store, paths, live, nowMs);
           updateResultSummaries(store, paths, currentSettings, lsEndpoint, options.fetchImpl);
@@ -845,7 +861,7 @@ export function createSuperAgentServer(
         content: [{ type: 'text', text }],
         structuredContent: modelPayload({
           ...live,
-          initialFilter: args.filter ?? (args.projectId ? 'all' : 'attention'),
+          initialFilter: args.filter ?? (args.projectId ? 'all' : 'overview'),
           initialProjectId: args.projectId ?? null,
         }),
       };
@@ -1019,6 +1035,8 @@ export function createSuperAgentServer(
           .enum(['worker', 'superagent'])
           .optional()
           .describe('执行角色：worker（单项目执行）或 superagent（总控统筹拆解）'),
+        accessMode: z.enum(['read', 'write']).optional()
+          .describe('仅查看分析时传 read；修改、生成文件或不确定时默认 write。同项目写入按顺序自动派发，queued 时不要手动创建会话。'),
         bindTicketId: z.string().optional().describe('回填模式：已有工单 ID'),
         conversationId: z.string().optional().describe('回填模式：已有对话 ID'),
         targetConversationId: z
@@ -1376,6 +1394,7 @@ export function createSuperAgentServer(
           const nextRound = prevRound + 1;
           const convExists = checkConversationExistsInSummaries(paths.summariesDbPath, convId);
           const hasTx = fs.existsSync(getTranscriptPath(paths.brainDir, convId));
+          const readOnly = ticketId && store.getTicket(ticketId)?.accessMode === 'read';
           const targetInvalid = convExists === 'not_found' && !hasTx;
           if ((store.getAssignmentByConversation(convId)?.ticketId ?? null) !== ticketId) {
             return { isError: true, content: [{ type: 'text', text: '审核回传期间目标已改绑，停止整改' }] };
@@ -1388,8 +1407,8 @@ export function createSuperAgentServer(
               throw new Error('工单已结束或等待拍板，停止自动整改');
             }
           }
-          if (targetInvalid || nextRound > maxRounds) {
-            const escReason = targetInvalid
+          if (readOnly || targetInvalid || nextRound > maxRounds) {
+            const escReason = readOnly ? 'read_only_ticket' : targetInvalid
               ? 'target_conversation_invalid'
               : 'max_revise_rounds_reached';
             const loadedProjs = loadProjects(paths.projectsDir);
@@ -1411,7 +1430,7 @@ export function createSuperAgentServer(
                 store.createAssignment({ ticketId: escTicket.id, conversationId: convId, projectId: escTicket.projectId, status: 'idle' });
               }
             }
-            const escQuestion = targetInvalid
+            const escQuestion = readOnly ? '只读工单不能自动修改项目，是否另建写入工单？' : targetInvalid
               ? `独立二审裁决退回整改，但原 Worker 会话 (${convId.slice(0, 8)}) 已不存在或已失效，请人工接管：${rawCustomNotes || notes}`
               : `独立二审连续退回整改将达上限（当前已完成 ${prevRound}/${maxRounds} 轮自动整改，第 ${nextRound} 次仍被退回），停止自动循环并转人工裁决：${rawCustomNotes || notes}`;
             const att = store.writeAtomic(() => {
@@ -1629,6 +1648,7 @@ export function createSuperAgentServer(
 
         return { resolvedAttention, targetTicketId, updatedTicket };
       });
+      if (updatedTicket && !isOpenStage(updatedTicket.stage)) advanceQueue();
       const acknowledgedConversations: Array<{
         readonly conversationId: string;
         readonly ackTs: number;
@@ -1857,6 +1877,7 @@ export function createSuperAgentServer(
 
           return { ticket, report, registered, updatedTicket };
         });
+        if (args.kind === 'dropped') advanceQueue();
         const autoAudit =
           args.kind === 'ready'
             ? runAutoEvidenceAudit(store, paths, {
@@ -2003,7 +2024,9 @@ export function createSuperAgentServer(
   mcpServer.registerTool('ui_text_results', {
     title: '文字成果',
     inputSchema: {
-      action: z.enum(['list', 'read', 'mark', 'summarize', 'follow']),
+      action: z.enum(['list', 'read', 'mark', 'summarize', 'follow', 'thumbnail', 'attachment']),
+      index: z.number().int().min(0).max(23).optional(),
+      fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
       id: z.string().regex(/^[0-9a-f]{64}$/).optional(),
       offset: z.number().int().nonnegative().optional(),
       projectId: z.string().optional(), unread: z.boolean().optional(),
@@ -2018,6 +2041,11 @@ export function createSuperAgentServer(
       if (!args.id) throw new Error('请选择一份成果');
       if (args.action === 'read') return done(readTextResult(store, args.id, args.offset));
       const item = getResult(store, args.id);
+      if (args.action === 'thumbnail' || args.action === 'attachment') {
+        if (args.index == null) throw new Error('请选择报告中的图片或视频');
+        const project = loadProjects(paths.projectsDir).find(p => p.id === item.projectId);
+        return done(await reportAttachment(reportProject(project, paths.dataDir), item.body, args.index, args.action, args.offset, args.fingerprint));
+      }
       if (args.action === 'mark') {
         store.raw.prepare('UPDATE text_results SET read_at=? WHERE id=?')
           .run(args.unread ? null : new Date().toISOString(), item.id);
@@ -2132,6 +2160,7 @@ export function createSuperAgentServer(
           'deep_audit',
           'ack',
         ]),
+        expectedFinishedAt: z.string().optional(),
         ticketId: z.string().optional(),
         projectId: z.string().optional(),
         conversationId: z.string().optional(),
@@ -2173,6 +2202,7 @@ export function createSuperAgentServer(
       }
       if (action === 'delete') {
         const deleted = ticket ? store.deleteTicket(ticket.id) : false;
+        if (deleted) advanceQueue();
         return {
           content: [{ type: 'text', text: deleted ? 'deleted' : 'not_found' }],
           structuredContent: { deleted, ticketId: ticket?.id ?? null },
@@ -2239,7 +2269,17 @@ export function createSuperAgentServer(
           };
         }
         const conv = getConversationSummary(paths.summariesDbPath, convId);
-        const ackTs = Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
+        if (args.expectedFinishedAt !== undefined) {
+          if (!conv || conv.lastModifiedTime !== args.expectedFinishedAt || conv.notFullyIdle ||
+              conv.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+              (conv.projectId && conv.projectId !== args.projectId)) {
+            throw new Error('会话已更新，请刷新后确认当前轮次');
+          }
+          const report = currentReport(store, args.projectId ?? '', conv);
+          if (report) store.raw.prepare('UPDATE text_results SET read_at=? WHERE id=? AND read_at IS NULL')
+            .run(new Date().toISOString(), report.id!);
+        }
+        const ackTs = args.expectedFinishedAt !== undefined ? conv!.lastModifiedMs : Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
         store.setMetaValue(`ack_conv:${convId}`, String(ackTs));
         store.insertActivityEvent(convId, conv?.projectId ?? ticket?.projectId ?? null, 'report', {
           controlAction: 'ack',
@@ -2397,6 +2437,7 @@ export function createSuperAgentServer(
           }
         }
         if (action === 'approve' || action === 'stop' || action === 'drop') {
+          advanceQueue();
           const ackConvIds = new Set<string>();
           if (args.conversationId?.trim()) ackConvIds.add(args.conversationId.trim());
           for (const asg of store.listAssignmentsByTicket(ticket!.id)) {
@@ -2956,6 +2997,9 @@ export function createSuperAgentServer(
         const target = nextSettings.activeDbPath;
         let migratedDb = false;
         if (!isSameFsPath(store.dbPath, target)) {
+          if (store.raw.prepare("SELECT 1 FROM ticket_dispatches WHERE dispatch_state='sending' LIMIT 1").get()) {
+            throw new Error('正在派发工单，请稍后再切换存储目录');
+          }
           // VACUUM INTO 包含已提交的 WAL 页。新库可用且设置落盘后才切换句柄。
           if (!fs.existsSync(target)) {
             const tmp = target + '.' + crypto.randomUUID() + '.tmp';

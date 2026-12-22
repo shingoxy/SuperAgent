@@ -6,6 +6,7 @@ import {
   extractAuditEvidence,
   extractChapterHandoffSummary,
   extractLiveActionSnapshot,
+  parseTranscriptLine,
   extractTurnDigestFromReply,
   readConversationThreadMessages,
   readTailSummary,
@@ -14,6 +15,31 @@ import {
 } from '../../src/core/transcript.js';
 
 const tempDirs: string[] = [];
+
+it('区分后台工具、子会话、审批与异常，不因静默时长报警', () => {
+  const opts = { isConversationActive: true, nowMs: Date.parse('2026-12-18T01:00:00Z') };
+  const step = (step_index: number, status: string, content = '', type = 'GENERIC') =>
+    parseTranscriptLine(JSON.stringify({step_index, status, content, type, created_at:'2026-12-18T00:00:00Z'}))!;
+  const tool = extractLiveActionSnapshot('a', [
+    step(1,'RUNNING','Tool is running as a background task with task id: a/task-1'),
+    step(2,'DONE','','PLANNER_RESPONSE'),
+  ], null, opts);
+  expect(tool).toMatchObject({isStalled:false, runtimeHint:'后台工具执行中', backgroundSteps:[1]});
+  const other = extractLiveActionSnapshot('a', [step(3,'DONE','Task id "b/task-1" finished','SYSTEM_MESSAGE')],tool,opts);
+  expect(other.backgroundSteps).toEqual([1]);
+  const done = extractLiveActionSnapshot('a', [step(4,'DONE','Task id "a/task-1" finished','SYSTEM_MESSAGE')],other,opts);
+  expect(done).toMatchObject({isStalled:false,backgroundSteps:[]});
+  expect(extractLiveActionSnapshot('a',[],{...done,isStalled:true},{...opts,hasActiveChild:true}))
+    .toMatchObject({isStalled:false,runtimeHint:'子 Agent 执行中'});
+  expect(extractLiveActionSnapshot('a',[],done,{...opts,hostStatus:'CASCADE_RUN_STATUS_RUNNING'}))
+    .toMatchObject({isStalled:false,runtimeHint:'Agent 运行中，暂无新输出'});
+  expect(extractLiveActionSnapshot('a',[step(5,'PENDING_APPROVAL')],done,opts))
+    .toMatchObject({isStalled:true,runtimeHint:'等待工具审批'});
+  const error = extractLiveActionSnapshot('a',[step(5,'ERROR')],done,opts);
+  expect(error.isStalled).toBe(true);
+  expect(extractLiveActionSnapshot('a',[],error,{...opts,hostStepCount:7}).isStalled).toBe(false);
+  expect(extractLiveActionSnapshot('a',[step(6,'RUNNING')],error,opts).isStalled).toBe(false);
+});
 
 function makeTempFile(name = 'transcript.jsonl'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-tx-test-'));
@@ -98,7 +124,7 @@ describe('transcript incremental reader & evidence extractor', () => {
     });
     expect(snap.toolName).toBe('run_command');
     expect(snap.summary).toBe('Run unit tests');
-    expect(snap.isStalled).toBe(true);
+    expect(snap.isStalled).toBe(false);
     expect(snap.silentSeconds).toBe(290);
 
     // 模拟文件被截断重写（尺寸变小），游标应归零并重新读取

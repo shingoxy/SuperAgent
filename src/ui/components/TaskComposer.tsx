@@ -129,6 +129,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   const [selectedSessionId, setSelectedSessionId] = useState<string>(NEW_SESSION_VALUE);
   const [customConvId, setCustomConvId] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [readOnly, setReadOnly] = useState(false);
   const [heartbeatIntervalMin, setHeartbeatIntervalMin] = useState(5);
   const [model, setModel] = useState(() => defaultModels?.superagent ?? 'pro');
   const [modelTouched, setModelTouched] = useState(false);
@@ -175,6 +176,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
   };
 
   useEffect(() => {
+    setReadOnly(false);
     setPromptText(draftsByScopeRef.current.get(scopeKey) ?? '');
     setAttachments(attachmentsByScopeRef.current.get(scopeKey) ?? []);
     setErrorMsg(null);
@@ -473,6 +475,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
         title,
         prompt: effectiveGoal,
         role: isSuperAgent ? 'superagent' : 'worker',
+        ...(!isSuperAgent && readOnly ? { accessMode: 'read' as const } : {}),
         heartbeatIntervalMin,
         model,
         pinned,
@@ -488,6 +491,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
       attachmentsByScopeRef.current.set(submitScope, []);
       if (scopeKeyRef.current === submitScope) {
         setPromptText('');
+        setReadOnly(false);
         setTitleText('');
         setCustomConvId('');
         setBindConvId('');
@@ -539,7 +543,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
             `目标项目：${selectedProjectName} (projectId=${selectedProjectId})`,
             `标题：${title}`,
             `内容：${goal}`,
-            `要求：使用 ticket_dispatch 派发（heartbeatIntervalMin=${heartbeatIntervalMin}, model=${model}）。`,
+            `要求：使用 ticket_dispatch 派发（accessMode=${readOnly ? 'read' : 'write'}, heartbeatIntervalMin=${heartbeatIntervalMin}, model=${model}）。`,
           ].join('\n');
     }
 
@@ -588,7 +592,8 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
     `/superagent 请接管工单 ${res.ticket.id}（${res.project.name}：${res.ticket.title}），创建会话后调 ticket_dispatch(bindTicketId="${res.ticket.id}", conversationId=...) 绑定。`;
 
   const boundDeliveryFailed =
-    lastDispatchResult?.mode === 'bound' && lastDispatchResult.deliveredToConversation !== true;
+    (lastDispatchResult?.mode === 'bound' && lastDispatchResult.deliveredToConversation !== true) ||
+    (lastDispatchResult?.mode === 'direct_rpc' && lastDispatchResult.deliveredToConversation === false);
   const chatDeliveryFailed =
     lastChatResult?.mode === 'unavailable' ||
     (lastChatResult?.mode === 'busy' && lastChatResult?.queued !== true);
@@ -829,6 +834,12 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                     <option value={10}>每 10 分钟汇报</option>
                     <option value={15}>每 15 分钟汇报</option>
                   </select>
+                  {selectedProjectId !== SUPERAGENT_TARGET_ID && (
+                    <label className="composer-check" title="仅查看分析，可与写入任务并行。未勾选时同项目写入按顺序派发。">
+                      <input type="checkbox" checked={readOnly} onChange={e => setReadOnly(e.target.checked)} />
+                      只读并行
+                    </label>
+                  )}
                   <label className="composer-check">
                     <input
                       type="checkbox"
@@ -1064,7 +1075,10 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 </div>
               )}
 
-              {lastDispatchResult?.mode === 'direct_rpc' && !lastTargetedExisting && (
+              {lastDispatchResult?.mode === 'queued' && (
+                <div>已排队 · {lastDispatchResult.ticket.title}。前一张写入工单结束后自动派发。</div>
+              )}
+              {lastDispatchResult?.mode === 'direct_rpc' && !boundDeliveryFailed && !lastTargetedExisting && (
                 <div>
                   ✓ 已自动创建会话 ({lastDispatchResult.conversationId}) 并下发任务
                   {lastDispatchResult.attachmentCount
@@ -1074,7 +1088,7 @@ export const TaskComposer: React.FC<TaskComposerProps> = ({
                 </div>
               )}
 
-              {((lastDispatchResult?.mode === 'direct_rpc' && lastTargetedExisting) ||
+              {((lastDispatchResult?.mode === 'direct_rpc' && !boundDeliveryFailed && lastTargetedExisting) ||
                 (lastDispatchResult?.mode === 'bound' &&
                   lastDispatchResult.deliveredToConversation === true)) && (
                 <div>

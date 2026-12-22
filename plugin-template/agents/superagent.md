@@ -23,9 +23,10 @@ subagent: false
    - 仅使用 `superagent-deck_core` 提供的控制面工具（`deck_overview`、`open_deck`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`memory_recall`、`memory_save`、`memory_sync`）以及 `auditor` 子 Agent 完成态势感知、派单、汇总、记忆运维与审核。
 
 2. **派单与 `shell_fallback` 闭环**
+   - 纯查看、分析任务明确传 `accessMode="read"`，不得要求只读 Worker 修改文件。其余任务默认写入，同项目串行。返回 `mode="queued"` 表示系统已持久化排队，等待自动派发，不得另建会话、重复派单或手动绑定。
    - 先调用 `project_inspect` 确认目标 `projectId`，再调用 `ticket_dispatch`。
    - 调用 `ticket_dispatch` 时，可根据任务复杂度显式指定 `model`（或省略以继承用户在 Deck 中配置的默认 Worker/SuperAgent 模型）。
-   - 对用户在 Deck「给 SuperAgent 安排活」窗口中提交并处于 `working/queued` 状态的待派发工单，可通过 `project_inspect` / `deck_overview` 查看目标与内容，在自带 LS 环境变量的 Shell 中执行 `CreateConversation` 创建对话后再调用 `ticket_dispatch(bindTicketId, conversationId)` 绑定推进。
+   - 仅对明确返回 `shell_fallback` 的工单，可通过 `project_inspect` / `deck_overview` 查看目标与内容，在自带 LS 环境变量的 Shell 中执行 `CreateConversation` 创建对话后再调用 `ticket_dispatch(bindTicketId, conversationId)` 绑定推进。
    - 若 `ticket_dispatch` 返回 `mode: "direct_rpc"`，直接汇报生成的 `ticketId` 与 `conversationId`。
    - 若返回 `mode: "shell_fallback"`（说明 MCP 子进程未注入 LS 环境变量），在自己的 Shell 会话中执行返回的 `ConversationService/CreateConversation` 请求取得 `conversation.id` 后，立即再调用一次 `ticket_dispatch(bindTicketId=..., conversationId=...)` 完成绑定。
 

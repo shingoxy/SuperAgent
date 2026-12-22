@@ -109,6 +109,7 @@ function insertSummaryRow(
   summariesDbPath: string,
   row: {
     readonly conversationId: string;
+    readonly parentId?: string;
     readonly title: string;
     readonly preview: string;
     readonly projectId: string;
@@ -125,7 +126,7 @@ function insertSummaryRow(
       `INSERT OR REPLACE INTO conversation_summaries (
         conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
         status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     ).run(
       row.conversationId,
       row.title,
@@ -135,6 +136,7 @@ function insertSummaryRow(
       `["file:///d%3A/Projects/${row.projectName}"]`,
       row.status,
       row.projectId,
+      row.parentId ?? '',
       row.notFullyIdle ? 1 : 0,
       row.lastModifiedIso,
     );
@@ -766,6 +768,31 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
     } finally {
       store.close();
     }
+  });
+
+  it('父会话等待子任务时不告警，自动丢弃排队中的旧静默告警', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      saveDeckSettings(fx.paths, { masterConversationId:'master', watcherEnabled:true, autoLlmAudit:false });
+      saveWatcherPolicy(store,{coalesceWindowSec:0,cooldownSec:0});
+      const created = new Date(Date.now()-900_000).toISOString();
+      const parent = {conversationId:'video',title:'剪辑',preview:'',projectId:'proj-2',projectName:'DemoTwo',
+        stepCount:2,notFullyIdle:true,status:'CASCADE_RUN_STATUS_IDLE',lastModifiedIso:created};
+      insertSummaryRow(fx.paths.summariesDbPath,parent);
+      insertSummaryRow(fx.paths.summariesDbPath,{...parent,conversationId:'child',parentId:'video',status:'CASCADE_RUN_STATUS_RUNNING'});
+      writeTranscriptSteps(fx.paths.brainDir,'video',[{step_index:1,type:'PLANNER_RESPONSE',status:'PENDING',
+        created_at:created,tool_calls:[{name:'run_command',args:{}}]}]);
+      const old=store.enqueueBridgeDelivery({dedupeKey:'stalled:video:1',direction:'to_commander',
+        targetConversationId:'master',sourceConversationId:'video',triggerType:'worker_stalled',payloadText:'旧静默告警'});
+      const res=await runWatcherTick({store,paths:fx.paths,instanceId:'bg',env:fx.env,nowMs:Date.now()+1000,
+        fetchImpl:async()=>new Response('{}',{status:200})});
+      const card=res.liveState?.projects.find(c=>c.project.id==='proj-2');
+      expect(card?.status).toBe('working');
+      expect(card?.liveSnapshots[0]?.runtimeHint).toBe('子 Agent 执行中');
+      expect(res.enqueuedCount).toBe(0);
+      expect(store.getBridgeDelivery(old.record.id)?.lastError).toBe('stale_execution_alert');
+    } finally { store.close(); }
   });
 
   it('runs headless ticks to advance transcript_cursors, run L1 audit, sync session_catalog, and enqueue high-priority alerts', async () => {

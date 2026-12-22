@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getConversationSummary, listConversationSummaries } from '../core/antigravity-read.js';
-import type { LedgerStore } from '../core/db.js';
+import { hasProjectWriter, type LedgerStore } from '../core/db.js';
 import {
   resolveLanguageServerEndpoint,
   type ResolvedLsEndpoint,
@@ -35,6 +35,7 @@ interface PersistedAttachment extends SavedAttachmentInfo {
 }
 
 export interface TicketDispatchInput {
+  readonly accessMode?: 'read' | 'write';
   readonly projectId?: string;
   readonly title?: string;
   readonly prompt?: string;
@@ -54,7 +55,7 @@ export interface TicketDispatchInput {
 }
 
 export interface TicketDispatchResult {
-  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound';
+  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound' | 'queued';
   readonly ticket: TicketRecord;
   readonly assignment: AssignmentRecord | null;
   readonly conversationId: string | null;
@@ -150,12 +151,16 @@ export function buildWorkerDispatchPrompt(
   goal: string,
   ticketId: string,
   heartbeatIntervalMin = 5,
+  accessMode: 'read' | 'write' = 'write',
 ): string {
   return [
     goal.trim(),
     '',
     '---',
     `[SuperAgent Deck 工单契约 | ticketId=${ticketId} | title=${title} | heartbeat=${heartbeatIntervalMin}m]`,
+    accessMode === 'read'
+      ? '【只读工单】仅查看与分析，不得修改项目文件、生成产物、执行有写入副作用的命令或派发写入任务。需要修改时停止并请求另建写入工单。'
+      : '【写入工单】仅在本项目和用户授权范围内工作。',
     '调用 worker_report 和 worker_ask_attention 时必须带上本次派单的 ticketId，绑定冲突时停止上报。',
     `1. 定时进度汇报：每完成一个关键子阶段或每隔约 ${heartbeatIntervalMin} 分钟，请主动调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 向 SuperAgent 上报阶段进展（逾期未报将被指挥台高亮告警）。`,
     '2. 人工拍板与交付汇总：遇到需人决断的分支时调用 `worker_ask_attention`（每次只问一个具体问题）；阶段完工/受阻时调用 `worker_report(kind="ready"|"blocked")` 提交完整交付汇总包，供平行独立审核官核验。',
@@ -424,6 +429,25 @@ async function postSendUserCascadeMessage(
   }
 }
 
+// 停止工单只改变账本，宿主可能仍在执行最后一轮。等已绑定的写入会话空闲后再交接。
+function hasRunningWriter(store: LedgerStore, paths: ResolvedPaths, projectId: string) {
+  return listConversationSummaries(paths.summariesDbPath, {projectId, activeOnly:true}).some(conv => {
+    const assignment = store.getAssignmentByConversation(conv.conversationId);
+    if (!assignment || assignment.projectId !== projectId) return false;
+    const ticket = store.getTicket(assignment.ticketId);
+    return ticket?.accessMode === 'write' && !isOpenStage(ticket.stage);
+  });
+}
+
+function checkTargetOwner(store: LedgerStore, conversationId: string, ticketId?: string) {
+  const previous = store.getAssignmentByConversation(conversationId);
+  if (!previous || previous.ticketId === ticketId) return;
+  const owner = store.getTicket(previous.ticketId);
+  if (owner?.accessMode && isOpenStage(owner.stage)) {
+    throw new Error('目标会话已有未结束工单，请使用独立会话');
+  }
+}
+
 // 派发工单：支持自动探测 Language Server、直接向已有会话投递消息及无 LS 降级入队
 export async function dispatchTicket(
   store: LedgerStore,
@@ -469,14 +493,7 @@ export async function dispatchTicket(
       isSystem: true,
       isOutsideProject: existing.projectId === 'outside-of-project',
     };
-    const reconciled = reconcileTicketProjectForConversation(
-      store,
-      paths,
-      projects,
-      existing,
-      convId,
-      baseProject,
-    );
+    const accessMode = existing.accessMode ?? input.accessMode ?? 'write';
 
     // 仅在向已有会话投递新指令时从绑定前末尾之后切片；纯挂接 shell_fallback / 既定工单会话保留完整历史 (0)
     const prevAsg = store.getAssignmentByConversation(convId);
@@ -490,13 +507,27 @@ export async function dispatchTicket(
       startStepIndex = tailBeforeBind.lastStepIndex >= 0 ? tailBeforeBind.lastStepIndex + 1 : 0;
     } else if (
       prevAsg &&
-      prevAsg.ticketId === reconciled.ticket.id &&
+      prevAsg.ticketId === existing.id &&
       typeof prevAsg.startStepIndex === 'number'
     ) {
       startStepIndex = prevAsg.startStepIndex;
     }
 
-    const { assignment, updatedTicket } = store.writeAtomic(() => {
+    const { assignment, updatedTicket, reconciled } = store.writeAtomic(() => {
+      const current = store.getTicket(existing.id);
+      if (!current || current.dispatchState === 'waiting' || current.dispatchState === 'sending') {
+        throw new Error('工单不存在、仍在排队或正在派发，不能绑定');
+      }
+      checkTargetOwner(store, convId, current.id);
+      const reconciled = reconcileTicketProjectForConversation(store, paths, projects, current, convId, baseProject);
+      if (current.accessMode && current.accessMode !== accessMode) throw new Error('工单模式已变化，请刷新后重试');
+      if (accessMode === 'write' && (hasProjectWriter(store.raw, reconciled.ticket.projectId, current.id, !!current.accessMode) ||
+          hasRunningWriter(store, paths, reconciled.ticket.projectId))) {
+        throw new Error('项目已有写入工单，不能绕过队列绑定');
+      }
+      if (!current.accessMode) store.raw.prepare(
+        "INSERT INTO ticket_dispatches(ticket_id,access_mode,dispatch_state) VALUES(?,?,'issued')",
+      ).run(current.id, accessMode);
       const assignment = store.upsertAssignmentForConversation({
         ticketId: reconciled.ticket.id,
         conversationId: convId,
@@ -510,7 +541,7 @@ export async function dispatchTicket(
         assignment.id,
       )!;
 
-      return { assignment, updatedTicket };
+      return { assignment, updatedTicket, reconciled };
     });
     if (input.deliverPrompt === true) {
       const hbMin = Math.max(1, Math.round(updatedTicket.heartbeatIntervalSec / 60));
@@ -518,7 +549,7 @@ export async function dispatchTicket(
         input.role === 'superagent' || reconciled.ticket.projectId === 'outside-of-project';
       const promptText = useSuperAgent
         ? buildSuperAgentDispatchPrompt(updatedTicket.title, updatedTicket.goal, updatedTicket.id, hbMin)
-        : buildWorkerDispatchPrompt(updatedTicket.title, updatedTicket.goal, updatedTicket.id, hbMin);
+        : buildWorkerDispatchPrompt(updatedTicket.title, updatedTicket.goal, updatedTicket.id, hbMin, accessMode);
 
       const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
         postSendUserCascadeMessage(endpoint, convId, promptText, fetchFn),
@@ -563,7 +594,6 @@ export async function dispatchTicket(
   }
 
   const persisted = persistAttachments(attachmentsDir, input.attachments);
-  const attachmentPaths = persisted.map((a) => a.localPath);
 
   const projectId = input.projectId?.trim();
   const rawPrompt = input.prompt?.trim() ?? '';
@@ -575,49 +605,170 @@ export async function dispatchTicket(
     );
   }
 
-  const project = findProject(projects, projectId);
+  const targetConvId = input.targetConversationId?.trim();
+  const targetProject = targetConvId && (getConversationSummary(paths.summariesDbPath, targetConvId)?.projectId ||
+    store.getAssignmentByConversation(targetConvId)?.projectId);
+  const project = findProject(projects, projectId === 'outside-of-project' && targetProject ? targetProject : projectId);
   if (!project) {
     throw new Error(`未找到项目 ID: ${projectId}（请先用 project_inspect 查询有效项目）`);
   }
 
   // 防打断守卫：在写入工单之前先拦截运行中的目标会话，避免产生孤儿工单并防止 SendUserCascadeMessage 终止当前轮次
-  const targetConvId = input.targetConversationId?.trim();
   if (targetConvId) {
     getTranscriptPath(paths.brainDir, targetConvId);
-    const actualProject = getConversationSummary(paths.summariesDbPath, targetConvId)?.projectId
-      || store.getAssignmentByConversation(targetConvId)?.projectId;
-    if (actualProject && project.id !== 'outside-of-project' && actualProject !== project.id) {
-      throw new Error('目标会话属于另一个项目，拒绝派单');
-    }
+    if (targetProject && targetProject !== project.id) throw new Error('目标会话属于另一个项目，拒绝派单');
   }
-  if (targetConvId && !input.forceInterrupt) {
-    const busyInfo = await checkConversationBusy(paths, env, fetchFn, targetConvId);
-    if (busyInfo.busy) {
-      store.insertActivityEvent(targetConvId, project.id, 'dispatch', {
-        mode: 'busy_blocked',
-        title,
-        targetBusy: true,
-        targetRunState: busyInfo.runState,
-        source: busyInfo.source,
-      });
-      throw new Error(
-        `目标会话 (${targetConvId}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请：1) 省略 targetConversationId 以新建独立 Worker 会话；2) 等待当前任务空闲后再发；3) 仅在用户明确要求中断当前任务时传 forceInterrupt=true。`,
-      );
-    }
-  }
-
+  const busyInfo = targetConvId && !input.forceInterrupt
+    ? await checkConversationBusy(paths, env, fetchFn, targetConvId) : null;
   const heartbeatIntervalMin = Math.max(1, Math.min(120, input.heartbeatIntervalMin ?? 5));
-  const ticket = store.createTicket({
-    projectId: project.id,
-    projectName: project.name,
-    title,
-    goal: prompt,
-    stage: 'working/queued',
-    priority: input.priority ?? 0,
-    pinned: input.pinned ?? false,
-    heartbeatIntervalSec: heartbeatIntervalMin * 60,
+  const accessMode = input.accessMode ?? 'write';
+  const writer = input.role !== 'superagent' && accessMode === 'write';
+  const hostBusy = writer && hasRunningWriter(store, paths, project.id);
+  const ticket = store.writeAtomic(() => {
+    const waiting = writer && (hostBusy || hasProjectWriter(store.raw, project.id, ''));
+    if (!waiting && targetConvId) checkTargetOwner(store, targetConvId);
+    if (!waiting && busyInfo?.busy) {
+      throw new Error(`目标会话 (${targetConvId}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请等待空闲或新建会话。`);
+    }
+    const created = store.createTicket({
+      projectId: project.id, projectName: project.name, title, goal: prompt,
+      stage: 'working/queued', priority: input.priority ?? 0, pinned: input.pinned ?? false,
+      heartbeatIntervalSec: heartbeatIntervalMin * 60,
+    });
+    if (input.role === 'superagent') return created;
+    // 只保存附件路径及校验值，避免把大块 base64 或宿主凭证写入账本。
+    const payload = waiting ? JSON.stringify({
+      model: input.model ?? opts.defaultModels?.worker, environmentId: input.environmentId,
+      tags: input.tags, targetConversationId: targetConvId,
+      previousTicket: targetConvId ? store.getAssignmentByConversation(targetConvId)?.ticketId ?? null : null,
+      files: persisted.map(({dataBase64, ...file}) => ({
+        ...file, digest: crypto.createHash('sha256').update(Buffer.from(dataBase64,'base64')).digest('hex'),
+      })),
+    }) : null;
+    store.raw.prepare(`INSERT INTO ticket_dispatches(ticket_id,access_mode,dispatch_state,payload,started_ms)
+      VALUES(?,?,?,?,?)`).run(created.id, accessMode, waiting ? 'waiting' : 'sending', payload, Date.now());
+    if (waiting) store.insertActivityEvent(created.id, project.id, 'dispatch', {mode:'queued', ticketId:created.id, title});
+    return store.getTicket(created.id)!;
   });
+  if (ticket.dispatchState === 'waiting') {
+    return { mode: 'queued', ticket, assignment: null, conversationId: null, project };
+  }
+  return deliverTicket(store, paths, ticket, project, input, persisted, opts);
+}
 
+type DispatchOptions = NonNullable<Parameters<typeof dispatchTicket>[3]>;
+
+async function deliverTicket(store: LedgerStore, paths: ResolvedPaths, ticket: TicketRecord, project: ProjectInfo,
+  input: TicketDispatchInput, persisted: readonly PersistedAttachment[], opts: DispatchOptions,
+): Promise<TicketDispatchResult> {
+  try {
+    const result = await sendTicket(store, paths, ticket, project, input, persisted, opts);
+    return store.writeAtomic(() => {
+      store.raw.prepare("UPDATE ticket_dispatches SET dispatch_state='issued',payload=NULL WHERE ticket_id=?").run(ticket.id);
+      if (result.deliveredToConversation === false || (ticket.dispatchState === 'waiting' && result.mode === 'shell_fallback')) store.updateTicketStage(ticket.id, 'person/blocked');
+      return { ...result, ticket: store.getTicket(ticket.id)! };
+    });
+  } catch (error) {
+    failDispatch(store, ticket, error);
+    throw error;
+  }
+}
+
+function failDispatch(store: LedgerStore, ticket: TicketRecord, error: unknown) {
+  store.writeAtomic(() => {
+    const changed = store.raw.prepare(`UPDATE ticket_dispatches SET dispatch_state='issued',payload=NULL
+      WHERE ticket_id=? AND dispatch_state='sending'`).run(ticket.id);
+    if (!changed.changes) return;
+    store.updateTicketStage(ticket.id, 'person/blocked');
+    store.insertActivityEvent(ticket.id, ticket.projectId, 'dispatch', {
+      mode: 'failed', ticketId: ticket.id, error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+interface QueuedPayload extends TicketDispatchInput {
+  previousTicket: string | null;
+  files: (SavedAttachmentInfo & {digest: string})[];
+}
+
+// 每个项目只取最早一项。事务只覆盖认领，不跨网络等待，多个宿主进程也不能重复派发。
+export async function drainWriteQueue(store: LedgerStore, paths: ResolvedPaths, opts: DispatchOptions,
+  forbiddenTarget: (id: string) => boolean,
+): Promise<void> {
+  const db = store.raw;
+  for (const row of db.prepare("SELECT ticket_id FROM ticket_dispatches WHERE dispatch_state='sending' AND started_ms<?")
+    .all(Date.now() - 120_000)) {
+    const ticket = store.getTicket(String(row.ticket_id));
+    if (ticket) failDispatch(store, ticket, '派发中断，送达状态未知，请核对会话后处理');
+  }
+  const heads = db.prepare(`SELECT t.project_id, min(d.seq) seq FROM ticket_dispatches d
+    JOIN tickets t ON t.id=d.ticket_id WHERE d.dispatch_state='waiting' AND t.stage='working/queued'
+    GROUP BY t.project_id`).all();
+  await Promise.all(heads.map(async row => {
+    if (hasRunningWriter(store, paths, String(row.project_id))) return;
+    const claim = store.writeAtomic(() => {
+      const entry = db.prepare("SELECT ticket_id,payload FROM ticket_dispatches WHERE seq=? AND dispatch_state='waiting'")
+        .get(Number(row.seq));
+      if (!entry) return;
+      const ticket = store.getTicket(String(entry.ticket_id));
+      if (!ticket || ticket.stage !== 'working/queued' || hasProjectWriter(db, ticket.projectId, ticket.id, true)) return;
+      db.prepare("UPDATE ticket_dispatches SET dispatch_state='sending',started_ms=? WHERE ticket_id=?")
+        .run(Date.now(), ticket.id);
+      return { ticket, payload: String(entry.payload) };
+    });
+    if (!claim) return;
+    const {ticket} = claim;
+    try {
+      const input = JSON.parse(claim.payload) as QueuedPayload;
+      const project = findProject(loadProjects(paths.projectsDir), ticket.projectId);
+      if (!project) throw new Error('排队项目已不存在');
+      // 宿主暂时离线时保持排队，尚未发送的工单可以安全重试。
+      const endpoint = await resolveLanguageServerEndpoint({
+        env: opts.env ?? process.env, daemonDir: paths.daemonDir, fetchImpl: opts.fetchImpl,
+      });
+      const defer = () => db.prepare("UPDATE ticket_dispatches SET dispatch_state='waiting' WHERE ticket_id=? AND dispatch_state='sending'").run(ticket.id);
+      if (!endpoint) { defer(); return; }
+      const target = input.targetConversationId;
+      if (target) {
+        const status = await checkConversationBusy(paths, opts.env ?? process.env, opts.fetchImpl ?? fetch, target);
+        const owner = getConversationSummary(paths.summariesDbPath, target)?.projectId;
+        if (forbiddenTarget(target) || (owner && owner !== project.id) ||
+            (store.getAssignmentByConversation(target)?.ticketId ?? null) !== input.previousTicket) {
+          throw new Error('排队期间目标会话归属已变化，停止派发');
+        }
+        checkTargetOwner(store, target);
+        if (status.busy || status.source === 'unknown') {
+          defer();
+          return;
+        }
+      }
+      if (store.getTicket(ticket.id)?.dispatchState !== 'sending') return;
+      const files = input.files.map(({digest, ...file}) => {
+        const root = opts.attachmentsDir ?? path.join(paths.dataDir, 'attachments');
+        if (path.dirname(file.localPath) !== path.resolve(root) || fs.statSync(file.localPath).size > MAX_ATTACHMENT_BYTES) {
+          throw new Error('排队附件位置或大小已变化');
+        }
+        const data = fs.readFileSync(file.localPath);
+        if (crypto.createHash('sha256').update(data).digest('hex') !== digest) throw new Error('排队附件内容已变化');
+        return {...file, dataBase64:data.toString('base64')};
+      });
+      await deliverTicket(store, paths, ticket, project, input, files, opts);
+    } catch (error) {
+      failDispatch(store, ticket, error);
+    }
+  }));
+}
+
+async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: TicketRecord, project: ProjectInfo,
+  input: TicketDispatchInput, persisted: readonly PersistedAttachment[], opts: DispatchOptions,
+): Promise<TicketDispatchResult> {
+  const { title, goal: prompt } = ticket;
+  const heartbeatIntervalMin = ticket.heartbeatIntervalSec / 60;
+  const env = opts.env ?? process.env;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const projects = loadProjects(paths.projectsDir);
+  const targetConvId = input.targetConversationId?.trim();
+  const attachmentPaths = persisted.map(a => a.localPath);
   const isSuperAgentRole = input.role === 'superagent';
   const tags = [
     ...new Set([
@@ -635,7 +786,7 @@ export async function dispatchTicket(
   const promptWithMemory = memoryBlock ? `${prompt}\n\n${memoryBlock}` : prompt;
   const fullPrompt = isSuperAgentRole
     ? buildSuperAgentDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin)
-    : buildWorkerDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin);
+    : buildWorkerDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin, ticket.accessMode);
 
   // 分支 B：指定目标已有会话 ID（直接注入指令到该对话并激活工单）
   if (targetConvId) {
@@ -650,7 +801,6 @@ export async function dispatchTicket(
     const transcript = getTranscriptPath(paths.brainDir, targetConvId);
     const tailBeforeReuse = readTailSummary(transcript, 16_384);
     if (tailBeforeReuse.lastStepIndex < 0 && tailBeforeReuse.fileExists && fs.statSync(transcript).size > 0) {
-      store.updateTicketStage(ticket.id, 'dropped');
       throw new Error('无法确认会话证据起点，未复用该会话');
     }
     const startStepIndex =
@@ -667,7 +817,6 @@ export async function dispatchTicket(
     const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
 
     if (!delivered || store.getAssignmentByConversation(targetConvId)?.ticketId !== previousTicket) {
-      store.updateTicketStage(ticket.id, 'dropped');
       throw new Error(deliveryError ?? '发送期间会话已改绑，未覆盖新绑定，请核对派单记录');
     }
     const assignment = store.upsertAssignmentForConversation({
@@ -791,7 +940,7 @@ export async function dispatchTicket(
     } catch (err) {
       return {
         ok: false,
-        retryable: true,
+        retryable: false,
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {

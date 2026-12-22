@@ -3,6 +3,7 @@ import React, { useRef, useState } from 'react';
 import { isOpenStage } from '../../core/ticket-stage.js';
 import type {
   AuditVerdict,
+  LiveActionSnapshot,
   MessageAttachmentInput,
   PipelineStepState,
   ProjectDeckCard,
@@ -26,6 +27,7 @@ export interface ProjectCardProps {
   readonly located?: boolean;
   readonly locatedConversationId?: string | null;
   readonly controlBusy?: boolean;
+  readonly mediaPending?: boolean;
   readonly compact?: boolean;
   readonly branchColor?: string;
   readonly threadLinked?: boolean;
@@ -69,7 +71,7 @@ interface WorkerNodeItem {
 const STATUS_LABELS: Readonly<Record<ProjectStatus, string>> = {
   attention: '待拍板',
   blocked: '受阻告警',
-  stalled: '静默卡死',
+  stalled: '执行待查',
   review: '待验收',
   working: '执行中',
   idle: '空闲',
@@ -112,12 +114,17 @@ function workerStateForStatus(
   overdue: boolean,
 ): { readonly label: string; readonly tone: '' | 'warn' | 'crit' | 'done' } {
   if (status === 'attention') return { label: '待拍板', tone: 'warn' };
-  if (status === 'stalled') return { label: '静默卡死', tone: 'crit' };
+  if (status === 'stalled') return { label: '执行待查', tone: 'crit' };
   if (status === 'blocked') return { label: '失联/受阻', tone: 'crit' };
-  if (overdue) return { label: '失联待查', tone: 'warn' };
+  if (overdue) return { label: '汇报逾期', tone: 'warn' };
   if (status === 'review') return { label: '待验收', tone: '' };
   if (status === 'working') return { label: '执行中', tone: '' };
   return { label: '已完成', tone: 'done' };
+}
+
+function runtimeSummary(snap: LiveActionSnapshot | null | undefined, summary: string) {
+  const hint = snap?.runtimeHint || (snap?.isStalled ? '执行待查' : '');
+  return hint ? `${hint} · ${summary}` : summary;
 }
 
 // 从真实工单、活跃对话与轨迹快照中萃取子 Worker 节点，供卡片与 SVG 连线复用
@@ -165,9 +172,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       !conv && ticket.stage === 'person/review';
     const meta = workerStateForStatus(st, i === 0 && heartbeatOverdue);
 
-    const summary = snap?.isStalled
-      ? `静默超时 — 疑似等待人工工具审批或卡死 (${snap.silentSeconds}s)`
-      : snap?.summary && snap.lastStepMs > (report ? Date.parse(report.createdAt) : 0)
+    const summary = snap?.summary && (snap.isStalled || snap.lastStepMs > (report ? Date.parse(report.createdAt) : 0))
         ? snap.summary
         : (report?.conversationId === convId && report?.summary) ||
           snap?.summary || conv?.preview || ticket.goal || '等待子 Agent 汇报进展';
@@ -176,9 +181,11 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       key: `tkt_${ticket.id}`,
       badge: `AG / 0${workers.length + 1}`,
       title: ticket.title,
-      summary,
-      workerStatus: st,
-      stateLabel: meta.label,
+      summary: runtimeSummary(snap, summary),
+      workerStatus: ticket.dispatchState === 'waiting' ? 'idle' : st,
+      stateLabel: ticket.dispatchState === 'waiting' ? '写入排队中'
+        : ticket.dispatchState === 'sending' ? '派发中'
+        : ticket.accessMode === 'read' ? '只读 · ' + meta.label : meta.label,
       stateTone: meta.tone,
       toolName: snap?.toolName ?? null,
       lastActivityMs: snap?.lastStepMs ?? card.lastActivityMs,
@@ -199,9 +206,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       key: `conv_${conv.conversationId}`,
       badge: `AG / 0${workers.length + 1}`,
       title: conv.title || `对话 ${conv.conversationId.slice(0, 8)}`,
-      summary: snap?.isStalled
-        ? `静默超时 — 疑似等待人工工具审批或卡死 (${snap.silentSeconds}s)`
-        : snap?.summary || conv.preview || '对话正在执行中',
+      summary: runtimeSummary(snap, snap?.summary || conv.preview || '对话正在执行中'),
       workerStatus: st,
       stateLabel: meta.label,
       stateTone: meta.tone,
@@ -262,9 +267,7 @@ export function extractProjectWorkers(card: ProjectDeckCard): WorkerNodeItem[] {
       key: `snap_${snap.conversationId}`,
       badge: `AG / 0${workers.length + 1}`,
       title: recentConv?.title || `会话 ${snap.conversationId.slice(0, 8)}`,
-      summary: snap.isStalled
-        ? `静默超时 — 疑似等待人工工具审批或卡死 (${snap.silentSeconds}s)`
-        : snap.summary,
+      summary: runtimeSummary(snap, snap.summary),
       workerStatus: st,
       stateLabel: meta.label,
       stateTone: meta.tone,
@@ -337,6 +340,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
   located = false,
   locatedConversationId = null,
   controlBusy = false,
+  mediaPending = false,
   compact = false,
   branchColor,
   threadLinked = false,
@@ -632,7 +636,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               ? latestAudit.conversationId === worker.conversationId
               : workers.length === 1);
             // 流水线来自项目主工单，不能把它复制给旁支会话。
-            const showPipeline = !worker.isFinished && !card.deepAuditRunning &&
+            const showPipeline = !worker.isFinished && worker.workerStatus !== 'idle' && !card.deepAuditRunning &&
               (activeTicket ? worker.key === `tkt_${activeTicket.id}` : workers.length === 1) &&
               (!latestAudit || latestAudit.conversationId === worker.conversationId) &&
               (!card.latestReport || card.latestReport.conversationId === worker.conversationId);
@@ -832,17 +836,16 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                           >
                             回复原会话
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn-compact"
-                            data-testid="ack-turn-btn"
-                            disabled={replyBusy}
-                            onClick={() => onControl('ack', card, '看板已阅确认')}
-                          >
-                            已阅确认
-                          </button>
                         </div>
                       </>
+                    )}
+                    {!mediaPending && !card.pendingAttention && card.status === 'review' &&
+                      !card.tickets.some(t => isOpenStage(t.stage)) && (
+                      <button type="button" className="btn btn-compact" data-testid="ack-turn-btn"
+                        disabled={replyBusy || controlBusy}
+                        onClick={() => onControl('ack', card, '看板已阅确认')}>
+                        ✓ 确认并收纳
+                      </button>
                     )}
                   </div>
                 )}

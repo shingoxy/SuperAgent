@@ -105,6 +105,16 @@ function withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) =
   }
 }
 
+// 仅取活跃子会话的父 ID，避免子会话挤占主会话查询额度。已退出的子会话不提供运行证据。
+export function activeParentIds(dbPath: string): Set<string> {
+  return withReadOnlyDb(dbPath, new Set<string>(), db => {
+    const rows = db.prepare(`SELECT DISTINCT parent_conversation_id FROM conversation_summaries
+      WHERE parent_conversation_id <> '' AND killed = 0
+      AND (not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING')`).all();
+    return new Set(rows.map(row => String(row.parent_conversation_id)));
+  });
+}
+
 // 查询 conversation_summaries（支持按项目、活跃状态、时间窗与子 Agent 过滤）
 export function listConversationSummaries(
   dbPath: string,

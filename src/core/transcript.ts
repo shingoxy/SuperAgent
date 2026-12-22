@@ -309,6 +309,9 @@ export function extractLiveActionSnapshot(
   prevSnapshot: LiveActionSnapshot | null,
   opts: {
     readonly isConversationActive?: boolean;
+    readonly hostStatus?: string;
+    readonly hostStepCount?: number;
+    readonly hasActiveChild?: boolean;
     readonly nowMs?: number;
     readonly stallThresholdSec?: number;
   } = {},
@@ -334,8 +337,18 @@ export function extractLiveActionSnapshot(
   };
 
   let pendingCalls: TranscriptToolCall[] = [];
+  const background = new Set(prevSnapshot?.backgroundSteps);
 
   for (const step of newSteps) {
+    // 后台工具启动后主会话还会继续写步骤，完成通知按本会话的任务号逐个消除。
+    if (step.type === 'GENERIC' && step.status === 'RUNNING' &&
+        step.content?.includes(`Tool is running as a background task with task id: ${conversationId}/task-${step.stepIndex}`)) {
+      background.add(step.stepIndex);
+    } else if (step.type === 'SYSTEM_MESSAGE') {
+      for (const m of (step.content ?? '').matchAll(/Task id "([\w-]+)\/task-(\d+)" (?:finished|failed|cancelled|canceled)\b/gi)) {
+        if (m[1] === conversationId) background.delete(Number(m[2]));
+      }
+    }
     const lastStepMs = step.createdMs || snapshot.lastStepMs;
     const lastStepAt = step.createdAt || snapshot.lastStepAt;
 
@@ -410,14 +423,31 @@ export function extractLiveActionSnapshot(
 
   const silentSeconds =
     snapshot.lastStepMs > 0 ? Math.max(0, Math.floor((nowMs - snapshot.lastStepMs) / 1000)) : 0;
-  const isStalled = Boolean(
-    opts.isConversationActive && snapshot.lastStepMs > 0 && silentSeconds >= thresholdSec,
-  );
+  // 静默只用作异常去抖。运行中、无新输出和缺少证据均不能推断为卡死。
+  const active = opts.isConversationActive;
+  const quiet = snapshot.lastStepMs > 0 && silentSeconds >= thresholdSec;
+  const current = !opts.hostStepCount || snapshot.stepIndex >= opts.hostStepCount - 1;
+  const approval = /^(?:WAITING_FOR_APPROVAL|PENDING_APPROVAL|AWAITING_APPROVAL)$/.test(snapshot.status);
+  const pending = snapshot.status === 'PENDING' && Boolean(snapshot.toolName);
+  const failed = snapshot.status === 'ERROR' || snapshot.status === 'FAILED';
+  const child = opts.hasActiveChild;
+  const tool = snapshot.status === 'RUNNING' || background.size > 0;
+  const isStalled = Boolean(active && current && (approval || (quiet && !child && !tool && (pending || failed))));
+  let runtimeHint: string | undefined;
+  if (active) {
+    if (isStalled) runtimeHint = approval ? '等待工具审批' : failed ? '步骤报错后尚未恢复' : '工具仍在等待启动';
+    else if (child) runtimeHint = '子 Agent 执行中';
+    else if (tool) runtimeHint = '后台工具执行中';
+    else if (quiet) runtimeHint = opts.hostStatus === 'CASCADE_RUN_STATUS_RUNNING'
+      ? 'Agent 运行中，暂无新输出' : '等待后台回报，尚无新输出';
+  }
 
   return {
     ...snapshot,
     silentSeconds,
     isStalled,
+    runtimeHint,
+    backgroundSteps: active ? [...background].slice(-32) : [],
   };
 }
 

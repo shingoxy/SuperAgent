@@ -3,7 +3,8 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { MediaNotice, MediaReview } from '../../src/ui/components/MediaReview';
-import type { MediaRequest, MediaResponse } from '../../src/core/types.js';
+import { ResultCenter } from '../../src/ui/components/ResultCenter';
+import type { MediaRequest, MediaResponse, ResultRequest, TextResult } from '../../src/core/types.js';
 
 it('orders project covers across sessions, keeps chat text-only and waits for explicit preview to read originals', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -102,6 +103,63 @@ it('orders project covers across sessions, keeps chat text-only and waits for ex
     }
     el.remove();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('opens a report image, retries a stale read and switches to a video without autoplay', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  const root = createRoot(el);
+  const item: TextResult = {
+    id: 'report', projectId: 'p', projectName: 'Demo', conversationId: 'c', ticketId: null,
+    step: 1, title: '对比', excerpt: '对比', chars: 2, finishedAt: new Date().toISOString(),
+    readAt: null, needsAction: false, attachments: ['test.jpg', 'clip.mp4'],
+  };
+  let stale = true;
+  const call = vi.fn(async (req: ResultRequest) => {
+    if (req.action === 'list') return { items: [item] };
+    if (req.action === 'read') return { body: '对比' };
+    if (req.action !== 'attachment') throw new Error('意外调用');
+    if (req.offset == null) return { attachment: {
+      mime: req.index === 0 ? 'image/jpeg' : 'video/mp4', bytes: 1, fingerprint: 'fp',
+    } };
+    if (stale) { stale = false; throw new Error('媒体已变化'); }
+    return { data: 'AQ==' };
+  });
+  const proto = HTMLDialogElement.prototype;
+  const descriptors = Object.getOwnPropertyDescriptors(proto);
+  const revoke = vi.fn();
+  vi.stubGlobal('URL', { createObjectURL: ()=>'blob:preview', revokeObjectURL: revoke });
+  const click = async (label: string) => {
+    await act(async () => { [...el.querySelectorAll('button')].find(b => b.textContent?.includes(label))!.click(); });
+  };
+  try {
+    Object.assign(proto, { showModal() {}, close() {} });
+    await act(async () => {
+      root.render(<ResultCenter initial={item} call={call} thumbnails={false} toggleThumbnails={vi.fn()}
+        openFile={vi.fn()} preferred="flash" models={[]} refresh={vi.fn()} close={vi.fn()}
+        media={vi.fn()} save={vi.fn()} />);
+    });
+    expect(el.textContent).toContain('1 张图片 · 1 个视频');
+    expect(call.mock.calls.some(([req]) => req.action === 'attachment')).toBe(false);
+    await click('test.jpg');
+    expect(el.textContent).toContain('媒体已变化');
+    await click('重新加载');
+    expect(el.querySelector('.attachment-viewer img')?.getAttribute('src')).toBe('blob:preview');
+    await click('下一项');
+    expect(el.querySelector('video')?.autoplay).toBe(false);
+    expect(el.querySelector('video')?.controls).toBe(true);
+    await click('返回报告');
+    expect(revoke).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of ['showModal','close'] as const) {
+      if (descriptors[key]) Object.defineProperty(proto, key, descriptors[key]);
+      else Reflect.deleteProperty(proto, key);
+    }
+    el.remove();
     vi.unstubAllGlobals();
   }
 });

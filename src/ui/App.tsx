@@ -42,7 +42,7 @@ import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { SuperAgentChatPane } from './components/SuperAgentChatPane';
 import { MediaNotice, MediaReview } from './components/MediaReview';
-import { ResultCenter, ResultNotice } from './components/ResultCenter';
+import { AttachmentNotice, ResultCenter, ResultNotice } from './components/ResultCenter';
 import type { ResultRequest, TextResult } from '../core/types.js';
 import type { MediaRequest } from '../core/types.js';
 import {
@@ -54,7 +54,7 @@ import {
 import { TreeConnectors, type TreeEdge } from './components/TreeConnectors';
 import { formatLocalClockTime } from './time';
 
-export type FilterKey = 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
+export type FilterKey = 'overview' | 'all' | 'needs_action' | 'blocked' | 'audit' | 'working';
 
 export interface AppProps {
   readonly bridgeFactory?: (callbacks: BridgeCallbacks) => DeckBridge;
@@ -144,7 +144,7 @@ export const App: React.FC<AppProps> = ({
   }, [snapshot]);
   const [surface, setSurface] = useState<DeckSurface>(initialState?.viewHint ?? initialSurface);
   const [capabilities, setCapabilities] = useState<HostCapabilitiesSummary>(initialCapabilities);
-  const [filter, setFilter] = useState<FilterKey>('needs_action');
+  const [filter, setFilter] = useState<FilterKey>('overview');
   const [auxTab, setAuxTab] = useState<'workers' | 'auditor'>('workers');
   const [showIdle, setShowIdle] = useState(false);
   const [idleSearch, setIdleSearch] = useState('');
@@ -201,7 +201,7 @@ export const App: React.FC<AppProps> = ({
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const [mediaProject, setMediaProject] = useState<string | null>(null);
-  const [resultView, setResultView] = useState<{ item: TextResult | null } | null>(null);
+  const [resultView, setResultView] = useState<{ item: TextResult | null; index?: number } | null>(null);
   const inbox = liveState?.textInbox;
   const resultCall = useCallback((input: ResultRequest) => {
     const bridge = bridgeRef.current;
@@ -312,6 +312,7 @@ export const App: React.FC<AppProps> = ({
         }
         const initFilter = sc.initialFilter;
         if (
+          initFilter === 'overview' ||
           initFilter === 'all' ||
           initFilter === 'attention' ||
           initFilter === 'blocked' ||
@@ -509,6 +510,8 @@ export const App: React.FC<AppProps> = ({
           action,
           ticketId,
           conversationId: convId,
+          ...(action === 'ack' && card?.turnDigest?.conversationId === convId && card?.turnDigest
+            ? { expectedFinishedAt: card.turnDigest.finishedAt, projectId: card.project.id } : {}),
           attentionId,
           note,
         });
@@ -947,6 +950,7 @@ export const App: React.FC<AppProps> = ({
     const all = liveState?.projects ?? [];
     const active: ProjectDeckCard[] = [];
     const idle: ProjectDeckCard[] = [];
+    const running: ProjectDeckCard[] = [];
     let actionCount = 0;
 
     for (const card of all) {
@@ -955,8 +959,9 @@ export const App: React.FC<AppProps> = ({
       const needsAction = card.attentionAssessment.highlighted || needsMedia ||
         liveState?.textInbox?.latest.some(m => m.projectId === card.project.id && m.needsAction && !m.readAt);
       if (needsAction) actionCount++;
-      if (filter === 'needs_action') {
+      if (filter === 'overview' || filter === 'needs_action') {
         if (needsAction) active.push(card);
+        else if (filter === 'overview' && card.status === 'working') running.push(card);
       } else if (filter === 'blocked') {
         if (card.status === 'blocked' || card.status === 'stalled' || card.heartbeatOverdue) {
           active.push(card);
@@ -977,7 +982,7 @@ export const App: React.FC<AppProps> = ({
       ? idle.filter((c) => c.project.name.toLowerCase().includes(q))
       : idle;
 
-    return { activeCards: active, idleCards: idle, filteredIdleCards: filteredIdle, actionCount };
+    return { activeCards: active.concat(running), idleCards: idle, filteredIdleCards: filteredIdle, actionCount };
   }, [liveState, filter, idleSearch]);
 
   const handleToggleThreadFilter = useCallback((projectId: string) => {
@@ -1716,13 +1721,14 @@ export const App: React.FC<AppProps> = ({
     const filterItems = kpis
       ? (
           [
+            ['overview', '概览', 0],
             ['all', `全部 (${kpis.totalProjects})`, kpis.totalProjects],
             ['needs_action', `需处理 (${actionCount})`, actionCount],
-            ['blocked', `卡死/逾期 (${blockedCount})`, blockedCount],
+            ['blocked', `受阻/逾期 (${blockedCount})`, blockedCount],
             ['audit', `待审核 (${kpis.auditPending})`, kpis.auditPending],
             ['working', `执行中 (${kpis.working})`, kpis.working],
           ] as ReadonlyArray<readonly [FilterKey, string, number]>
-        ).filter(([id, , count]) => !isGlobal || id === 'all' || count > 0 || filter === id)
+        ).filter(([id, , count]) => !isGlobal || id === 'overview' || id === 'all' || count > 0 || filter === id)
       : [];
 
     return (
@@ -1943,9 +1949,9 @@ export const App: React.FC<AppProps> = ({
         data-testid="empty-active-state"
         style={{ textAlign: 'center', padding: '18px 14px', width: '100%' }}
       >
-        <div>{filter === 'needs_action' ? '当前没有需要你处理的事项' : '当前筛选下暂无活跃或需处理项目'}</div>
+        <div>{filter === 'needs_action' ? '当前没有需要你处理的事项' : filter === 'overview' ? '当前没有需处理或执行中的项目' : '当前筛选下暂无项目'}</div>
         <div className="card-meta">
-          {filter === 'needs_action'
+          {filter === 'needs_action' || filter === 'overview'
             ? '选择「全部」查看完整工作台。'
             : idleCards.length > 0
             ? `下方折叠索引收纳了 ${idleCards.length} 个空闲项目，可随时展开查看。`
@@ -1964,9 +1970,13 @@ export const App: React.FC<AppProps> = ({
             mediaNotice={<>
               <ResultNotice item={inbox?.latest.find(item=>item.projectId===card.project.id)}
                 open={()=>setResultView({item:inbox?.latest.find(item=>item.projectId===card.project.id) ?? null})}/>
+              <AttachmentNotice item={inbox?.illustrated?.find(item=>item.projectId===card.project.id)}
+                call={resultCall} show={projectThumbnails && !isHidden}
+                open={(item,index)=>setResultView({item,index})}/>
               <MediaNotice pending={pendingMedia.filter((p) => p.projectId === card.project.id)}
               thumbnailCall={projectThumbnails && !isHidden ? mediaCall : undefined}
               open={(id) => { setMediaSelection(id); setMediaProject(card.project.id); }} /></>}
+            mediaPending={pendingMedia.some(p => p.projectId === card.project.id)}
             surface={surface}
             capabilities={capabilities}
             selected={selectedCardKey === card.project.id}
@@ -2053,6 +2063,7 @@ export const App: React.FC<AppProps> = ({
       {surface === 'global' && <Atmosphere />}
       {renderHeader()}
       {resultView && <ResultCenter initial={resultView.item} call={resultCall}
+        thumbnails={projectThumbnails && !isHidden} toggleThumbnails={setProjectThumbnails} initialAttachment={resultView.index}
         openFile={async path=>bridgeRef.current?.openWorkspaceFolder(path) ?? false}
         preferred={liveState?.settings?.summaryModel || 'flash'} models={liveState?.availableModels ?? []}
         refresh={refreshLiveState} close={()=>setResultView(null)}

@@ -31,6 +31,7 @@ import type {
 export type DeckSurface = 'global' | 'aux_pane' | 'inline';
 
 export interface UiDispatchTicketInput {
+  readonly accessMode?: 'read' | 'write';
   readonly projectId?: string;
   readonly title?: string;
   readonly prompt?: string;
@@ -47,7 +48,7 @@ export interface UiDispatchTicketInput {
 }
 
 export interface UiDispatchTicketResult {
-  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound';
+  readonly mode: 'direct_rpc' | 'shell_fallback' | 'bound' | 'queued';
   readonly ticket: TicketRecord;
   readonly conversationId: string | null;
   readonly project: ProjectInfo;
@@ -191,6 +192,7 @@ export interface DeckBridge {
   }): Promise<ConversationThreadPayload>;
   controlTicket(params: {
     readonly action: TicketControlAction;
+    readonly expectedFinishedAt?: string;
     readonly ticketId?: string;
     readonly projectId?: string;
     readonly conversationId?: string;

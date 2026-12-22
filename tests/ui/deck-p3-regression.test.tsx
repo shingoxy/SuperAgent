@@ -616,7 +616,7 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('概览');
     await act(async () => {
       [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
         .find(b => b.textContent?.includes('全部'))!.click();
@@ -670,7 +670,7 @@ describe('P3-5 complex 24-project / 200+ session regression suite', () => {
         />,
       );
     });
-    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('概览');
     await act(async () => {
       [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
         .find(b => b.textContent?.includes('全部'))!.click();

@@ -6,6 +6,17 @@ import { getConversationSummary, listConversationSummaries } from './antigravity
 import { getTranscriptPath } from './paths.js';
 import { extractTurnDigestFromReply, parseTranscriptLine, stripThreadPromptWrappers } from './transcript.js';
 import type { ResolvedLsEndpoint } from './ls-discovery.js';
+import { reportAttachments } from './media-links.js';
+import type { ConversationSummary } from './types.js';
+
+// 宿主步数从 1 计数，轨迹下标从 0 开始。只关联当前最后一步，不能用阅读时间推断轮次。
+export function currentReport(store: LedgerStore, projectId: string, conv: ConversationSummary) {
+  if (conv.notFullyIdle || conv.status === 'CASCADE_RUN_STATUS_RUNNING' || conv.stepCount < 2 ||
+      conv.lastUserInputStepIndex >= conv.stepCount - 1) return;
+  return store.raw.prepare(`SELECT id,read_at,needs_action FROM text_results
+    WHERE project_id=? AND conversation_id=? AND step=? AND ticket_id IS NULL`)
+    .get(projectId, conv.conversationId, conv.stepCount - 1);
+}
 
 const DAY = 86_400_000;
 const columns = 'id,project_id projectId,project_name projectName,conversation_id conversationId,ticket_id ticketId,step,title,excerpt,length(body) chars,finished_at finishedAt,read_at readAt,needs_action needsAction';
@@ -68,7 +79,10 @@ function replies(file: string, since: number, start = 0) {
 }
 
 function headers(rows: Record<string, unknown>[]): TextResult[] {
-  return rows.map(r => ({ ...r, needsAction: Boolean(r.needsAction) })) as TextResult[];
+  return rows.map(({ body, ...row }) => ({
+    ...row, needsAction: Boolean(row.needsAction),
+    ...(typeof body === 'string' ? { attachments: reportAttachments(body).map(img => img.name) } : {}),
+  })) as TextResult[];
 }
 
 export function textInbox(store: LedgerStore): DeckLiveState['textInbox'] {
@@ -76,7 +90,12 @@ export function textInbox(store: LedgerStore): DeckLiveState['textInbox'] {
   const unread = Number(db.prepare('SELECT count(*) n FROM text_results WHERE read_at IS NULL').get()?.n);
   const latest = unread ? headers(db.prepare('SELECT ' + columns +
     ' FROM text_results WHERE rowid IN (SELECT rid FROM (SELECT rowid rid, row_number() OVER (PARTITION BY project_id ORDER BY finished_at DESC, rowid DESC) rn FROM text_results WHERE read_at IS NULL) WHERE rn=1)' + byNewest).all()) : [];
-  return { unread, latest };
+  // 项目卡保留最近一轮的媒体入口，即使用户已经读过该报告。列表仍可回看更早轮次。
+  const illustrated = headers(db.prepare('SELECT ' + columns + ',body FROM text_results WHERE rowid IN ' +
+    '(SELECT rid FROM (SELECT rowid rid, row_number() OVER (PARTITION BY project_id ORDER BY finished_at DESC, rowid DESC) rn ' +
+    'FROM text_results WHERE finished_at>=?) WHERE rn=1)' + byNewest).all(new Date(Date.now() - DAY).toISOString()))
+    .filter(r => r.attachments?.length);
+  return { unread, latest, illustrated };
 }
 
 // Stop、主动上报与普通会话完成均以实际最终答复为准。同一会话的不同轮次互不覆盖。
@@ -128,7 +147,7 @@ export function listTextResults(store: LedgerStore, args: ResultRequest): Result
   const where = ['1=1'];
   if (args.unread) where.push('read_at IS NULL');
   if (args.projectId) where.push('project_id=?');
-  const rows = store.raw.prepare('SELECT ' + columns + ' FROM text_results WHERE ' + where.join(' AND ') +
+  const rows = store.raw.prepare('SELECT ' + columns + ',body FROM text_results WHERE ' + where.join(' AND ') +
     byNewest + ' LIMIT 41 OFFSET ?').all(...(args.projectId ? [args.projectId] : []), args.offset ?? 0);
   return { items: headers(rows.slice(0, 40)), more: rows.length > 40 };
 }

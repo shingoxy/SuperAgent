@@ -734,7 +734,7 @@ describe('SuperAgent Deck UI', () => {
   );
 
   async function showFullWorkspace() {
-    expect(container!.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理');
+    expect(container!.querySelector('.filter-pill.is-active')?.textContent).toContain('概览');
     const all = [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
       .find(b => b.textContent?.includes('全部'));
     await act(async () => { all!.click(); });
@@ -761,8 +761,8 @@ describe('SuperAgent Deck UI', () => {
         <App bridgeFactory={() => globalMock.bridge} initialState={state} pollIntervalMs={0} />,
       );
     });
-    expect(container.querySelector('.fx-working')).toBeNull();
-    expect(container.querySelector('[data-testid="empty-active-state"]')?.textContent).toContain('当前没有需要你处理的事项');
+    expect(container.querySelector('.fx-working')).not.toBeNull();
+    expect(container.querySelector('[data-testid="empty-active-state"]')).toBeNull();
     await showFullWorkspace();
 
     expect(container.textContent).not.toContain('发给 SuperAgent 二审');
@@ -879,7 +879,8 @@ describe('SuperAgent Deck UI', () => {
     expect(container.querySelector('.fx-stalled')).not.toBeNull();
     expect(container.querySelector('.fx-review')).not.toBeNull();
     expect(container.querySelector('.fx-working')).not.toBeNull();
-    expect(container.textContent).toContain('静默超时 — 疑似等待人工工具审批或卡死');
+    expect(container.textContent).toContain('执行待查');
+    expect(container.textContent).not.toContain('静默卡死');
 
     // 汇报树骨架（Hub 置顶 / 无冗余负责人卡片 / SVG 连线 / Worker 子卡与 4 段进度条 / 底部最新上报）
     expect(container.querySelector('[data-testid="owner-node"]')).toBeNull();
@@ -1004,7 +1005,7 @@ describe('SuperAgent Deck UI', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   });
 
-  it('shows only decisions, overdue work, pending media and actionable results by default', async () => {
+  it('shows actionable projects first and running projects once in the default overview', async () => {
     const cards = [
       makeCard('busy', 'Busy', 'working'), makeCard('ordinary', 'Ordinary', 'idle'),
       makeCard('reply', 'Reply', 'idle'), makeCard('media', 'Media', 'idle'),
@@ -1028,8 +1029,20 @@ describe('SuperAgent Deck UI', () => {
     });
     const visible = () => [...container!.querySelectorAll('[data-testid="parallel-dept-grid"] .branch-project')]
       .map(el => el.getAttribute('data-project-id')).sort();
+    expect(visible()).toEqual(['busy', 'decision', 'late', 'media', 'reply']);
+    expect([...container.querySelectorAll('[data-testid="parallel-dept-grid"] .branch-project')]
+      .at(-1)?.getAttribute('data-project-id')).toBe('busy');
+    const select = async (label: string) => {
+      const button = [...container!.querySelectorAll<HTMLButtonElement>('.filter-pill')]
+        .find(b => b.textContent?.includes(label));
+      await act(async () => { button!.click(); });
+    };
+    await select('需处理 (4)');
     expect(visible()).toEqual(['decision', 'late', 'media', 'reply']);
-    expect(container.querySelector('.filter-pill.is-active')?.textContent).toContain('需处理 (4)');
+    await select('执行中');
+    expect(visible()).toEqual(['busy', 'late']);
+    await select('概览');
+    expect(visible()).toEqual(['busy', 'decision', 'late', 'media', 'reply']);
     await showFullWorkspace();
     expect(visible()).toEqual(['busy', 'decision', 'late', 'media', 'ordinary', 'reply']);
   });
@@ -1091,6 +1104,10 @@ describe('SuperAgent Deck UI', () => {
       surfaceHint: 'global',
       state,
       dispatchTicketImpl: async (params) => {
+        if (params.title === '排队验证') return {
+          mode:'queued', conversationId:null, project:workingCard.project,
+          ticket:{...workingCard.activeTicket!,stage:'working/queued',title:'排队验证',dispatchState:'waiting'},
+        };
         if (params.bindTicketId) {
           if (failNextBindDelivery) {
             return {
@@ -1364,6 +1381,19 @@ describe('SuperAgent Deck UI', () => {
     const warnBanner = container.querySelector('[data-testid="composer-feedback"]');
     expect(warnBanner?.classList.contains('is-warn')).toBe(true);
     expect(warnBanner?.textContent).toContain('但消息推送未送达');
+    await act(async () => {
+      [...container!.querySelectorAll('button')].find(b=>b.textContent==='高级选项')!.click();
+    });
+    const readOnly = [...container.querySelectorAll('label')].find(l=>l.textContent?.includes('只读并行'))!.querySelector('input')!;
+    expect(readOnly.checked).toBe(false);
+    await act(async () => { readOnly.click(); setNativeValue(promptInput,'只读检查'); });
+    await act(async () => { submitBtn.click(); });
+    expect(mock.dispatchTicket).toHaveBeenLastCalledWith(expect.objectContaining({accessMode:'read'}));
+    expect(readOnly.checked).toBe(false);
+    await act(async () => { setNativeValue(promptInput,'排队验证'); });
+    await act(async () => { submitBtn.click(); });
+    expect(container.querySelector('[data-testid="composer-feedback"]')?.textContent).toContain('前一张写入工单结束后自动派发');
+    expect(container.querySelector('[data-testid="composer-bind-input"]')).toBeNull();
   });
 
   it('displays Hub memory counters, triggers sync, and allows saving/archiving memories in DetailDrawer', async () => {
@@ -1391,7 +1421,7 @@ describe('SuperAgent Deck UI', () => {
     expect(statsEl?.getAttribute('title')).toContain('会话 3');
     const pillTexts = [...container.querySelectorAll('.filter-pill')].map((el) => el.textContent ?? '');
     expect(pillTexts.some((text) => text.includes('执行中'))).toBe(true);
-    expect(pillTexts.some((text) => text.includes('卡死/逾期'))).toBe(false);
+    expect(pillTexts.some((text) => text.includes('受阻/逾期'))).toBe(false);
 
     const syncBtn = container.querySelector('[data-testid="sync-memory-btn"]') as HTMLButtonElement;
     expect(syncBtn).not.toBeNull();
@@ -1682,6 +1712,13 @@ describe('SuperAgent Deck UI', () => {
     );
     expect(container.querySelector('[data-testid="quick-reply-input"]')).toBeNull();
 
+    const collectBtn = container.querySelector('[data-testid="turn-digest-box"] [data-testid="ack-turn-btn"]') as HTMLButtonElement;
+    expect(collectBtn?.textContent).toContain('确认并收纳');
+    await act(async () => { collectBtn.click(); });
+    expect(mock.controlTicket).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'ack', conversationId: 'conv-plan-ui', expectedFinishedAt: finishedCard.turnDigest!.finishedAt,
+    }));
+    mock.controlTicket.mockClear();
     const ackBtn = container.querySelector(
       '[data-testid="left-decision-queue"] [data-testid="ack-turn-btn"]',
     ) as HTMLButtonElement;

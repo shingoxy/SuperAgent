@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import { pendingMedia } from '../core/media.js';
+import { currentReport } from '../core/text-results.js';
 import {
+  activeParentIds,
   getConversationSummary,
   listConversationSummaries,
 } from '../core/antigravity-read.js';
@@ -57,6 +59,17 @@ import type {
   TicketRecord,
   TurnDigest,
 } from '../core/types.js';
+
+// 仅派生普通报告的展示状态，保留工单、独立审核、媒体审核各自的确认流程。
+function readTurn(store: LedgerStore, projectId: string, conv: ConversationSummary, audit: AuditRecord | null) {
+  if (!audit || audit.conversationId !== conv.conversationId || audit.ticketId ||
+      audit.evidence.lastStepIndex !== conv.stepCount - 1 ||
+      (audit.verdict !== 'pass_offline' && audit.verdict !== 'info_only') ||
+      audit.deepStatus === 'queued' || audit.deepStatus === 'running') return false;
+  const report = currentReport(store, projectId, conv);
+  return Boolean(report?.read_at && !report.needs_action &&
+    !store.raw.prepare("SELECT 1 FROM media_reviews WHERE conversation_id=? AND state='pending' LIMIT 1").get(conv.conversationId));
+}
 
 export interface LiveStateOptions {
   readonly viewHint?: 'global' | 'aux_pane' | 'inline';
@@ -318,7 +331,8 @@ function syncConversationSnapshot(
   store: LedgerStore,
   paths: ResolvedPaths,
   conversationId: string,
-  isConversationActive: boolean,
+  active: ConversationSummary | undefined,
+  hasActiveChild: boolean,
   nowMs: number,
   stallThresholdSec: number,
 ): LiveActionSnapshot | null {
@@ -326,27 +340,30 @@ function syncConversationSnapshot(
   const prevCursor = store.getTranscriptCursor(conversationId);
   const inc = readTranscriptIncremental(txPath, prevCursor, conversationId);
 
-  if (!inc.fileExists) {
-    return prevCursor?.snapshot ?? null;
-  }
+  if (!inc.fileExists && !active && !prevCursor?.snapshot) return null;
 
   const snapshot = extractLiveActionSnapshot(
     conversationId,
     inc.newSteps,
-    inc.reset ? null : inc.nextCursor.snapshot,
+    !inc.fileExists ? prevCursor?.snapshot ?? null : inc.reset ? null : inc.nextCursor.snapshot,
     {
-      isConversationActive,
+      isConversationActive: Boolean(active),
+      hostStatus: active?.status,
+      hostStepCount: active?.stepCount,
+      hasActiveChild,
       nowMs,
       stallThresholdSec,
     },
   );
 
+  if (!inc.fileExists) return { ...snapshot, isStalled: false, runtimeHint: active ? '轨迹暂不可用' : undefined };
   const shouldPersist =
     !prevCursor ||
     inc.reset ||
     inc.newSteps.length > 0 ||
     inc.nextCursor.byteOffset !== prevCursor.byteOffset ||
-    prevCursor.snapshot?.isStalled !== snapshot.isStalled;
+    prevCursor.snapshot?.isStalled !== snapshot.isStalled ||
+    prevCursor.snapshot?.runtimeHint !== snapshot.runtimeHint;
 
   if (shouldPersist) {
     store.upsertTranscriptCursor({
@@ -386,6 +403,8 @@ export function buildLiveState(
     includeSubagents: false,
     limit: 100,
   });
+  const activeParents = activeConvs.length ? activeParentIds(paths.summariesDbPath) : new Set<string>();
+  const activeById = new Map(activeConvs.map(c => [c.conversationId, c]));
   const recentConvs = listConversationSummaries(paths.summariesDbPath, {
     includeSubagents: false,
     limit: 100,
@@ -423,7 +442,8 @@ export function buildLiveState(
   }
 
   for (const [convId, isActive] of convsToScan.entries()) {
-    const snap = syncConversationSnapshot(store, paths, convId, isActive, nowMs, stallThresholdSec);
+    const snap = syncConversationSnapshot(store, paths, convId, isActive ? activeById.get(convId) : undefined,
+      activeParents.has(convId), nowMs, stallThresholdSec);
     if (snap) {
       targetSnapshots.set(convId, snap);
     }
@@ -680,7 +700,9 @@ export function buildLiveState(
               c.stepCount >= 2 &&
               nowMs - c.lastModifiedMs <= RECENT_TAIL_WINDOW_MS &&
               c.lastModifiedMs >
-                (Number(store.getMetaValue(`ack_conv:${c.conversationId}`) ?? 0) || 0),
+                (Number(store.getMetaValue(`ack_conv:${c.conversationId}`) ?? 0) || 0) &&
+              (openTicket || pendingAttention || !readTurn(store, project.id, c,
+                store.listAuditsByConversation(c.conversationId, 1)[0] ?? null)),
           ) ?? null)
         : null;
     const targetDigestConv = finishedCandidate ?? primaryConversation;
@@ -773,7 +795,9 @@ export function buildLiveState(
             commandsCount: auditFreshForTurn ? latestAudit!.evidence.commands.length : 0,
             recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: targetDigestConv.lastModifiedTime,
-            acknowledged: ackMs >= targetDigestConv.lastModifiedMs,
+            acknowledged: ackMs >= targetDigestConv.lastModifiedMs ||
+              (!openTicket && !pendingAttention && !parsed.needsUserAction &&
+                readTurn(store, project.id, targetDigestConv, latestAudit)),
           };
         }
       }
@@ -834,7 +858,7 @@ export function buildLiveState(
       pendingAttention,
       summaryPacket,
       latestAudit,
-      liveSnapshot: primarySnapshot,
+      liveSnapshot: snapshots.find(s => s.isStalled) ?? primarySnapshot,
       heartbeatOverdue,
       secondsSinceWorkerReport,
       turnDigest,
@@ -1013,13 +1037,14 @@ export function buildTicketDetail(
   const liveSnapshots: LiveActionSnapshot[] = [];
   if (primaryConvId) {
     const isActive = Boolean(
-      convSummary && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING'),
+      convSummary && !convSummary.killed && (convSummary.notFullyIdle || convSummary.status === 'CASCADE_RUN_STATUS_RUNNING'),
     );
     const snap = syncConversationSnapshot(
       store,
       paths,
       primaryConvId,
-      isActive,
+      isActive && convSummary ? convSummary : undefined,
+      isActive && activeParentIds(paths.summariesDbPath).has(primaryConvId),
       nowMs,
       stallThresholdSec,
     );
@@ -1088,7 +1113,8 @@ export function buildTicketDetail(
             commandsCount: evidence.commands.length,
             recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: convSummary?.lastModifiedTime ?? new Date(nowMs).toISOString(),
-            acknowledged: Boolean(convSummary && ackMs >= convSummary.lastModifiedMs),
+            acknowledged: Boolean(convSummary && (ackMs >= convSummary.lastModifiedMs ||
+              (!ticket && !parsed.needsUserAction && readTurn(store, finalProjectId ?? '', convSummary, audits[0] ?? null)))),
           };
         })()
       : null;

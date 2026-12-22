@@ -6,6 +6,7 @@ import type { LedgerStore } from './db.js';
 import { resolveLanguageServerEndpoint, type ResolvedLsEndpoint } from './ls-discovery.js';
 import { extractTopicsFromText, matchProjectForPathOrText } from './memory-sync.js';
 import { createOutsideProject, loadProjects } from './projects.js';
+import { isOpenStage } from './ticket-stage.js';
 import { loadDeckSettings } from './settings.js';
 import type {
   BridgeDeliveryRecord,
@@ -342,7 +343,10 @@ async function deliverClaimed(
     if (delivery.direction !== 'to_worker') return true;
     const asg = ctx.store.getAssignmentByConversation(delivery.targetConversationId);
     if (!asg) return delivery.sourceTicketId === null;
-    return asg.ticketId === delivery.sourceTicketId && ctx.store.getTicket(asg.ticketId)?.projectId === asg.projectId;
+    const ticket = ctx.store.getTicket(asg.ticketId);
+    if (!ticket || ticket.projectId !== asg.projectId || asg.ticketId !== delivery.sourceTicketId) return false;
+    // 迟到的自动整改不能在写入权已转交后再次唤醒原 Worker。
+    return delivery.triggerType !== 'audit_revise' || (ticket.accessMode !== 'read' && isOpenStage(ticket.stage));
   };
   const skipRebound = (): ImmediateBridgeDeliveryOutcome => {
     const skipped = ctx.store.updateBridgeDeliveryStatus(delivery.id, {
@@ -517,6 +521,7 @@ function buildCoalescedCommanderText(batch: readonly BridgeDeliveryRecord[]): st
 // 冲刷 Outbox 中所有到期的待投递消息（先处理拍板回传 Worker，再按六重护栏处理唤醒主控）
 export async function flushPendingBridgeDeliveries(
   ctx: {
+    readonly live?: DeckLiveState;
     readonly store: LedgerStore;
     readonly paths: ResolvedPaths;
     readonly settings?: DeckUserSettings;
@@ -599,6 +604,14 @@ export async function flushPendingBridgeDeliveries(
         const release = claimDelivery(ctx.store, item);
         if (!release) continue;
         releases.push(release);
+        // 主控忙时告警可能延后，已恢复或已进入下一步的会话不再补发旧告警。
+        if (item.triggerType === 'worker_stalled' && ctx.live && !ctx.live.projects.some(card =>
+          card.status === 'stalled' && card.liveSnapshots.some(s => s.isStalled &&
+            s.conversationId === item.sourceConversationId && item.dedupeKey === `stalled:${s.conversationId}:${s.stepIndex}`))) {
+          ctx.store.updateBridgeDeliveryStatus(item.id, { status: 'skipped', lastError: 'stale_execution_alert' });
+          skippedCount++;
+          continue;
+        }
         if (busyExpired(item, nowMs)) {
           ctx.store.updateBridgeDeliveryStatus(item.id, {
             status: 'failed', nextRetryAt: null, lastError: '目标持续忙碌超过 24 小时，请确认后手动重试',
@@ -853,7 +866,7 @@ function enqueueHighPriorityEvents(
     }
   }
 
-  // 2) 静默卡死、高危二审、可选完工与逾期提醒
+  // 2) 执行异常、高危二审、可选完工与逾期提醒
   for (const card of live.projects) {
     if (card.project.isSystem || card.project.isOutsideProject) continue;
 
@@ -865,10 +878,10 @@ function enqueueHighPriorityEvents(
         !isAuditorConversation(store, snap.conversationId)
       ) {
         const text = [
-          `[SuperAgent Deck 静默卡死告警 · ${card.project.name}]`,
+          `[SuperAgent Deck 执行待查 · ${card.project.name}]`,
           `- 对话：${snap.conversationId}${card.activeTicket ? ` · 工单 ${card.activeTicket.id}` : ''}`,
-          `- 已静默 ${snap.silentSeconds}s，末条动作：${snap.summary}`,
-          `疑似卡在工具审批弹窗或后台阻塞，请检查或通知用户介入处理。`,
+          `- ${snap.runtimeHint || '执行待查'}，末条动作：${snap.summary}（${snap.silentSeconds}s 前）`,
+          '请核对当前会话的工具状态，再决定是否需要人工介入。',
         ].join('\n');
         const res = store.enqueueBridgeDelivery({
           dedupeKey: `stalled:${snap.conversationId}:${snap.stepIndex}`,
@@ -878,7 +891,7 @@ function enqueueHighPriorityEvents(
           sourceConversationId: snap.conversationId,
           triggerType: 'worker_stalled',
           payloadText: text,
-          payloadPreview: `${card.project.name} 静默 ${snap.silentSeconds}s (${snap.summary})`,
+          payloadPreview: `${card.project.name} ${snap.runtimeHint || '执行待查'} (${snap.summary})`,
         });
         if (res.inserted) enqueued += 1;
       }
@@ -1054,6 +1067,7 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
   heartbeat.unref();
   try {
     const flush = await flushPendingBridgeDeliveries({
+      live,
       store: ctx.store,
       paths: ctx.paths,
       settings,
