@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { reportAttachment, reportProject } from '../../src/core/media.js';
+import { reportAttachment, prepareMedia, captureReportMedia } from '../../src/core/media.js';
 import { reportAttachments } from '../../src/core/media-links.js';
 import { buildLiveState } from '../../src/mcp/live-state.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -53,7 +53,13 @@ it('收纳只匹配本轮已读的普通成果，保留决策和新一轮',()=>{
   store.raw.exec('UPDATE text_results SET needs_action=1 WHERE step=3');
   expect(card().status).toBe('review');
   store.raw.exec('UPDATE text_results SET needs_action=0');
+  fs.appendFileSync(file,JSON.stringify({step_index:4,type:'SYSTEM_MESSAGE',status:'DONE',content:'工具结束'})+'\n');
+  db.exec('UPDATE conversation_summaries SET step_count=5');
+  collectTextResults(store,paths,live);
+  expect(card()).toMatchObject({status:'idle',turnDigest:{acknowledged:true}});
+  fs.appendFileSync(file,line(5,'新的回复'));
   db.exec('UPDATE conversation_summaries SET step_count=6');
+  collectTextResults(store,paths,live);
   expect(card().status).toBe('review');
 });
 
@@ -100,46 +106,82 @@ it('keeps six linked images on a read report without creating a media approval',
   }).join('\n');
   expect(reportAttachments(body+'\n'+body).map(x=>x.name)).toEqual(files);
   fs.writeFileSync(add('worker'),line(0,'对比')+line(1,body));
-  collectTextResults(store,paths,live);
+  collectTextResults(store,paths,{...live,projects:[{...live.projects[0]!,project}]});
+  const item=listTextResults(store,{action:'list'}).items![0]!;
+  const original={files:store.getMetaValue('report_files:'+item.id),finishedAt:item.finishedAt};
+  expect(original.files).toBeTruthy();
+  await expect(reportAttachment(body,0,'attachment',undefined,undefined,original)).resolves.toHaveProperty('attachment');
   store.raw.prepare('UPDATE text_results SET read_at=?').run(new Date().toISOString());
   expect(textInbox(store)).toMatchObject({unread:0,illustrated:[{attachments:files}]});
   expect(listTextResults(store,{action:'list'}).items?.[0]?.attachments).toEqual(files);
   expect(store.raw.prepare('SELECT count(*) n FROM media_reviews').get()?.n).toBe(0);
-  const {attachment:meta}=await reportAttachment(project,body,0,'attachment');
-  expect((await reportAttachment(project,body,0,'attachment',0,meta!.fingerprint)).data).toEqual(image.toString('base64'));
-  await expect(reportAttachment(project,body,7,'attachment')).rejects.toThrow();
-  await expect(reportAttachment({...project,folderPaths:[path.join(dir,'worker')]},body,0,'attachment')).rejects.toThrow();
+  const {attachment:meta}=await reportAttachment(body,0,'attachment');
+  expect((await reportAttachment(body,0,'attachment',0,meta!.fingerprint)).data).toEqual(image.toString('base64'));
+  await expect(reportAttachment(body,7,'attachment')).rejects.toThrow();
+  expect(prepareMedia(project,{path:path.join(dir,files[0]!)}).mime).toBe('image/png');
   fs.appendFileSync(path.join(dir,files[0]!), 'changed');
-  await expect(reportAttachment(project,body,0,'attachment',0,meta!.fingerprint)).rejects.toThrow('变化');
+  for(const action of ['thumbnail','attachment'] as const) {
+    await expect(reportAttachment(body,0,action,undefined,undefined,original)).rejects.toThrow('原报告附件已变化');
+  }
+  await expect(reportAttachment(body,0,'attachment',0,meta!.fingerprint)).rejects.toThrow('变化');
 });
 
-it('previews mixed report links only inside the project or its configured delivery root', async () => {
+it('reads explicitly linked external media and local junctions without expanding project registration', async () => {
   const {paths}=fixture();
   const dir=paths.dataDir;
-  const root=path.join(dir,'delivery folder');
-  fs.mkdirSync(root);
-  const project={id:'p',name:'Demo',folderPaths:[path.join(dir,'workspace')],folderUris:[],isSystem:false,isOutsideProject:false};
-  const video=path.join(root,'demo.MP4');
+  const external=path.join(dir,'external media'), workspace=path.join(dir,'workspace');
+  fs.mkdirSync(external); fs.mkdirSync(workspace);
+  const project={id:'p',name:'Demo',folderPaths:[workspace],folderUris:[],isSystem:false,isOutsideProject:false};
+  const video=path.join(external,'demo.MP4');
   const data=Buffer.concat([Buffer.from('0000001866747970','hex'),Buffer.alloc(400000)]);
   fs.writeFileSync(video,data);
   const url=pathToFileURL(video).href;
-  const body='[片段]('+url+')\n![照片]('+pathToFileURL(path.join(root,'shot.jpg')).href+')\n'+url;
+  const body='[片段]('+url+')\n![照片]('+pathToFileURL(path.join(external,'shot.jpg')).href+')\n'+url;
   expect(reportAttachments(body).map(m=>m.name)).toEqual(['demo.MP4','shot.jpg']);
-  await expect(reportAttachment(project,body,0,'attachment')).rejects.toThrow();
-  const config=path.join(dir,'report-media-roots.json');
-  fs.writeFileSync(config,JSON.stringify({p:root}));
-  const allowed=reportProject(project,dir);
-  const {attachment:meta}=await reportAttachment(allowed,body,0,'attachment');
+  const {attachment:meta}=await reportAttachment(body,0,'attachment');
   expect(meta?.mime).toBe('video/mp4');
-  const chunk=await reportAttachment(allowed,body,0,'attachment',384*1024,meta!.fingerprint);
+  const chunk=await reportAttachment(body,0,'attachment',384*1024,meta!.fingerprint);
   expect(chunk.data).toBe(data.subarray(384*1024).toString('base64'));
-  await expect(reportAttachment(reportProject({...project,id:'other'},dir),body,0,'attachment')).rejects.toThrow();
-  const outside=path.join(dir,'other.mp4');
-  fs.writeFileSync(outside,data);
-  await expect(reportAttachment(allowed,pathToFileURL(outside).href,0,'attachment')).rejects.toThrow();
-  fs.writeFileSync(config,'{');
-  expect(reportProject(project,dir)).toBe(project);
-  expect(project.folderPaths).toHaveLength(1);
+  expect(()=>prepareMedia(project,{path:video})).toThrow('项目授权目录');
+  const redirect=path.join(workspace,'redirect');
+  fs.symlinkSync(external,redirect,'junction');
+  const viaLink=path.join(redirect,'demo.MP4');
+  expect((await reportAttachment(pathToFileURL(viaLink).href,0,'attachment')).attachment?.bytes).toBe(data.length);
+  expect(()=>prepareMedia(project,{path:viaLink})).toThrow('未授权');
+  expect(fs.readFileSync(video).equals(data)).toBe(true);
+  expect(project.folderPaths).toEqual([workspace]);
+});
+
+it('rejects network, device, stream, unrelated and disguised media paths', async () => {
+  const {paths}=fixture();
+  for (const body of ['https://example.org/a.png','file://server/share/a.png','\\\\server\\share\\a.png',
+      '\\\\?\\C:\\a.png','C:\\NUL.png','C:\\demo.txt:hidden.png','relative.png']) {
+    await expect(reportAttachment(body,0,'attachment')).rejects.toThrow();
+  }
+  const file=path.join(paths.dataDir,'fake.png');
+  fs.writeFileSync(file,'not a PNG');
+  await expect(reportAttachment(pathToFileURL(file).href,0,'attachment')).rejects.toThrow('文件头');
+});
+
+it('recovers explicit nulls and keeps saved fingerprints strict', async () => {
+  const {paths}=fixture();
+  const file=path.join(paths.dataDir,'preview.png');
+  const body=pathToFileURL(file).href;
+  const original={files:'[null]',finishedAt:'2020-06-01T00:00:00Z'};
+  const read=(files=original.files)=>reportAttachment(body,0,'attachment',undefined,undefined,{...original,files});
+  await expect(read()).rejects.toThrow('文件已移动或删除');
+  fs.writeFileSync(file,Buffer.from('89504e470d0a1a0a00000000','hex'));
+  const {attachment}=await read();
+  expect(attachment?.unverified).toBe(true);
+  const saved=JSON.stringify(captureReportMedia(body));
+  await expect(read(saved)).resolves.toMatchObject({attachment:{unverified:false}});
+  await expect(read('[]')).rejects.toThrow('不完整');
+  await expect(read('{}')).rejects.toThrow('不完整');
+  await expect(read('[{}]')).rejects.toThrow('已变化');
+  await expect(read('invalid')).rejects.toThrow('损坏');
+  fs.appendFileSync(file,'changed');
+  await expect(read(saved)).rejects.toThrow('已变化');
+  await expect(reportAttachment(body,0,'attachment',0,attachment!.fingerprint,original)).rejects.toThrow('变化');
 });
 
 it('does not auto-send existing results, isolates model runs and reuses the same comparison',async()=>{

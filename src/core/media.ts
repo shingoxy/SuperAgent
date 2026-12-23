@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -34,15 +34,17 @@ function matches(header: Buffer, mime: string) {
   }
 }
 
-// 只打开真实本地媒体，不通过命令解释器，也不将项目外文件内容传给前端。
+// 系统打开单独校验，不把报告预览授权用于启动任意文件。
 export async function openLocalMedia(file: string) {
   if (process.platform !== 'win32' || !/^[A-Za-z]:\\/.test(file) ||
       /[:\x00-\x1f<>"|?*]/.test(file.slice(2))) throw new Error('仅支持本机媒体文件');
+  assertLocalPath(file);
   const mime = formats.get(path.extname(file).toLowerCase());
   if (!mime || !fs.existsSync(file)) throw new Error('未找到媒体文件，请确认文件已同步且没有移动');
   const real = fs.realpathSync.native(file);
-  if (real.toLowerCase() !== file.toLowerCase() || !fs.statSync(real).isFile()) {
-    throw new Error('不支持目录或重定向链接');
+  assertLocalPath(real);
+  if (formats.get(path.extname(real).toLowerCase()) !== mime || !fs.statSync(real).isFile()) {
+    throw new Error('仅支持实际类型匹配的本机媒体文件');
   }
   const fd = fs.openSync(real, 'r');
   try {
@@ -63,43 +65,79 @@ function inside(root: string, file: string) {
   return rel !== '' && !path.isAbsolute(rel) && !rel.split(path.sep).includes('..');
 }
 
-// 客户端只能传成果 ID。登记和每次分块读取都按项目根目录重新校验，拒绝跨目录链接、网络路径和替代数据流。
-function inspect<T>(project: ProjectInfo | undefined, input: string, use: (meta: {
-  file: string; mime: string; fingerprint: string; bytes: number;
-}, fd: number) => T): T {
+type ReportFile = { fingerprint: string; bytes: number; modifiedMs: number };
+type MediaReader<T> = (meta: ReportFile & {file: string; mime: string}, fd: number) => T;
+
+let localDrives = '';
+let drivesExpire = 0;
+
+// Windows 上盘符也可能映射到网络共享。固定命令只枚举驱动器类型，不接收报告里的路径。
+function assertLocalPath(file: string) {
+  if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file) ||
+      /[:\x00-\x1f<>|"?*]/.test(file.replace(/^[a-z]:[\\/]/i, '')) ||
+      /(?:^|[\\/])(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)/i.test(file)) {
+    throw new Error('仅支持本机普通媒体路径');
+  }
+  if (process.platform !== 'win32') return;
+  if (!/^[a-z]:[\\/]/i.test(file)) throw new Error('缺少本机盘符');
+  if (Date.now() >= drivesExpire) {
+    const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    localDrives = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      "[IO.DriveInfo]::GetDrives() | Where-Object { [int]$_.DriveType -in 2,3,5,6 } | ForEach-Object { $_.Name }"],
+      { encoding:'utf8', windowsHide:true, timeout:4000 }).toUpperCase();
+    drivesExpire = Date.now() + 60000;
+  }
+  if (!localDrives.includes(file.slice(0,2).toUpperCase())) throw new Error('网络驱动器或不可用的盘符不支持预览');
+}
+
+// 只读打开并核对真实文件。项目审核额外传入真实根目录，报告预览不获得任何登记权限。
+function readMedia<T>(target: string, root: string | null, use: MediaReader<T>): T {
+  assertLocalPath(target);
+  const mime = formats.get(path.extname(target).toLowerCase());
+  if (!mime) throw new Error('仅支持 PNG、JPEG、WebP、GIF、MP4、MOV 或 WebM');
+  const file = fs.realpathSync.native(target);
+  assertLocalPath(file);
+  if (root && !inside(root, file)) throw new Error('文件链接指向未授权目录，无法登记');
+  if (formats.get(path.extname(file).toLowerCase()) !== mime || !fs.statSync(file).isFile()) {
+    throw new Error('媒体路径没有指向匹配类型的普通文件');
+  }
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const bytes = Number(stat.size);
+    if (!stat.isFile() || fs.realpathSync.native(file) !== file || stat.nlink !== 1n) {
+      throw new Error('文件已移动或不是独立的常规文件');
+    }
+    if (bytes > (mime.startsWith('video/') ? 128 : 24) * 1024 * 1024) {
+      throw new Error('预览上限为图片 24 MiB、视频 128 MiB，请导出较小的审阅副本');
+    }
+    const header = Buffer.alloc(16);
+    fs.readSync(fd, header, 0, header.length, 0);
+    if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
+    const fingerprint = createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')).digest('hex');
+    return use({ file, mime, bytes, fingerprint, modifiedMs: Number(stat.mtimeMs) }, fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function inspectPreviewMedia<T>(file: string, use: MediaReader<T>) {
+  return readMedia(file, null, use);
+}
+
+function inspectProjectMedia<T>(project: ProjectInfo | undefined, input: string, use: MediaReader<T>) {
   if (!project || project.isSystem) throw new Error('请先将会话关联到本地项目');
   const value = decodeFileUriToPath(input);
-  const mime = formats.get(path.extname(value).toLowerCase());
-  if (!mime || /^[\\/]{2}/.test(value) || /[:\0]/.test(value.replace(/^[A-Za-z]:[\\/]/, ''))) {
-    throw new Error('仅支持项目内 PNG、JPEG、WebP、GIF、MP4、MOV 或 WebM');
-  }
+  if (/^[\\/]{2}/.test(value) || /[:\0]/.test(value.replace(/^[A-Za-z]:[\\/]/, ''))) throw new Error('非法项目媒体路径');
   for (const dir of project.folderPaths) {
-    if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir) || !fs.existsSync(dir)) continue;
-    const root = fs.realpathSync.native(dir);
+    if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) continue;
     const target = path.resolve(dir, value);
-    if (!inside(path.resolve(dir), target) || !fs.existsSync(target)) continue;
-    const file = fs.realpathSync.native(target);
-    if (!inside(root, file) || !fs.statSync(file).isFile()) continue;
-    const fd = fs.openSync(file, 'r');
-    try {
-      const stat = fs.fstatSync(fd, { bigint: true });
-      const bytes = Number(stat.size);
-      if (!stat.isFile() || !inside(root, fs.realpathSync.native(file)) || stat.nlink !== 1n) {
-        throw new Error('文件已移动或不是独立的常规文件');
-      }
-      if (bytes > (mime.startsWith('video/') ? 128 : 24) * 1024 * 1024) {
-        throw new Error('预览上限为图片 24 MiB、视频 128 MiB，请导出较小的审阅副本');
-      }
-      const header = Buffer.alloc(16);
-      fs.readSync(fd, header, 0, header.length, 0);
-      if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
-      const fingerprint = createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')).digest('hex');
-      return use({ file, mime, bytes, fingerprint }, fd);
-    } finally {
-      fs.closeSync(fd);
-    }
+    if (!inside(path.resolve(dir), target)) continue;
+    assertLocalPath(target);
+    if (!fs.existsSync(target)) continue;
+    return readMedia(target, fs.realpathSync.native(dir), use);
   }
-  throw new Error('文件不存在或不在允许的目录内，请确认文件已同步或将副本放在项目目录内');
+  throw new Error('成果文件不存在或不在项目授权目录内');
 }
 
 async function thumbnail(file: string, mime: string) {
@@ -113,40 +151,69 @@ async function thumbnail(file: string, mime: string) {
   return stdout.toString('base64');
 }
 
-// 仅对当前项目报告里的显式链接开放额外交付目录，不修改派单、文件登记或审核的项目边界。
-export function reportProject(project: ProjectInfo | undefined, dataDir: string) {
-  if (!project || project.isSystem || project.isOutsideProject) return project;
-  const config = path.join(dataDir, 'report-media-roots.json');
-  if (!fs.existsSync(config)) return project;
-  try {
-    const roots: unknown = JSON.parse(fs.readFileSync(config, 'utf8'));
-    if (!roots || typeof roots !== 'object' || !Object.hasOwn(roots, project.id)) return project;
-    const dir = (roots as Record<string, unknown>)[project.id];
-    if (typeof dir !== 'string' || !path.isAbsolute(dir) || /^[\\/]{2}/.test(dir) ||
-        path.resolve(dir) === path.parse(dir).root || !fs.statSync(dir).isDirectory()) return project;
-    const real = fs.realpathSync.native(dir);
-    if (path.relative(path.resolve(dir), real) !== '') return project;
-    return { ...project, folderPaths: [...project.folderPaths, real] };
-  } catch {
-    return project;
-  }
+export function captureReportMedia(body: string) {
+  return reportAttachments(body).map(link => {
+    try {
+      return inspectPreviewMedia(link.file, ({fingerprint, bytes, modifiedMs}) => ({fingerprint, bytes, modifiedMs}));
+    } catch { return null; }
+  });
 }
 
-export async function reportAttachment(project: ProjectInfo | undefined, body: string, index: number,
-  action: 'thumbnail' | 'attachment', offset?: number, fingerprint?: string) {
+export async function reportAttachment(body: string, index: number,
+  action: 'thumbnail' | 'attachment', offset?: number, fingerprint?: string,
+  original?: { files: string | null; finishedAt: string }): Promise<Pick<import('./types.js').ResultResponse, 'attachment' | 'data' | 'unverified'>> {
   const link = reportAttachments(body)[index];
   if (!link) throw new Error('本轮答复未引用该媒体');
-  const meta = inspect(project, link.file, m => m);
+  const read = <T>(use: MediaReader<T>) => {
+    try { return inspectPreviewMedia(link.file, use); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPERM' || code === 'EACCES') throw new Error('系统拒绝读取该文件，请检查本机访问权限');
+      if (code === 'ENOENT') throw new Error('文件已移动或删除，请核对报告链接');
+      if (code) throw new Error('本机无法读取文件（' + code + '），请检查云盘同步状态或文件占用后重试');
+      throw error;
+    }
+  };
+  let meta = read(m => m);
+  let unverified = false;
+  if (original) {
+    if (original.files === null) {
+      // 无登记记录的旧版报告保留原来的时间限制。
+      if (!(meta.modifiedMs < Date.parse(original.finishedAt) + 1000)) {
+        throw new Error('文件在报告生成后被修改，无法确认旧报告原版本');
+      }
+      unverified = true;
+    } else {
+      let saved: unknown;
+      try { saved = JSON.parse(original.files); } catch { throw new Error('报告附件记录损坏'); }
+      if (!Array.isArray(saved) || index >= saved.length) throw new Error('报告附件记录不完整');
+      // 只有明确登记失败的项可恢复，不回填、替换或伪造历史指纹。
+      unverified = saved[index] === null;
+      if (!unverified && saved[index]?.fingerprint !== meta.fingerprint) {
+        throw new Error('原报告附件已变化，无法确认原版本，请让原会话重新交付');
+      }
+    }
+  }
   if (action === 'thumbnail') {
-    const data = await thumbnail(meta.file, meta.mime);
-    if (inspect(project, link.file, m => m.fingerprint) !== meta.fingerprint) throw new Error('媒体已变化，请刷新');
-    return { data };
+    // 云盘初次读取可能改变文件元数据。仅无历史指纹时允许重新验证并重做一次缩略图。
+    for (let attempt = 0; ; attempt++) {
+      const data = await thumbnail(meta.file, meta.mime).catch(error => {
+        if (error?.code === 'ENOENT') throw new Error('未找到 FFmpeg，无法生成缩略图，可点击查看原件');
+        throw new Error('缩略图生成失败，请检查文件是否已同步并可解码');
+      });
+      const current = read(m => m);
+      if (current.fingerprint === meta.fingerprint) return { data, unverified };
+      if (attempt || !unverified || original?.files === null) {
+        throw new Error('生成缩略图时文件发生变化，请等待同步完成再刷新');
+      }
+      meta = current;
+    }
   }
   if (offset === undefined) {
-    return { attachment: { mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint } };
+    return { attachment: { mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint, unverified } };
   }
-  return inspect(project, link.file, (m, fd) => {
-    if (m.fingerprint !== fingerprint) throw new Error('媒体已变化，请重新打开');
+  return read((m, fd) => {
+    if (m.fingerprint !== fingerprint || m.fingerprint !== meta.fingerprint) throw new Error('媒体已变化，请重新打开');
     if (offset >= m.bytes) throw new Error('媒体读取位置越界');
     const buf = Buffer.alloc(Math.min(384 * 1024, m.bytes - offset));
     if (fs.readSync(fd, buf, 0, buf.length, offset) !== buf.length) throw new Error('媒体读取不完整');
@@ -155,7 +222,7 @@ export async function reportAttachment(project: ProjectInfo | undefined, body: s
 }
 
 export function prepareMedia(project: ProjectInfo | undefined, input: ArtifactInput) {
-  return inspect(project, input.path, (meta) => {
+  return inspectProjectMedia(project, input.path, (meta) => {
     if (input.type && !meta.mime.startsWith(input.type + '/')) throw new Error('成果类型不符');
     return { ...meta, title: input.title || path.basename(meta.file), version: input.version, requiresReview: input.requiresReview !== false };
   });
@@ -280,7 +347,7 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   const source = db.prepare('SELECT file_path,fingerprint FROM media_reviews WHERE id=?').get(item.id)!;
   const project = projects.find((p) => p.id === item.projectId);
   const file = String(source.file_path);
-  const read = (offset: number, length: number) => inspect(project, file, (meta, fd) => {
+  const read = (offset: number, length: number) => inspectProjectMedia(project, file, (meta, fd) => {
     if (meta.fingerprint !== source.fingerprint) throw new Error('文件已被覆盖，请让原会话用新版本重新上报');
     if (offset >= item.bytes) throw new Error('读取位置超出文件范围');
     const buf = Buffer.alloc(Math.min(length, item.bytes - offset));

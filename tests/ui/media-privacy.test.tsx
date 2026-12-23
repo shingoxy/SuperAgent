@@ -118,12 +118,22 @@ it('opens a report image, retries a stale read and switches to a video without a
     readAt: null, needsAction: false, attachments: ['test.jpg', 'clip.mp4'],
   };
   let stale = true;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private notify: (entries: {isIntersecting:boolean}[]) => void) {}
+    observe() { this.notify([{isIntersecting:true}]); }
+    disconnect() {}
+  });
+  let offline = true;
   const call = vi.fn(async (req: ResultRequest) => {
     if (req.action === 'list') return { items: [item] };
     if (req.action === 'read') return { body: '对比' };
+    if (req.action === 'thumbnail') {
+      if (offline) throw new Error('未同步');
+      return {data:'AQ==',unverified:true};
+    }
     if (req.action !== 'attachment') throw new Error('意外调用');
     if (req.offset == null) return { attachment: {
-      mime: req.index === 0 ? 'image/jpeg' : 'video/mp4', bytes: 1, fingerprint: 'fp',
+      mime: req.index === 0 ? 'image/jpeg' : 'video/mp4', bytes: 1, fingerprint: 'fp', unverified: req.index === 0,
     } };
     if (stale) { stale = false; throw new Error('媒体已变化'); }
     return { data: 'AQ==' };
@@ -138,17 +148,23 @@ it('opens a report image, retries a stale read and switches to a video without a
   try {
     Object.assign(proto, { showModal() {}, close() {} });
     await act(async () => {
-      root.render(<ResultCenter initial={item} call={call} thumbnails={false} toggleThumbnails={vi.fn()}
+      root.render(<ResultCenter initial={item} call={call} thumbnails={true} toggleThumbnails={vi.fn()}
         openFile={vi.fn()} preferred="flash" models={[]} refresh={vi.fn()} close={vi.fn()}
         media={vi.fn()} save={vi.fn()} />);
     });
     expect(el.textContent).toContain('1 张图片 · 1 个视频');
     expect(call.mock.calls.some(([req]) => req.action === 'attachment')).toBe(false);
+    expect(el.querySelectorAll('.attachment-grid img')).toHaveLength(0);
+    offline = false;
+    await click('重新加载缩略图');
+    expect(el.querySelectorAll('.attachment-grid img')).toHaveLength(2);
     await click('test.jpg');
     expect(el.textContent).toContain('媒体已变化');
-    await click('重新加载');
+    await act(async()=>{ [...el.querySelectorAll('button')].find(b=>b.textContent==='重新加载')!.click(); });
     expect(el.querySelector('.attachment-viewer img')?.getAttribute('src')).toBe('blob:preview');
+    expect(el.textContent).toContain('原版本未验证');
     await click('下一项');
+    expect(el.querySelector('.attachment-viewer')?.textContent).not.toContain('原版本未验证');
     expect(el.querySelector('video')?.autoplay).toBe(false);
     expect(el.querySelector('video')?.controls).toBe(true);
     await click('返回报告');

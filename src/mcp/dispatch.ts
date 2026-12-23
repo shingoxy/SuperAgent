@@ -160,7 +160,7 @@ export function buildWorkerDispatchPrompt(
     `[SuperAgent Deck 工单契约 | ticketId=${ticketId} | title=${title} | heartbeat=${heartbeatIntervalMin}m]`,
     accessMode === 'read'
       ? '【只读工单】仅查看与分析，不得修改项目文件、生成产物、执行有写入副作用的命令或派发写入任务。需要修改时停止并请求另建写入工单。'
-      : '【写入工单】仅在本项目和用户授权范围内工作。',
+      : '【写入工单】仅可在本项目和用户明确授权的工作区内创建或修改文件。报告中的外部媒体仅供只读预览，不能据此覆盖、移动或删除原件。',
     '调用 worker_report 和 worker_ask_attention 时必须带上本次派单的 ticketId，绑定冲突时停止上报。',
     `1. 定时进度汇报：每完成一个关键子阶段或每隔约 ${heartbeatIntervalMin} 分钟，请主动调用 \`worker_report(conversationId, kind="progress", summary, progressPct, nextStep)\` 向 SuperAgent 上报阶段进展（逾期未报将被指挥台高亮告警）。`,
     '2. 人工拍板与交付汇总：遇到需人决断的分支时调用 `worker_ask_attention`（每次只问一个具体问题）；阶段完工/受阻时调用 `worker_report(kind="ready"|"blocked")` 提交完整交付汇总包，供平行独立审核官核验。',
@@ -246,6 +246,7 @@ interface HttpCallOutcome<T> {
   readonly ok: boolean;
   readonly status?: number;
   readonly retryable: boolean;
+  readonly uncertain?: boolean;
   readonly value?: T;
   readonly error?: string;
 }
@@ -345,7 +346,7 @@ export async function checkConversationBusy(
   if (outcome?.ok && outcome.value?.runState) {
     const rs = outcome.value.runState;
     return {
-      busy: rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING',
+      busy: rs !== 'RUN_STATE_IDLE',
       runState: rs,
       source: 'live_ls',
     };
@@ -353,7 +354,7 @@ export async function checkConversationBusy(
 
   const summary = getConversationSummary(paths.summariesDbPath, conversationId);
   if (summary) {
-    const busy = summary.notFullyIdle || summary.status === 'CASCADE_RUN_STATUS_RUNNING';
+    const busy = summary.killed || summary.notFullyIdle || summary.status !== 'CASCADE_RUN_STATUS_IDLE';
     return {
       busy,
       runState: summary.status || (busy ? 'CASCADE_RUN_STATUS_RUNNING' : 'IDLE'),
@@ -361,7 +362,7 @@ export async function checkConversationBusy(
     };
   }
 
-  return { busy: false, runState: 'UNKNOWN', source: 'unknown' };
+  return { busy: true, runState: 'UNKNOWN', source: 'unknown' };
 }
 
 async function postSendUserCascadeMessage(
@@ -416,13 +417,14 @@ async function postSendUserCascadeMessage(
       ok: false,
       status: res.status,
       retryable: res.status === 401 || res.status === 403,
+      uncertain: res.status >= 500 || res.status === 408,
       error: `HTTP ${res.status}${errText ? `: ${errText}` : ''}`,
     };
   } catch (err) {
     return {
       ok: false,
-      retryable: true,
-      error: err instanceof Error ? err.message : String(err),
+      retryable: false, uncertain: true,
+      error: '送达状态未知，请核对目标会话后再决定是否重发',
     };
   } finally {
     clearTimeout(timer);
@@ -483,7 +485,7 @@ export async function dispatchTicket(
       throw new Error('目标会话属于另一个项目，拒绝改绑');
     }
     if (input.deliverPrompt && !input.forceInterrupt && (await checkConversationBusy(paths, env, fetchFn, convId)).busy) {
-      throw new Error('目标会话正在执行中，未更改绑定或推送新工单');
+      throw new Error('目标会话正在执行中或无法确认空闲，未更改绑定或推送新工单');
     }
     const baseProject = findProject(projects, existing.projectId) ?? {
       id: existing.projectId,
@@ -555,6 +557,7 @@ export async function dispatchTicket(
         postSendUserCascadeMessage(endpoint, convId, promptText, fetchFn),
       );
       const deliveredToConversation = Boolean(outcome?.ok);
+      if (outcome?.uncertain) store.updateTicketStage(updatedTicket.id, 'person/blocked');
       const deliveryError = outcome?.ok
         ? undefined
         : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
@@ -628,6 +631,7 @@ export async function dispatchTicket(
     const waiting = writer && (hostBusy || hasProjectWriter(store.raw, project.id, ''));
     if (!waiting && targetConvId) checkTargetOwner(store, targetConvId);
     if (!waiting && busyInfo?.busy) {
+      if (busyInfo.source === 'unknown') throw new Error('无法确认目标会话空闲，未发送工单，请刷新后再试');
       throw new Error(`目标会话 (${targetConvId}) 当前正在执行中（${busyInfo.runState}），为防止终止正在运行的任务已拦截发送。请等待空闲或新建会话。`);
     }
     const created = store.createTicket({
@@ -927,7 +931,7 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
         return {
           ok: false,
           status: response.status,
-          retryable: false,
+          retryable: false, uncertain: true,
           error: 'CreateConversation 未返回有效的 conversation.id',
         };
       }
@@ -940,8 +944,8 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
     } catch (err) {
       return {
         ok: false,
-        retryable: false,
-        error: err instanceof Error ? err.message : String(err),
+        retryable: false, uncertain: true,
+        error: '建会话结果未知，请核对宿主记录后再操作',
       };
     } finally {
       clearTimeout(timer);
@@ -982,6 +986,9 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
     };
   }
 
+  if (outcome?.uncertain || (outcome?.status ?? 0) >= 500 || outcome?.status === 408) {
+    throw new Error('派发结果未知，请核对宿主会话，禁止自动重发');
+  }
   const reason =
     outcome?.error ??
     '未检测到环境变量或活跃 Antigravity Language Server（daemon/hub_*.json），已转为 shell_fallback';
@@ -1100,6 +1107,7 @@ export function buildAuditorReviewPrompt(input: BuildAuditorReviewPromptInput): 
 }
 
 export interface SendSuperAgentMessageResult {
+  readonly uncertain?: boolean;
   readonly mode: 'created_conversation' | 'sent_existing' | 'busy' | 'unavailable';
   readonly conversationId: string | null;
   readonly delivered: boolean;
@@ -1364,6 +1372,10 @@ export async function sendSuperAgentMessage(
       if (cachedRaw) {
         try {
           const cached = JSON.parse(cachedRaw) as Partial<SendSuperAgentMessageResult>;
+          if (cached.uncertain) {
+            return { mode:'unavailable', delivered:false, uncertain:true, deduplicated:true,
+              conversationId:cached.conversationId ?? null, lsSource:'none', error:cached.error };
+          }
           if (cached.delivered || cached.queued) {
             return {
               mode: cached.mode ?? 'sent_existing',
@@ -1541,6 +1553,9 @@ export async function sendSuperAgentMessage(
       : outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）';
     const lsSource: 'env' | 'daemon_hub' | 'none' = ls?.source ?? 'none';
 
+    if (outcome?.uncertain && dedupeKey) {
+      store.setMetaValue(`ui_send_dedupe:${dedupeKey}`, JSON.stringify({uncertain:true,conversationId:existingConvId,error}));
+    }
     if (delivered && dedupeKey) {
       store.setMetaValue(
         `ui_send_dedupe:${dedupeKey}`,
@@ -1565,6 +1580,7 @@ export async function sendSuperAgentMessage(
 
     return {
       mode: delivered ? 'sent_existing' : 'unavailable',
+      uncertain: outcome?.uncertain,
       conversationId: existingConvId,
       delivered,
       ...(error ? { error } : {}),
@@ -1681,7 +1697,7 @@ export async function sendSuperAgentMessage(
         return {
           ok: false,
           status: res.status,
-          retryable: false,
+          retryable: false, uncertain: true,
           error: 'CreateConversation 未返回有效的 conversation.id',
         };
       }
@@ -1689,13 +1705,14 @@ export async function sendSuperAgentMessage(
         ok: false,
         status: res.status,
         retryable: res.status === 401 || res.status === 403,
+        uncertain: res.status >= 500 || res.status === 408,
         error: `ConversationService 返回 HTTP ${res.status}`,
       };
     } catch (err) {
       return {
         ok: false,
-        retryable: true,
-        error: err instanceof Error ? err.message : String(err),
+        retryable: false, uncertain: true,
+        error: '建会话结果未知，请核对宿主记录后再操作',
       };
     } finally {
       clearTimeout(timer);
@@ -1739,8 +1756,12 @@ export async function sendSuperAgentMessage(
     };
   }
 
+  if (outcome?.uncertain && dedupeKey) {
+    store.setMetaValue(`ui_send_dedupe:${dedupeKey}`, JSON.stringify({uncertain:true,error:outcome.error}));
+  }
   return {
     mode: 'unavailable',
+    uncertain: outcome?.uncertain,
     conversationId: null,
     delivered: false,
     error: outcome?.error ?? '未发现活跃 Antigravity Language Server（daemon/hub_*.json）',

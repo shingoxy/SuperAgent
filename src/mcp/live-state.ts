@@ -63,11 +63,11 @@ import type {
 // 仅派生普通报告的展示状态，保留工单、独立审核、媒体审核各自的确认流程。
 function readTurn(store: LedgerStore, projectId: string, conv: ConversationSummary, audit: AuditRecord | null) {
   if (!audit || audit.conversationId !== conv.conversationId || audit.ticketId ||
-      audit.evidence.lastStepIndex !== conv.stepCount - 1 ||
       (audit.verdict !== 'pass_offline' && audit.verdict !== 'info_only') ||
       audit.deepStatus === 'queued' || audit.deepStatus === 'running') return false;
   const report = currentReport(store, projectId, conv);
   return Boolean(report?.read_at && !report.needs_action &&
+    (audit.evidence.lastStepIndex === conv.stepCount - 1 || audit.evidence.lastStepIndex === report.step) &&
     !store.raw.prepare("SELECT 1 FROM media_reviews WHERE conversation_id=? AND state='pending' LIMIT 1").get(conv.conversationId));
 }
 

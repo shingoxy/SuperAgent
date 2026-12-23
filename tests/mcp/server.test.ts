@@ -215,6 +215,9 @@ describe('SuperAgent MCP Server', () => {
       expect(calls[1]!.prompt[0]!.text).toContain('只读工单');
       expect((await call('ticket_dispatch',{bindTicketId:second.ticket.id,conversationId:'bypass'})).isError).toBe(true);
       const control = (ticketId:string,action:string)=>call('ui_ticket_control',{ticketId,action});
+      expect((await control(first.ticket.id,'delete')).isError).toBe(true);
+      expect(srv.store.getTicket(second.ticket.id)?.dispatchState).toBe('waiting');
+      expect(srv.store.getAssignmentByConversation(first.conversationId!)?.ticketId).toBe(first.ticket.id);
       expect((await control(second.ticket.id,'resume')).isError).toBe(true);
       expect((await control(first.ticket.id,'review')).isError).not.toBe(true);
       expect(calls).toHaveLength(3);
@@ -1083,12 +1086,16 @@ describe('SuperAgent MCP Server', () => {
         if (u.endsWith('/product.v1.ConversationService/ListConversations')) {
           return new Response(JSON.stringify({ conversations: [] }), { status: 200 });
         }
+        if (u.endsWith('/GetConversation')) {
+          return Response.json({conversation:{state:{runState:'RUN_STATE_IDLE'}}});
+        }
         if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
           createBodies.push(body);
           return new Response(JSON.stringify({ conversation: { id: 'conv-chat-1' } }), { status: 200 });
         }
         if (u.endsWith('/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage')) {
           cascadeBodies.push(body);
+          if (body.cascadeId === 'lost-response') throw new Error('response lost');
           return new Response('{}', { status: 200 });
         }
         return new Response('not found', { status: 404 });
@@ -1145,6 +1152,9 @@ describe('SuperAgent MCP Server', () => {
       expect(followUpText).toContain('顺便问下目前整体进展怎样');
       expect(followUpText).not.toContain('自由沟通模式');
       expect(cascadeBodies[0]?.model).toBeUndefined();
+      await client.callTool({name:'ui_send_message', arguments:{conversationId:'lost-response',message:'test'}});
+      expect(cascadeBodies.filter(b=>b.cascadeId==='lost-response')).toHaveLength(1);
+      cascadeBodies.pop();
     } finally {
       await client.close();
       await srv.close();
@@ -2263,6 +2273,12 @@ describe('SuperAgent MCP Server', () => {
       expect(sendCalls).toEqual([]);
       expect(srv.store.listTickets()).toHaveLength(0);
 
+      const unknown = await client.callTool({name:'ticket_dispatch',
+        arguments:{projectId:'proj-1',title:'无法确认',prompt:'等待',targetConversationId:'unknown-id'}});
+      expect(unknown.isError).toBe(true);
+      expect(sendCalls).toEqual([]);
+      expect(srv.store.listTickets()).toHaveLength(0);
+
       // 省略 targetConversationId 时，正常新建独立 Worker 会话执行，互不打断
       const safeDispatch = await client.callTool({
         name: 'ticket_dispatch',
@@ -3289,6 +3305,7 @@ describe('SuperAgent MCP Server', () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/CreateConversation')) return new Response('unsupported',{status:404});
       if (url.endsWith('/product.v1.ConversationService/GetConversation')) {
         const cid = String(body.conversationId ?? '');
         return new Response(
@@ -3464,6 +3481,7 @@ describe('SuperAgent MCP Server', () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith('/CreateConversation')) return new Response('unsupported',{status:404});
       if (url.endsWith('/product.v1.ConversationService/GetConversation')) {
         const cid = String(body.conversationId ?? '');
         return new Response(
@@ -3646,6 +3664,9 @@ describe('SuperAgent MCP Server', () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       const u = typeof input === 'string' ? input : input.toString();
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/GetConversation')) {
+        return Response.json({conversation:{state:{runState:'RUN_STATE_IDLE'}}});
+      }
       if (u.endsWith('/product.v1.ConversationService/CreateConversation')) {
         createBodies.push(body);
         return new Response(

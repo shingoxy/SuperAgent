@@ -24,12 +24,15 @@ function mediaCount(files: string[]) {
 function AttachmentTile({ id, index, name, call, open, show }: {
   id: string; index: number; name: string; call: Call; open: () => void; show: boolean;
 }) {
+  const [unverified, setUnverified] = useState(false);
   const load = React.useCallback(async () => {
-    const {data} = await call({action:'thumbnail', id, index});
+    const {data, unverified} = await call({action:'thumbnail', id, index});
+    setUnverified(!!unverified);
     return {data};
   }, [call,id,index]);
   return <button type="button" title={name} aria-label={(isVideo(name) ? '查看视频 ' : '查看图片 ') + (index + 1) + ' · ' + name} onClick={open}>
     {show && <Thumbnail item={{id:id + '-' + index, mime:isVideo(name) ? 'video/' : 'image/'}} call={load}/>}
+    {show && unverified && <small title="当前文件可能与原报告不同">原版本未验证</small>}
     <span>{index+1} · {name}</span>
   </button>;
 }
@@ -85,6 +88,7 @@ function AttachmentViewer({ item, index, select, call, close }: {
       <button onClick={()=>{setMeta(undefined);setError('');setAttempt(n=>n+1);}}>重新加载</button>
       <button className="media-close" onClick={close}>返回报告</button>
     </div>
+    {meta?.unverified && <p role="status">正在预览当前文件，原版本未验证。请勿将此预览作为原始交付凭据。</p>}
     {error ? <p role="alert">{error}</p> : meta ?
       <Preview item={{id:item.id,title:files[index]!,bytes:meta.bytes,mime:meta.mime}} call={load} video={video}/>
       : <p>正在读取媒体…</p>}
@@ -158,6 +162,7 @@ function Reader({ item, call, models, preferred, refresh, save, media, openFile,
   openFile: (file: string) => Promise<boolean>;
 }) {
   const [body, setBody] = useState('');
+  const [thumbnailAttempt, retryThumbnails] = React.useReducer(n => n + 1, 0);
   const [attachmentIndex,setAttachmentIndex] = useState(initialAttachment);
   useEffect(()=>{
     const hide = () => { if (document.hidden) setAttachmentIndex(undefined); };
@@ -226,10 +231,12 @@ function Reader({ item, call, models, preferred, refresh, save, media, openFile,
       {!body && !error && <p>正在读取原文…</p>}
       {tab === '原文' && !!item.attachments?.length && <section className="report-images">
         <div className="review-row"><strong>本轮媒体 · {mediaCount(item.attachments)}</strong>
+          {thumbnails && <button onClick={()=>retryThumbnails()}>重新加载缩略图</button>}
           <button onClick={()=>toggleThumbnails(!thumbnails)}>{thumbnails?'隐藏缩略图':'显示缩略图'}</button>
         </div>
+        {item.legacyMedia && <small>旧报告未记录文件指纹，仅能核对修改时间，无法保证与当时版本一致。</small>}
         <div className="attachment-grid">{item.attachments.map((name,i)=>
-          <AttachmentTile key={i} id={item.id} name={name} index={i} show={thumbnails} call={call} open={()=>setAttachmentIndex(i)}/>
+          <AttachmentTile key={thumbnailAttempt + '-' + i} id={item.id} name={name} index={i} show={thumbnails} call={call} open={()=>setAttachmentIndex(i)}/>
         )}</div>
         {attachmentIndex != null && item.attachments[attachmentIndex] && <AttachmentViewer key={attachmentIndex} item={item} index={attachmentIndex}
           select={setAttachmentIndex} call={call} close={()=>setAttachmentIndex(undefined)}/>}
@@ -239,7 +246,7 @@ function Reader({ item, call, models, preferred, refresh, save, media, openFile,
           <button key={file} title={file} disabled={busy} onClick={()=>void run(async()=>{
             if (!await openFile(file)) throw new Error('宿主未能打开该文件，请检查原文中的路径。');
             return '已请求宿主打开文件';
-          })}>{file.split('\\').pop()} ↗</button>)}</div>}
+          })}>{/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(file) ? '打开当前文件 · ' : ''}{file.split('\\').pop()} ↗</button>)}</div>}
         <Report text={body}/>
       </>}
       {tab === '结论摘录' && <><small>本地摘录 · 未调用模型</small><p>{item.excerpt}</p></>}

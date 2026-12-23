@@ -25,6 +25,8 @@ it('区分后台工具、子会话、审批与异常，不因静默时长报警'
     step(2,'DONE','','PLANNER_RESPONSE'),
   ], null, opts);
   expect(tool).toMatchObject({isStalled:false, runtimeHint:'后台工具执行中', backgroundSteps:[1]});
+  const newTurn = extractLiveActionSnapshot('a',[step(3,'DONE','','USER_INPUT'),step(4,'ERROR')],tool,opts);
+  expect(newTurn).toMatchObject({backgroundSteps:[],isStalled:true,runtimeHint:'步骤报错后尚未恢复'});
   const other = extractLiveActionSnapshot('a', [step(3,'DONE','Task id "b/task-1" finished','SYSTEM_MESSAGE')],tool,opts);
   expect(other.backgroundSteps).toEqual([1]);
   const done = extractLiveActionSnapshot('a', [step(4,'DONE','Task id "a/task-1" finished','SYSTEM_MESSAGE')],other,opts);

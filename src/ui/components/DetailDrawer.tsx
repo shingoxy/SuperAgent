@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { isOpenStage } from '../../core/ticket-stage.js';
 import type {
   MemoryKind,
   MessageAttachmentInput,
@@ -272,10 +273,11 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                 <button
                   type="button"
                   className="btn btn-danger"
-                  disabled={controlBusy}
+                  disabled={controlBusy || isOpenStage(ticket.stage)}
+                  title="仅可删除已结束且会话空闲的工单"
                   onClick={() => onControl('delete')}
                 >
-                  删除测试工单
+                  删除已结束工单
                 </button>
               </>
             )}

@@ -4,7 +4,7 @@ import {
   requestResultSummary, textInbox, updateResultSummaries,
 } from '../core/text-results.js';
 import fs from 'node:fs';
-import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia, reportAttachment, reportProject } from '../core/media.js';
+import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia, reportAttachment } from '../core/media.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -768,7 +768,7 @@ export function createSuperAgentServer(
   }
 
   const mcpServer = new McpServer(
-    { name: 'superagent-deck', version: '1.0.1' },
+    { name: 'superagent-deck', version: '1.0.2' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -2043,8 +2043,8 @@ export function createSuperAgentServer(
       const item = getResult(store, args.id);
       if (args.action === 'thumbnail' || args.action === 'attachment') {
         if (args.index == null) throw new Error('请选择报告中的图片或视频');
-        const project = loadProjects(paths.projectsDir).find(p => p.id === item.projectId);
-        return done(await reportAttachment(reportProject(project, paths.dataDir), item.body, args.index, args.action, args.offset, args.fingerprint));
+        return done(await reportAttachment(item.body, args.index, args.action, args.offset, args.fingerprint,
+          { files: store.getMetaValue('report_files:' + item.id), finishedAt: item.finishedAt }));
       }
       if (args.action === 'mark') {
         store.raw.prepare('UPDATE text_results SET read_at=? WHERE id=?')
@@ -2201,6 +2201,15 @@ export function createSuperAgentServer(
         return { isError: true, content: [{ type: 'text', text: '请先在成果审核中处理全部待审图片和视频' }] };
       }
       if (action === 'delete') {
+        if (ticket) {
+          if (isOpenStage(ticket.stage)) throw new Error('不能删除未结束工单，请先停止或完成工单');
+          for (const a of store.listAssignmentsByTicket(ticket.id)) {
+            const conv = getConversationSummary(paths.summariesDbPath, a.conversationId);
+            if (!conv || (!conv.killed && (conv.notFullyIdle || conv.status !== 'CASCADE_RUN_STATUS_IDLE'))) {
+              throw new Error('原会话仍在运行或状态未知，请确认空闲后再删除');
+            }
+          }
+        }
         const deleted = ticket ? store.deleteTicket(ticket.id) : false;
         if (deleted) advanceQueue();
         return {

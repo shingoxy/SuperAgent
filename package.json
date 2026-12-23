@@ -1,9 +1,9 @@
 {
   "name": "superagent-deck",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
-  "description": "Multi-project command deck and luminous status monitor plugin for Antigravity",
+  "description": "Antigravity dashboard for cross-project task dispatch, live status, read-only local media previews, and evidence-based review.",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.ui.json",
     "test": "vitest run",

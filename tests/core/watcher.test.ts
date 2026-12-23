@@ -205,6 +205,34 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
     }
   });
 
+  it('响应丢失后停止自动重投，状态未知时不尝试投递', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    try {
+      const settings = saveDeckSettings(fx.paths,{masterConversationId:'master',memoryConsent:'granted'});
+      saveWatcherPolicy(store,{coalesceWindowSec:0,cooldownSec:0});
+      let known = false, sends = 0;
+      const fetchImpl: typeof fetch = async url => {
+        if (String(url).endsWith('/GetConversation')) return Response.json(known ?
+          {conversation:{state:{runState:'RUN_STATE_IDLE'}}} : {});
+        if (String(url).endsWith('/SendUserCascadeMessage')) { sends++; throw new Error('response lost'); }
+        return Response.json({});
+      };
+      const ctx = {store,paths:fx.paths,env:fx.env,settings,fetchImpl};
+      const entry = store.enqueueBridgeDelivery({dedupeKey:'response-lost',direction:'to_commander',
+        targetConversationId:'master',sourceConversationId:'worker',triggerType:'worker_attention',payloadText:'test'});
+      const flush = () => flushPendingBridgeDeliveries(ctx,{ignoreSchedule:true,ignoreLimits:true});
+      await flush();
+      expect(sends).toBe(0);
+      expect(store.getBridgeDelivery(entry.record.id)?.status).toBe('pending');
+      known=true;
+      await flush();
+      await flush();
+      expect(sends).toBe(1);
+      expect(store.getBridgeDelivery(entry.record.id)?.status).toBe('failed');
+    } finally {store.close();}
+  });
+
   it('guarantees dedupe_key idempotency and blocks self-wakeups cleanly', async () => {
     const fx = createWatcherFixture();
     const store = openLedgerDb(fx.paths.superagentDbPath);

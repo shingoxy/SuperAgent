@@ -123,6 +123,9 @@ describe('SQLite WAL ledger & state machine', () => {
       db.setTicketPinned(ticket.id, true);
       expect(db.getTicket(ticket.id)?.pinned).toBe(true);
 
+      expect(() => db.deleteTicket(ticket.id)).toThrow('未结束');
+      expect(db.getAssignmentByConversation('conv-100')?.ticketId).toBe(ticket.id);
+      db.updateTicketStage(ticket.id, 'stopped');
       expect(db.deleteTicket(ticket.id)).toBe(true);
       expect(db.getTicket(ticket.id)).toBeNull();
       expect(db.listAssignmentsByTicket(ticket.id)).toHaveLength(0);

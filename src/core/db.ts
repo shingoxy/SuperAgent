@@ -982,7 +982,10 @@ export function openLedgerDb(
     deleteTicket(ticketId: string): boolean {
       db.exec('BEGIN IMMEDIATE');
       try {
-        if (getTicket(ticketId)?.dispatchState === 'sending') throw new Error('正在派发，请稍后重试');
+        const ticket = getTicket(ticketId);
+        if (ticket && (isOpenStage(ticket.stage) || ticket.dispatchState === 'sending')) {
+          throw new Error('不能删除未结束工单，请先停止或完成工单');
+        }
         db.prepare('DELETE FROM audits WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM attentions WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM reports WHERE ticket_id = ?').run(ticketId);

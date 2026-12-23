@@ -729,6 +729,7 @@ export interface MediaResponse {
 
 export interface TextResult {
   attachments?: string[];
+  legacyMedia?: boolean;
   id: string;
   projectId: string;
   projectName: string;
@@ -761,7 +762,8 @@ export interface ResultRequest {
 }
 export interface ResultResponse {
   data?: string;
-  attachment?: { mime: string; bytes: number; fingerprint: string };
+  unverified?: boolean;
+  attachment?: { mime: string; bytes: number; fingerprint: string; unverified?: boolean };
   items?: TextResult[];
   more?: boolean;
   body?: string;

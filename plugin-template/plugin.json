@@ -1,8 +1,8 @@
 {
   "name": "superagent-deck",
   "displayName": "SuperAgent Deck",
-  "version": "1.0.1",
-  "description": "Multi-project command deck for Antigravity: luminous live status monitor, cross-project ticket dispatch, and evidence-backed audit.",
+  "version": "1.0.2",
+  "description": "Antigravity dashboard for cross-project task dispatch, live status, read-only local media previews, and evidence-based review.",
   "logo": "assets/logo.svg",
   "license": "MIT",
   "keywords": [

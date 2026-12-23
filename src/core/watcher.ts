@@ -462,7 +462,7 @@ async function deliverClaimed(
   }
 
   const nextAttempts = delivery.attemptCount + 1;
-  const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+  const isTerminal = sendRes.uncertain || nextAttempts >= MAX_DELIVERY_ATTEMPTS;
   const rawErr = sendRes.error ?? 'delivery_unavailable';
   const failedOrPending =
     ctx.store.updateBridgeDeliveryStatus(delivery.id, {
@@ -746,7 +746,7 @@ export async function flushPendingBridgeDeliveries(
         lastError = errMsg;
         for (const item of batch) {
           const nextAttempts = item.attemptCount + 1;
-          const isTerminal = nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+          const isTerminal = sendRes.uncertain || nextAttempts >= MAX_DELIVERY_ATTEMPTS;
           ctx.store.updateBridgeDeliveryStatus(item.id, {
             status: isTerminal ? 'failed' : 'pending',
             attemptCount: nextAttempts,

@@ -7,15 +7,20 @@ import { getTranscriptPath } from './paths.js';
 import { extractTurnDigestFromReply, parseTranscriptLine, stripThreadPromptWrappers } from './transcript.js';
 import type { ResolvedLsEndpoint } from './ls-discovery.js';
 import { reportAttachments } from './media-links.js';
+import { captureReportMedia } from './media.js';
 import type { ConversationSummary } from './types.js';
 
-// 宿主步数从 1 计数，轨迹下标从 0 开始。只关联当前最后一步，不能用阅读时间推断轮次。
+// 只允许跨过连续、成功的系统通知。未读到对应轨迹、步骤有缺口或出现新输入时不推断。
 export function currentReport(store: LedgerStore, projectId: string, conv: ConversationSummary) {
   if (conv.notFullyIdle || conv.status === 'CASCADE_RUN_STATUS_RUNNING' || conv.stepCount < 2 ||
       conv.lastUserInputStepIndex >= conv.stepCount - 1) return;
-  return store.raw.prepare(`SELECT id,read_at,needs_action FROM text_results
+  const last = conv.stepCount - 1;
+  const tail = store.getMetaValue('report_tail:' + conv.conversationId);
+  const [end, reply] = (tail ?? '').split('/').map(Number);
+  const step = end === last && reply != null && reply > conv.lastUserInputStepIndex && reply < last ? reply : last;
+  return store.raw.prepare(`SELECT id,step,read_at,needs_action FROM text_results
     WHERE project_id=? AND conversation_id=? AND step=? AND ticket_id IS NULL`)
-    .get(projectId, conv.conversationId, conv.stepCount - 1);
+    .get(projectId, conv.conversationId, step);
 }
 
 const DAY = 86_400_000;
@@ -31,7 +36,7 @@ export function resultExcerpt(body: string): string {
   return text.length > 220 ? text.slice(0, 219) + '…' : text;
 }
 
-type Reply = { step: number; time: number; title: string; body: string; ticket?: string };
+type Reply = { step: number; end: number; time: number; title: string; body: string; ticket?: string };
 
 // 只读已换行的完整记录。首轮最多回看 8 MiB，以后从最近一次完整结果附近续读。
 function replies(file: string, since: number, start = 0) {
@@ -70,8 +75,11 @@ function replies(file: string, since: number, start = 0) {
       candidate = undefined;
       if (!step.toolCalls?.length && step.content?.trim() && step.createdMs >= since &&
           (!step.status || step.status === 'DONE')) {
-        candidate = { step: step.stepIndex, title, body: step.content.trim(), time: step.createdMs, ticket };
+        candidate = { step: step.stepIndex, end: step.stepIndex, title, body: step.content.trim(), time: step.createdMs, ticket };
       }
+    } else if (candidate && step.type === 'SYSTEM_MESSAGE' && step.status === 'DONE' &&
+               step.stepIndex === candidate.end + 1 && !step.error && !step.toolCalls?.length) {
+      candidate.end = step.stepIndex;
     }
   }
   if (candidate) rows.push(candidate);
@@ -119,7 +127,7 @@ export function collectTextResults(store: LedgerStore, paths: ResolvedPaths, liv
     try {
       const file = getTranscriptPath(paths.brainDir, id);
       const stat = fs.statSync(file);
-      const key = 'text_cursor:' + id;
+      const key = 'text_cursor_v2:' + id;
       const mark = [stat.size, stat.mtimeMs, c.lastModifiedMs].join('/');
       const [seen, offset] = (store.getMetaValue(key) ?? '').split('|');
       if (seen === mark) continue;
@@ -131,9 +139,18 @@ export function collectTextResults(store: LedgerStore, paths: ResolvedPaths, liv
           && (!r.ticket || asg.ticketId === r.ticket) && r.time + 1000 >= Date.parse(asg.startedAt)
           ? asg.ticketId : null;
         const resultId = createHash('sha256').update(id + ':' + r.step).digest('hex');
-        saved.run(resultId, p.id, p.name, id, ticket, r.step, r.title || c.title || '项目答复',
-          resultExcerpt(r.body), r.body, new Date(r.time).toISOString(), Number(extractTurnDigestFromReply(r.body).needsUserAction));
+        if (db.prepare('SELECT 1 FROM text_results WHERE id=?').get(resultId)) continue;
+        // 文件检查在事务外完成，报告和版本证据一起提交。
+        const files = reportAttachments(r.body).length ? captureReportMedia(r.body) : null;
+        const needsAction = Number(extractTurnDigestFromReply(r.body).needsUserAction);
+        store.writeAtomic(() => {
+          const inserted = saved.run(resultId, p.id, p.name, id, ticket, r.step, r.title || c.title || '项目答复',
+            resultExcerpt(r.body), r.body, new Date(r.time).toISOString(), needsAction);
+          if (inserted.changes && files) store.setMetaValue('report_files:' + resultId, JSON.stringify(files));
+        });
       }
+      const tail = rows.at(-1);
+      store.setMetaValue('report_tail:' + id, tail && tail.end > tail.step ? tail.end + '/' + tail.step : '');
       // 同一文件没有新字节时无须反复读取未完成行；游标仍保留在该轮输入之前。
       store.setMetaValue(key, mark + '|' + (complete ? cursor : Number(offset) || 0));
     } catch (err) {
@@ -149,7 +166,9 @@ export function listTextResults(store: LedgerStore, args: ResultRequest): Result
   if (args.projectId) where.push('project_id=?');
   const rows = store.raw.prepare('SELECT ' + columns + ',body FROM text_results WHERE ' + where.join(' AND ') +
     byNewest + ' LIMIT 41 OFFSET ?').all(...(args.projectId ? [args.projectId] : []), args.offset ?? 0);
-  return { items: headers(rows.slice(0, 40)), more: rows.length > 40 };
+  const items = headers(rows.slice(0, 40)).map(item => item.attachments?.length &&
+    !store.getMetaValue('report_files:' + item.id) ? {...item, legacyMedia:true} : item);
+  return { items, more: rows.length > 40 };
 }
 
 export function getResult(store: LedgerStore, id: string) {

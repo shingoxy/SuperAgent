@@ -341,6 +341,8 @@ export function extractLiveActionSnapshot(
 
   for (const step of newSteps) {
     // 后台工具启动后主会话还会继续写步骤，完成通知按本会话的任务号逐个消除。
+    // 未收到结束通知的旧任务不能替新一轮提供存活证据。
+    if (step.type === 'USER_INPUT') background.clear();
     if (step.type === 'GENERIC' && step.status === 'RUNNING' &&
         step.content?.includes(`Tool is running as a background task with task id: ${conversationId}/task-${step.stepIndex}`)) {
       background.add(step.stepIndex);
@@ -432,7 +434,7 @@ export function extractLiveActionSnapshot(
   const failed = snapshot.status === 'ERROR' || snapshot.status === 'FAILED';
   const child = opts.hasActiveChild;
   const tool = snapshot.status === 'RUNNING' || background.size > 0;
-  const isStalled = Boolean(active && current && (approval || (quiet && !child && !tool && (pending || failed))));
+  const isStalled = Boolean(active && current && (approval || (quiet && (failed || (!child && !tool && pending)))));
   let runtimeHint: string | undefined;
   if (active) {
     if (isStalled) runtimeHint = approval ? '等待工具审批' : failed ? '步骤报错后尚未恢复' : '工具仍在等待启动';
