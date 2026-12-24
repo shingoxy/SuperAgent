@@ -270,7 +270,7 @@ describe('SQLite WAL ledger & state machine', () => {
       const row = inspectDb
         .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get() as { value: string };
-      expect(row.value).toBe('7');
+      expect(row.value).toBe('8');
 
       const asgCols = inspectDb.prepare('PRAGMA table_info(assignments)').all() as Array<{
         name: string;
@@ -757,6 +757,124 @@ describe('SQLite WAL ledger & state machine', () => {
       ).toBe(1);
     } finally {
       db.close();
+    }
+  });
+
+  it('uses SQLite indexes on hot queries (no full audits/bridge scan), skips redundant catalog writes, and keeps mutation token stable on lease self-renewal', () => {
+    const dbPath = makeTempDbPath();
+    // 构造模拟 v7 旧库（含已完成工单但无 ticket_dispatches 行），验证升至 v8 仅补索引而不误写历史工单
+    const v7Db = new DatabaseSync(dbPath);
+    v7Db.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
+      CREATE TABLE tickets (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, project_name TEXT NOT NULL,
+        title TEXT NOT NULL, goal TEXT NOT NULL, stage TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        heartbeat_interval_sec INTEGER NOT NULL DEFAULT 300, active_assignment_id TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE ticket_dispatches (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL UNIQUE,
+        access_mode TEXT NOT NULL, dispatch_state TEXT NOT NULL, payload TEXT, started_ms INTEGER
+      );
+      CREATE TABLE assignments (
+        id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, conversation_id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL, status TEXT NOT NULL, start_step_index INTEGER,
+        started_at TEXT NOT NULL, ended_at TEXT, last_heartbeat_at TEXT
+      );
+      CREATE TABLE reports (
+        id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, assignment_id TEXT, conversation_id TEXT NOT NULL,
+        kind TEXT NOT NULL, summary TEXT NOT NULL, progress_pct INTEGER, next_step TEXT,
+        verified_offline TEXT NOT NULL DEFAULT '[]', pending_external TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE audits (
+        id TEXT PRIMARY KEY, ticket_id TEXT, conversation_id TEXT NOT NULL, verdict TEXT NOT NULL,
+        evidence_json TEXT NOT NULL, notes TEXT NOT NULL, audited_at TEXT NOT NULL,
+        audit_tier TEXT NOT NULL DEFAULT 'rule_auto', deep_status TEXT NOT NULL DEFAULT 'none',
+        recommendation TEXT, requirement_summary TEXT, auditor_conversation_id TEXT,
+        risk_level TEXT NOT NULL DEFAULT 'low', risk_score INTEGER NOT NULL DEFAULT 0,
+        risk_reasons_json TEXT NOT NULL DEFAULT '[]', findings_json TEXT NOT NULL DEFAULT '[]'
+      );
+      INSERT INTO tickets VALUES ('t_v7', 'proj-v7', 'V7Proj', '历史进行中工单', 'goal', 'working/active', 0, 0, 300, 'a_v7', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z');
+    `);
+    v7Db.close();
+
+    const store = openLedgerDb(dbPath);
+    try {
+      expect(store.getMetaValue('schema_version')).toBe('8');
+      expect(
+        store.raw.prepare('SELECT COUNT(*) AS c FROM ticket_dispatches').get() as { c: number },
+      ).toEqual({ c: 0 });
+
+      // 验证关键热查询的 EXPLAIN QUERY PLAN 均命中索引，无全表 SCAN
+      const eqpAudits = store.raw
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT * FROM audits WHERE deep_status IN ('running', 'queued') ORDER BY audited_at DESC LIMIT 50",
+        )
+        .all()
+        .map((r) => String(r.detail ?? ''))
+        .join(' | ');
+      expect(eqpAudits).toContain('idx_audits_deep_status');
+      expect(eqpAudits).not.toContain('SCAN audits');
+
+      const eqpTextFinished = store.raw
+        .prepare("EXPLAIN QUERY PLAN SELECT id FROM text_results WHERE finished_at >= '2026-12-01T00:00:00Z'")
+        .all()
+        .map((r) => String(r.detail ?? ''))
+        .join(' | ');
+      expect(eqpTextFinished).toContain('idx_text_finished');
+
+      const eqpSummaryConv = store.raw
+        .prepare("EXPLAIN QUERY PLAN SELECT 1 FROM result_summaries WHERE conversation_id = 'c1' LIMIT 1")
+        .all()
+        .map((r) => String(r.detail ?? ''))
+        .join(' | ');
+      expect(eqpSummaryConv).toContain('idx_result_summaries_conv');
+
+      const eqpBridgeDir = store.raw
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT * FROM bridge_deliveries WHERE direction = 'to_worker' ORDER BY created_at DESC LIMIT 100",
+        )
+        .all()
+        .map((r) => String(r.detail ?? ''))
+        .join(' | ');
+      expect(eqpBridgeDir).toContain('idx_bridge_direction_created');
+      expect(eqpBridgeDir).not.toContain('SCAN bridge_deliveries');
+
+      // 验证 session_catalog 无变化更新跳过写入（WHERE 条件生效）
+      const entry = {
+        conversationId: 'conv-cat-1',
+        projectId: 'proj-1',
+        projectName: 'Proj1',
+        title: '标题 A',
+        preview: '摘要 A',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 4,
+        lastModifiedTime: '2026-12-24T01:00:00Z',
+        lastModifiedMs: 1798074000000,
+        notFullyIdle: false,
+        topics: ['test'],
+        indexedAt: '2026-12-24T01:00:00Z',
+      };
+      expect(store.upsertSessionCatalogEntry(entry)).toBe(true);
+      expect(store.upsertSessionCatalogEntry({ ...entry, indexedAt: '2026-12-24T02:00:00Z' })).toBe(
+        false,
+      );
+      expect(
+        store.upsertSessionCatalogEntry({ ...entry, stepCount: 6, indexedAt: '2026-12-24T03:00:00Z' }),
+      ).toBe(true);
+
+      // 验证同实例 lease 续期不改变 mutationToken，业务写入会立即改变 mutationToken
+      expect(store.acquireOrRenewWatcherLease('inst-tok', process.pid, 1000, 30_000).acquired).toBe(true);
+      const tok1 = store.getMutationToken();
+      expect(store.acquireOrRenewWatcherLease('inst-tok', process.pid, 5000, 30_000).acquired).toBe(true);
+      expect(store.getMutationToken()).toBe(tok1);
+      store.setMetaValue('ack_conv:test', '123');
+      expect(store.getMutationToken()).not.toBe(tok1);
+    } finally {
+      store.close();
     }
   });
 });

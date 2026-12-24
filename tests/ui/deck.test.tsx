@@ -22,7 +22,7 @@ import type {
   TicketDetailPayload,
   TicketRecord,
 } from '../../src/core/types.js';
-import { App } from '../../src/ui/App';
+import { App, computeAdaptiveRefreshSec } from '../../src/ui/App';
 import { applyDeckThemeSelection, applyThemeContext } from '../../src/ui/bridge';
 import { formatLocalClockTime } from '../../src/ui/time';
 import type {
@@ -4375,5 +4375,127 @@ describe('P3-4 Bridge Ops UI & top-bar alert', () => {
         wakeOnWorkerReady: true,
       }),
     });
+  });
+
+  it('adapts UI polling intervals by activity state and skips duplicate idle thread reloads on auto-poll ticks', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseIdle = makeMockState([makeCard('p1', 'IdleProj', 'idle', { withAudit: false })], 'global');
+      const idleState: DeckLiveState = {
+        ...baseIdle,
+        kpis: { ...baseIdle.kpis, activeConversations: 0 },
+      };
+      const baseAttention = makeMockState([makeCard('p1', 'AttProj', 'attention')], 'global');
+      const attentionState: DeckLiveState = {
+        ...baseAttention,
+        kpis: { ...baseAttention.kpis, activeConversations: 0 },
+      };
+      const workingState = makeMockState([makeCard('p1', 'WorkProj', 'working')], 'global');
+
+      expect(computeAdaptiveRefreshSec(null, 2)).toBe(2);
+      expect(computeAdaptiveRefreshSec(workingState, 2)).toBe(2);
+      expect(computeAdaptiveRefreshSec(attentionState, 2)).toBe(5);
+      expect(computeAdaptiveRefreshSec(idleState, 2)).toBe(20);
+
+      const staticThread: ConversationThreadPayload = {
+        conversationId: 'conv-master-idle',
+        title: 'SuperAgent 主控',
+        role: 'superagent',
+        primaryProjectId: null,
+        primaryProjectName: null,
+        linkedProjectIds: [],
+        linkedProjectNames: [],
+        isRunning: false,
+        fileExists: true,
+        turnCount: 1,
+        messages: [
+          {
+            id: 'u-1',
+            role: 'user',
+            text: '巡检',
+            stepIndex: 0,
+            timestamp: '2026-12-24T01:00:00Z',
+          },
+        ],
+        dispatchLinks: [],
+      };
+      const initialIdle: DeckLiveState = {
+        ...idleState,
+        settings: {
+          ...idleState.settings!,
+          masterConversationId: 'conv-master-idle',
+        },
+        superAgentThreads: [
+          {
+            conversationId: 'conv-master-idle',
+            title: 'SuperAgent 主控',
+            role: 'superagent',
+            primaryProjectId: null,
+            primaryProjectName: null,
+            linkedProjectIds: [],
+            linkedProjectNames: [],
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isRunning: false,
+            stepCount: 2,
+            lastModifiedTime: '2026-12-24T01:00:00Z',
+            lastModifiedMs: 1798074000000,
+            preview: '巡检',
+            dispatchedCount: 0,
+            turnCount: 1,
+          },
+        ],
+      };
+
+      const getLiveStateSpy = vi.fn(async () => initialIdle);
+      const mock = createMockBridge({
+        capabilities: { canCallTools: true, canMessage: true, canUpdateContext: true },
+        surfaceHint: 'global',
+        state: initialIdle,
+        getConversationThreadImpl: async () => staticThread,
+        getLiveStateImpl: getLiveStateSpy,
+      });
+
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const r = createRoot(host);
+      try {
+        await act(async () => {
+          r.render(
+            <App
+              bridgeFactory={() => mock.bridge}
+              initialState={initialIdle}
+              initialSurface="global"
+              initialCapabilities={{ canCallTools: true, canMessage: true, canUpdateContext: true }}
+              pollIntervalMs={2000}
+            />,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        expect(mock.getConversationThread).toHaveBeenCalledTimes(1);
+        const liveCallsStart = getLiveStateSpy.mock.calls.length;
+
+        // 空闲退避到 20s：前进 6 秒不应触发自动轮询
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(6_000);
+        });
+        expect(getLiveStateSpy.mock.calls.length).toBe(liveCallsStart);
+
+        // 再前进 14.5 秒（累计 20.5 秒）触发一次自动轮询，但主控线程摘要未变 -> 跳过 getConversationThread
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(14_500);
+        });
+        expect(getLiveStateSpy.mock.calls.length).toBe(liveCallsStart + 1);
+        expect(mock.getConversationThread).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => {
+          r.unmount();
+        });
+        host.remove();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

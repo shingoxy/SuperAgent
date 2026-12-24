@@ -1,10 +1,17 @@
-# SuperAgent Deck 1.0.2 (`superagent-deck`)
+# SuperAgent Deck 1.0.3 (`superagent-deck`)
 
 一个运行在 **Antigravity** 内部的多项目统一指挥官与嵌入式流光实时态势工作台（**MCP Server + MCP App UI + 定制 Agent + 轻量 Hook**）。
 
 本项目借鉴 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) 的设计哲学——**注意力最小化、Router/Worker 职责解耦、独立工单状态机、结构化上报与人工决策门**，专为单人同时统筹 **20+ 本地项目** 与并行高频会话而构建，集成了跨项目派单、独立证据二审、防忙丢 Outbox 事件桥与跨项目长期记忆。
 
 ---
+
+## 1.0.3 更新
+
+- **SQLite 索引与重复扫描消除**：账本升级至 Schema `v8`，为 `audits(deep_status, audited_at DESC)`、`text_results` 时间/未读分区、`result_summaries` 及 `bridge_deliveries(direction, created_at DESC)` 补齐索引；合并同周期僵尸二审回收与在途审核查询，消除每轮重复全表扫描。
+- **前后台共享实时状态与文字成果缓存**：`ui_get_live_state`、`open_deck`、`deck_overview` 与后台事件桥共享带变更令牌与外部文件元数据指纹的状态快照（活跃 `1.5s` / 空闲 `5s` TTL），写入操作即时失效；`textInbox` 剥离大字段正文按需回查并缓存。
+- **单轮只读连接复用与自适应轮询**：单轮刷新复用单个 `{ readOnly: true }` `conversation_summaries.db` 句柄并在结束时即刻关闭，同时下推时间窗过滤；前端默认「智能自适应」刷新（执行中 `2s` / 待处理 `5s` / 全空闲 `20s`，空闲未变主控线程跳过重复全文拉取，支持手动锁定与后台隐藏暂停），后台事件桥按活跃度在 `6s / 15s / 45s / 60s` 间自动退避。
+- **关闭事件桥快退与增量索引**：`watcherEnabled = false` 且无待办队列时跳过全量扫描；`session_catalog` 同步跳过无变化记录避免无效写入；`ui_bridge_control` 附带轻量进程级 `ioMetrics` 诊断计数（零新增 MCP 工具）。
 
 ## 1.0.2 更新
 
@@ -104,7 +111,7 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 | :--- | :--- |
 | **交互与表现层** | `agents/superagent.md`（`mainAgent`）、`agents/auditor.md`（只读 `subagent`）、`skills/superagent/SKILL.md`（`/superagent`）与单文件 MCP App UI `ui://superagent-deck/deck.html` |
 | **MCP 工具面** | 总计 **22 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **11 个仅前端可用工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview`、`ui_media_review`、`ui_text_results` |
-| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v6`**，零 C++ 原生依赖）：<br>**14 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`、`text_results`、`result_summaries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
+| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v8`**，零 C++ 原生依赖）：<br>**14 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`、`text_results`、`result_summaries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
 | **生命周期 Hook** | `dist/hook-lifecycle.mjs`（仅挂载 `SessionStart` 与 `Stop`，异步写状态并 fail-open 退出） |
 
 ### 三目录严格分离约定

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   checkFollowTarget, collectTextResults, currentReport, getResult, listTextResults, readTextResult,
-  requestResultSummary, textInbox, updateResultSummaries,
+  requestResultSummary, textInboxWithExpiry, updateResultSummaries, type TextInboxSnapshot,
 } from '../core/text-results.js';
 import fs from 'node:fs';
 import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia, reportAttachment } from '../core/media.js';
@@ -20,6 +21,7 @@ import {
   getConversationSummary,
   listConversationSummaries,
   searchConversationsFts,
+  withSummariesDb,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import { evaluateAuditRisk } from '../core/audit-risk.js';
@@ -27,6 +29,7 @@ import {
   evaluateAutoLlmAuditDecision,
   runAutoEvidenceAudit,
 } from '../core/auto-audit.js';
+import { getIoMetricsSnapshot, recordIoMetric } from '../core/io-metrics.js';
 import {
   fetchAvailableModels,
   resolveLanguageServerEndpoint,
@@ -96,6 +99,16 @@ import {
   sendSuperAgentMessage,
 } from './dispatch.js';
 import { buildConversationThread, buildLiveState, buildTicketDetail } from './live-state.js';
+import {
+  collectTrackedTranscriptSigs,
+  computeExternalSignature,
+  createLiveStateCache,
+  hasActiveWorkForCacheTtl,
+  LIVE_CACHE_ACTIVE_TTL_MS,
+  LIVE_CACHE_IDLE_TTL_MS,
+  overlayLiveView,
+  stripViewFields,
+} from './live-state-cache.js';
 
 export const APP_RESOURCE_URI = 'ui://superagent-deck/deck.html';
 const MAX_MODEL_TEXT_CHARS = 180_000;
@@ -254,6 +267,13 @@ export function createSuperAgentServer(
   let watcherLoop: WatcherLoopController | null = null;
   const inFlightLlmAudits = new Map<string, string>(); // convId -> projectId
   const pendingBgTasks = new Set<Promise<void>>();
+  const liveStateCache = createLiveStateCache();
+
+  const buildActiveAuditSig = (): string =>
+    [...inFlightLlmAudits.entries()]
+      .map(([cid, pid]) => `${cid}:${pid}`)
+      .sort()
+      .join(',');
 
   const trackBgTask = (task: Promise<void>): void => {
     pendingBgTasks.add(task);
@@ -426,6 +446,8 @@ export function createSuperAgentServer(
       store.setMetaValue(`llm_audit_dispatched:${convId}`, String(params.convLastModifiedMs));
     }
     inFlightLlmAudits.set(convId, params.projectId);
+    liveStateCache.invalidate();
+    watcherLoop?.notifyActivity?.();
     store.insertActivityEvent(convId, params.projectId, 'audit', {
       autoDeepDispatch: params.mode === 'auto',
       manualDeepDispatch: params.mode === 'manual',
@@ -512,6 +534,7 @@ export function createSuperAgentServer(
         }
       } finally {
         inFlightLlmAudits.delete(convId);
+        liveStateCache.invalidate();
       }
     })();
     trackBgTask(task);
@@ -531,6 +554,7 @@ export function createSuperAgentServer(
     currentSettings: DeckUserSettings,
     lsEndpoint: ResolvedLsEndpoint | null,
     nowMs = Date.now(),
+    summariesDb?: DatabaseSync | null,
   ): string | null => {
     const effectivePolicy =
       currentSettings.autoAuditPolicy ??
@@ -564,7 +588,7 @@ export function createSuperAgentServer(
       if (card.activeTicket && card.activeTicket.stage === 'person/review') {
         for (const asg of store.listAssignmentsByTicket(card.activeTicket.id)) {
           if (seenConvIds.has(asg.conversationId)) continue;
-          const summary = getConversationSummary(paths.summariesDbPath, asg.conversationId);
+          const summary = getConversationSummary(paths.summariesDbPath, asg.conversationId, summariesDb);
           if (summary && !summary.notFullyIdle && summary.stepCount >= 2) {
             seenConvIds.add(summary.conversationId);
             candidateConvs.unshift(summary);
@@ -645,11 +669,147 @@ export function createSuperAgentServer(
   };
 
   // 组装事件桥运行态摘要供 Deck 视图与状态接口共享
-  const getRuntimeBridgeStatus = (currentSettings: DeckUserSettings): DeckBridgeStatus =>
+  const getRuntimeBridgeStatus = (
+    currentSettings: DeckUserSettings,
+    leaseHeldOverride?: boolean,
+  ): DeckBridgeStatus =>
     buildBridgeStatusSummary(store, currentSettings, {
-      leaseHeld: watcherLoop?.isLeaseHeld() ?? false,
+      leaseHeld: leaseHeldOverride ?? (watcherLoop?.isLeaseHeld() ?? false),
       lastError: watcherLoop?.getLastError() ?? null,
     });
+
+  const buildBridgeRuntimeSig = (leaseHeldOverride?: boolean): string =>
+    `${leaseHeldOverride ?? (watcherLoop?.isLeaseHeld() ?? false)}:${watcherLoop?.getLastError() ?? ''}`;
+
+  // 前后台共享态势聚合：命中外部状态签名与 TTL 时直接返回，减少重复全表与宿主库扫描
+  const resolveSharedLiveState = async (req: {
+    readonly viewHint?: 'global' | 'aux_pane' | 'inline';
+    readonly stallThresholdSec?: number;
+    readonly nowMs?: number;
+    readonly includePostProcess: boolean;
+    readonly includeAvailableModels: boolean;
+  }): Promise<{
+    readonly live: DeckLiveState;
+    readonly textInbox?: DeckLiveState['textInbox'];
+  }> => {
+    const nowMs = req.nowMs ?? Date.now();
+    const stallThresholdSec = req.stallThresholdSec ?? 180;
+    const settings = loadDeckSettings(paths);
+    const lsEndpoint = await resolveLanguageServerEndpoint({
+      env,
+      daemonDir: paths.daemonDir,
+      fetchImpl: options.fetchImpl,
+    });
+
+    const preSig = computeExternalSignature({
+      store,
+      paths,
+      lsEndpoint,
+      env,
+      stallThresholdSec,
+      activeAuditSig: buildActiveAuditSig(),
+      bridgeRuntimeSig: buildBridgeRuntimeSig(),
+    });
+    const hit = liveStateCache.get(preSig, nowMs, req.includePostProcess);
+    if (hit) {
+      recordIoMetric('liveStateCacheHits');
+      const availableModels = req.includeAvailableModels
+        ? await fetchAvailableModels(lsEndpoint, options.fetchImpl)
+        : undefined;
+      return {
+        live: overlayLiveView(hit.baseLive, {
+          viewHint: req.viewHint,
+          availableModels,
+        }),
+        ...(req.includePostProcess ? { textInbox: hit.textInbox } : {}),
+      };
+    }
+
+    const built = withSummariesDb(paths.summariesDbPath, (summariesDb) => {
+      let recentConvs: readonly ConversationSummary[] = [];
+      const rawLive = buildLiveState(store, paths, {
+        stallThresholdSec,
+        nowMs,
+        env,
+        lsEndpoint,
+        settings,
+        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
+        bridgeStatus: getRuntimeBridgeStatus(settings),
+        summariesDb,
+        onRecentConversations: (rc) => {
+          recentConvs = rc;
+        },
+      });
+      let processedLive = rawLive;
+      let inboxSnap: TextInboxSnapshot | undefined;
+      if (req.includePostProcess) {
+        try {
+          collectTextResults(store, paths, rawLive, nowMs, {
+            summariesDb,
+            recentConversations: recentConvs,
+          });
+          updateResultSummaries(store, paths, settings, lsEndpoint, options.fetchImpl, summariesDb);
+        } catch {
+          // 单次文件读取失败时仍可打开上次已保存的成果。
+        }
+        const triggeredProjId = maybeTriggerAutoLlmAudit(
+          rawLive.projects,
+          settings,
+          lsEndpoint,
+          nowMs,
+          summariesDb,
+        );
+        maybeCleanupAuditorConversations(settings, lsEndpoint, nowMs);
+        if (triggeredProjId) {
+          processedLive = {
+            ...rawLive,
+            projects: rawLive.projects.map((p) =>
+              p.project.id === triggeredProjId ? { ...p, deepAuditRunning: true } : p,
+            ),
+          };
+        }
+        inboxSnap = textInboxWithExpiry(store, nowMs);
+      }
+      return { processedLive, inboxSnap };
+    });
+
+    recordIoMetric('liveStateBuilds');
+    const cleanBase = stripViewFields(built.processedLive);
+    // 在本轮所有写入副作用落盘后再采集签名入缓存，确保下一次无外部改动轮询可命中
+    const postSig = computeExternalSignature({
+      store,
+      paths,
+      lsEndpoint,
+      env,
+      stallThresholdSec,
+      activeAuditSig: buildActiveAuditSig(),
+      bridgeRuntimeSig: buildBridgeRuntimeSig(),
+    });
+    liveStateCache.set({
+      signature: postSig,
+      builtAtMs: nowMs,
+      ttlMs: hasActiveWorkForCacheTtl(store, cleanBase)
+        ? LIVE_CACHE_ACTIVE_TTL_MS
+        : LIVE_CACHE_IDLE_TTL_MS,
+      textInboxNextExpiryMs: built.inboxSnap?.nextExpiryMs ?? Infinity,
+      postProcessed: req.includePostProcess,
+      lsEndpoint,
+      baseLive: cleanBase,
+      ...(built.inboxSnap ? { textInbox: built.inboxSnap.value } : {}),
+      trackedTranscripts: collectTrackedTranscriptSigs(paths, cleanBase),
+    });
+
+    const availableModels = req.includeAvailableModels
+      ? await fetchAvailableModels(lsEndpoint, options.fetchImpl)
+      : undefined;
+    return {
+      live: overlayLiveView(cleanBase, {
+        viewHint: req.viewHint,
+        availableModels,
+      }),
+      ...(built.inboxSnap ? { textInbox: built.inboxSnap.value } : {}),
+    };
+  };
 
   // 把人工/主控拍板决策写入 Outbox 并尝试立即投递给原 Worker；忙态自动留队待空闲补发
   const enqueueAndAttemptWorkerDecision = async (input: {
@@ -753,22 +913,95 @@ export function createSuperAgentServer(
       fetchImpl: options.fetchImpl,
       pollIntervalMs: options.watcherPollIntervalMs,
       getActiveAuditProjectIds: () => new Set(inFlightLlmAudits.values()),
-      onLiveState: (live, currentSettings, lsEndpoint, nowMs) => {
+      getSharedLiveState: (nowMs, _currentSettings, lsEndpoint) => {
+        const sig = computeExternalSignature({
+          store,
+          paths,
+          lsEndpoint,
+          env,
+          stallThresholdSec: 180,
+          activeAuditSig: buildActiveAuditSig(),
+          bridgeRuntimeSig: buildBridgeRuntimeSig(true),
+        });
+        const hit = liveStateCache.get(sig, nowMs, true);
+        return hit ? hit.baseLive : null;
+      },
+      onWriteQueuePending: (lsEndpoint) => {
         if (lsEndpoint) advanceQueue();
+      },
+      onDeliveriesChanged: () => {
+        liveStateCache.invalidate();
+      },
+      onLiveState: (live, currentSettings, lsEndpoint, nowMs, extra) => {
+        if (extra?.fromSharedCache) {
+          if (lsEndpoint && store.hasWaitingTicketDispatches()) advanceQueue();
+          return;
+        }
+        if (lsEndpoint && store.hasWaitingTicketDispatches()) advanceQueue();
         try {
-          collectTextResults(store, paths, live, nowMs);
-          updateResultSummaries(store, paths, currentSettings, lsEndpoint, options.fetchImpl);
+          collectTextResults(store, paths, live, nowMs, {
+            summariesDb: extra?.summariesDb,
+            recentConversations: extra?.recentConversations,
+          });
+          updateResultSummaries(
+            store,
+            paths,
+            currentSettings,
+            lsEndpoint,
+            options.fetchImpl,
+            extra?.summariesDb,
+          );
         } catch {
           // 成果索引暂不可用时不阻塞事件桥，下次轮询重试。
         }
-        maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint, nowMs);
+        const triggeredProjId = maybeTriggerAutoLlmAudit(
+          live.projects,
+          currentSettings,
+          lsEndpoint,
+          nowMs,
+          extra?.summariesDb,
+        );
         maybeCleanupAuditorConversations(currentSettings, lsEndpoint, nowMs);
+        const processedLive = triggeredProjId
+          ? {
+              ...live,
+              projects: live.projects.map((p) =>
+                p.project.id === triggeredProjId ? { ...p, deepAuditRunning: true } : p,
+              ),
+            }
+          : live;
+        recordIoMetric('liveStateBuilds');
+        const cleanBase = stripViewFields(processedLive);
+        const inboxSnap = textInboxWithExpiry(store, nowMs);
+        const postSig = computeExternalSignature({
+          store,
+          paths,
+          lsEndpoint,
+          env,
+          stallThresholdSec: 180,
+          activeAuditSig: buildActiveAuditSig(),
+          bridgeRuntimeSig: buildBridgeRuntimeSig(true),
+        });
+        liveStateCache.set({
+          signature: postSig,
+          builtAtMs: nowMs,
+          ttlMs: hasActiveWorkForCacheTtl(store, cleanBase)
+            ? LIVE_CACHE_ACTIVE_TTL_MS
+            : LIVE_CACHE_IDLE_TTL_MS,
+          textInboxNextExpiryMs: inboxSnap.nextExpiryMs,
+          postProcessed: true,
+          lsEndpoint,
+          baseLive: cleanBase,
+          textInbox: inboxSnap.value,
+          trackedTranscripts: collectTrackedTranscriptSigs(paths, cleanBase),
+        });
+        return processedLive;
       },
     });
   }
 
   const mcpServer = new McpServer(
-    { name: 'superagent-deck', version: '1.0.2' },
+    { name: 'superagent-deck', version: '1.0.3' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -832,21 +1065,10 @@ export function createSuperAgentServer(
     },
     async (args) => {
       // 仅当调用方显式传入 viewHint 时才透传；否则留空交给前端按宿主能力识别 global vs aux_pane
-      const lsEndpoint = await resolveLanguageServerEndpoint({
-        env,
-        daemonDir: paths.daemonDir,
-        fetchImpl: options.fetchImpl,
-      });
-      const currentSettings = loadDeckSettings(paths);
-      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
-      const live = buildLiveState(store, paths, {
+      const { live } = await resolveSharedLiveState({
         ...(args.viewHint ? { viewHint: args.viewHint } : {}),
-        env,
-        lsEndpoint,
-        settings: currentSettings,
-        availableModels,
-        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
-        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
+        includePostProcess: false,
+        includeAvailableModels: true,
       });
       const text = clampToolText(
         [
@@ -890,21 +1112,10 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
-      const lsEndpoint = await resolveLanguageServerEndpoint({
-        env,
-        daemonDir: paths.daemonDir,
-        fetchImpl: options.fetchImpl,
-      });
-      const currentSettings = loadDeckSettings(paths);
-      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
-      const live = buildLiveState(store, paths, {
+      const { live } = await resolveSharedLiveState({
         viewHint: 'inline',
-        env,
-        lsEndpoint,
-        settings: currentSettings,
-        availableModels,
-        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
-        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
+        includePostProcess: false,
+        includeAvailableModels: true,
       });
       const limit = args.limit ?? 5;
       const filter = args.filter ?? 'all';
@@ -1074,6 +1285,8 @@ export function createSuperAgentServer(
           defaultModels: currentSettings.models,
           attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
         });
+        liveStateCache.invalidate();
+        watcherLoop?.notifyActivity?.();
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(result, null, 2)) }],
           structuredContent: modelPayload(result),
@@ -1531,6 +1744,8 @@ export function createSuperAgentServer(
         ...(reviseDelivery ? { reviseDelivery } : {}),
         ...(reviseEscalation ? { reviseEscalation } : {}),
       };
+      liveStateCache.invalidate();
+      watcherLoop?.notifyActivity?.();
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify({
           ...payload, audit: auditRecord ? { ...auditRecord, evidence: undefined } : null,
@@ -1751,6 +1966,8 @@ export function createSuperAgentServer(
         acknowledgedConversations,
         ...(workerDelivery ? { workerDelivery } : {}),
       };
+      liveStateCache.invalidate();
+      watcherLoop?.notifyActivity?.();
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
         structuredContent: modelPayload(payload),
@@ -1895,6 +2112,8 @@ export function createSuperAgentServer(
           ...(registered.length ? { artifacts: registered } : {}),
           ...(autoAudit ? { audit: autoAudit } : {}),
         };
+        liveStateCache.invalidate();
+        watcherLoop?.notifyActivity?.();
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
           structuredContent: modelPayload(payload),
@@ -1952,6 +2171,8 @@ export function createSuperAgentServer(
           });
           return { ticket: updatedTicket, attention };
         });
+        liveStateCache.invalidate();
+        watcherLoop?.notifyActivity?.();
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
           structuredContent: modelPayload(payload),
@@ -1980,42 +2201,15 @@ export function createSuperAgentServer(
       },
     },
     async (args) => {
-      const lsEndpoint = await resolveLanguageServerEndpoint({
-        env,
-        daemonDir: paths.daemonDir,
-        fetchImpl: options.fetchImpl,
-      });
-      const currentSettings = loadDeckSettings(paths);
-      const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
-      const live = buildLiveState(store, paths, {
+      const { live, textInbox } = await resolveSharedLiveState({
         viewHint: args.viewHint,
         stallThresholdSec: args.stallThresholdSec,
-        env,
-        lsEndpoint,
-        settings: currentSettings,
-        availableModels,
-        activeAuditProjectIds: new Set(inFlightLlmAudits.values()),
-        bridgeStatus: getRuntimeBridgeStatus(currentSettings),
+        includePostProcess: true,
+        includeAvailableModels: true,
       });
-      try {
-        collectTextResults(store, paths, live);
-        updateResultSummaries(store, paths, currentSettings, lsEndpoint, options.fetchImpl);
-      } catch {
-        // 单次文件读取失败时仍可打开上次已保存的成果。
-      }
-      const triggeredProjId = maybeTriggerAutoLlmAudit(live.projects, currentSettings, lsEndpoint);
-      maybeCleanupAuditorConversations(currentSettings, lsEndpoint);
-      const liveOut = triggeredProjId
-        ? {
-            ...live,
-            projects: live.projects.map((p) =>
-              p.project.id === triggeredProjId ? { ...p, deepAuditRunning: true } : p,
-            ),
-          }
-        : live;
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { ...liveOut, textInbox: textInbox(store) },
+        structuredContent: { ...live, textInbox },
       };
     },
   );
@@ -2049,12 +2243,14 @@ export function createSuperAgentServer(
       if (args.action === 'mark') {
         store.raw.prepare('UPDATE text_results SET read_at=? WHERE id=?')
           .run(args.unread ? null : new Date().toISOString(), item.id);
+        liveStateCache.invalidate();
         return done({});
       }
       const settings = loadDeckSettings(paths);
       if (args.action === 'summarize') {
         const endpoint = await resolveLanguageServerEndpoint({ env, daemonDir: paths.daemonDir, fetchImpl: options.fetchImpl });
         await requestResultSummary(store, endpoint, item.id, args.model || settings.summaryModel || 'flash', options.fetchImpl);
+        liveStateCache.invalidate();
         return done({ notice: '总结已提交，可稍后回来查看。' });
       }
       if (!args.message) throw new Error('请输入追问内容');
@@ -2067,6 +2263,8 @@ export function createSuperAgentServer(
         canSendFollowUp: () => { checkFollowTarget(store, paths, item); return true; },
       });
       if (!sent.delivered) throw new Error(sent.error || '发送失败，请稍后再试');
+      liveStateCache.invalidate();
+      watcherLoop?.notifyActivity?.();
       return done({ notice: '已发送到原会话，回复将作为新成果展示。' });
     } catch (err) {
       return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
@@ -2109,6 +2307,9 @@ export function createSuperAgentServer(
       if (!id && action !== 'list' && action !== 'discover') throw new Error('缺少成果 ID');
       const result = await mediaAction(store, action === 'list' ? [] : loadProjects(paths.projectsDir),
         { ...args, id: id!, offset, note: args.note ?? '', action }, paths.brainDir);
+      if (action !== 'list' && action !== 'read' && action !== 'thumbnail' && action !== 'frames' && action !== 'open') {
+        liveStateCache.invalidate();
+      }
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ...result } };
     } catch (err) {
       return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
@@ -2211,7 +2412,11 @@ export function createSuperAgentServer(
           }
         }
         const deleted = ticket ? store.deleteTicket(ticket.id) : false;
-        if (deleted) advanceQueue();
+        if (deleted) {
+          advanceQueue();
+          liveStateCache.invalidate();
+          watcherLoop?.notifyActivity?.();
+        }
         return {
           content: [{ type: 'text', text: deleted ? 'deleted' : 'not_found' }],
           structuredContent: { deleted, ticketId: ticket?.id ?? null },
@@ -2261,6 +2466,7 @@ export function createSuperAgentServer(
           riskScore: risk.riskScore,
           notes: audit.notes,
         });
+        liveStateCache.invalidate();
         return {
           content: [{ type: 'text', text: 'reaudited' }],
           structuredContent: { audit, evidence } as unknown as Record<string, unknown>,
@@ -2295,6 +2501,7 @@ export function createSuperAgentServer(
           conversationId: convId,
           note: args.note ?? null,
         });
+        liveStateCache.invalidate();
         return {
           content: [{ type: 'text', text: 'acknowledged' }],
           structuredContent: { acknowledged: true, conversationId: convId, ackTs },
@@ -2468,6 +2675,8 @@ export function createSuperAgentServer(
         'report',
         { controlAction: action, ticketId: ticket!.id, note: args.note ?? null },
       );
+      liveStateCache.invalidate();
+      watcherLoop?.notifyActivity?.();
 
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -2545,6 +2754,8 @@ export function createSuperAgentServer(
             String(Math.max(Date.now(), conv?.lastModifiedMs ?? 0)),
           );
         }
+        liveStateCache.invalidate();
+        watcherLoop?.notifyActivity?.();
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           structuredContent: result as unknown as Record<string, unknown>,
@@ -2717,6 +2928,7 @@ export function createSuperAgentServer(
         );
 
         const payload = { memory, stats: store.getMemoryStats() };
+        liveStateCache.invalidate();
         return {
           content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
           structuredContent: modelPayload(payload),
@@ -2752,6 +2964,7 @@ export function createSuperAgentServer(
       const report = syncAllLocalMemoriesAndSessions(store, paths, {
         includeCodex: args.includeCodex ?? true,
       });
+      liveStateCache.invalidate();
       const payload = { report, stats: store.getMemoryStats() };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
@@ -2797,6 +3010,7 @@ export function createSuperAgentServer(
           const report = syncAllLocalMemoriesAndSessions(store, paths, {
             includeCodex: args.includeCodex ?? true,
           });
+          liveStateCache.invalidate();
           const payload = { report, stats: store.getMemoryStats() };
           return {
             content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -2819,6 +3033,7 @@ export function createSuperAgentServer(
               content: [{ type: 'text', text: `未找到记忆条目: ${memoryId}` }],
             };
           }
+          liveStateCache.invalidate();
           const payload = { memory: updated, stats: store.getMemoryStats() };
           return {
             content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -2849,6 +3064,7 @@ export function createSuperAgentServer(
           verificationTier: 'user_stated',
           sourceType: 'user_deck',
         });
+        liveStateCache.invalidate();
         const payload = { memory, stats: store.getMemoryStats() };
         return {
           content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -3056,6 +3272,10 @@ export function createSuperAgentServer(
           fetchImpl: options.fetchImpl,
         });
         const availableModels = await fetchAvailableModels(lsEndpoint, options.fetchImpl);
+        liveStateCache.invalidate();
+        if (nextSettings.watcherEnabled !== false) {
+          watcherLoop?.notifyActivity?.();
+        }
         const payload = {
           settings: nextSettings,
           availableModels,
@@ -3169,10 +3389,17 @@ export function createSuperAgentServer(
           limit: args.limit ?? (args.action === 'list_deliveries' ? 50 : 20),
         });
         const bridgeStatus = getRuntimeBridgeStatus(currentSettings);
+        if (args.action !== 'status' && args.action !== 'list_deliveries') {
+          liveStateCache.invalidate();
+          if (currentSettings.watcherEnabled !== false || args.action === 'flush' || args.action === 'retry') {
+            watcherLoop?.notifyActivity?.();
+          }
+        }
         const payload = {
           bridgeStatus,
           policy,
           deliveries,
+          ioMetrics: getIoMetricsSnapshot(),
           ...(flushResult ? { flushResult } : {}),
           ...(retryOutcome ? { retryOutcome } : {}),
         };

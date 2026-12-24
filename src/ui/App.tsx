@@ -124,6 +124,32 @@ interface ActiveEventFlow {
   readonly label: string;
 }
 
+// 根据当前任务活跃度自适应调整前端轮询周期：Worker 执行中保持 2s，仅待拍板/审核降至 5s，全空闲退避至 20s
+export function computeAdaptiveRefreshSec(
+  liveState: DeckLiveState | null,
+  baseSec = 2,
+): number {
+  const safeBase = Math.max(2, Math.round(baseSec));
+  if (!liveState) return safeBase;
+  const hasRunningWork =
+    liveState.kpis.working > 0 ||
+    liveState.kpis.activeConversations > 0 ||
+    liveState.projects.some((p) => p.deepAuditRunning);
+  if (hasRunningWork) return safeBase;
+
+  const hasPendingAttention =
+    liveState.kpis.needsMyAction > 0 ||
+    liveState.kpis.attention > 0 ||
+    liveState.kpis.blockedOrStalled > 0 ||
+    liveState.kpis.review > 0 ||
+    (liveState.mediaPending?.length ?? 0) > 0 ||
+    (liveState.textInbox?.unread ?? 0) > 0 ||
+    (liveState.bridgeStatus?.pendingCount ?? 0) > 0;
+  if (hasPendingAttention) return Math.max(safeBase, 5);
+
+  return Math.max(safeBase, 20);
+}
+
 export const App: React.FC<AppProps> = ({
   bridgeFactory = createMcpAppBridge,
   initialState,
@@ -148,8 +174,11 @@ export const App: React.FC<AppProps> = ({
   const [auxTab, setAuxTab] = useState<'workers' | 'auditor'>('workers');
   const [showIdle, setShowIdle] = useState(false);
   const [idleSearch, setIdleSearch] = useState('');
-  const [refreshSec, setRefreshSec] = useState<number>(() =>
-    pollIntervalMs > 0 ? Math.max(2, Math.round(pollIntervalMs / 1000)) : 5,
+  const baseRefreshSec = pollIntervalMs > 0 ? Math.max(2, Math.round(pollIntervalMs / 1000)) : 5;
+  const [refreshMode, setRefreshMode] = useState<'auto' | number>('auto');
+  const effectiveRefreshSec = useMemo(
+    () => (refreshMode === 'auto' ? computeAdaptiveRefreshSec(liveState, baseRefreshSec) : refreshMode),
+    [refreshMode, liveState, baseRefreshSec],
   );
   const [isPaused, setIsPaused] = useState(false);
   const [isHidden, setIsHidden] = useState(() =>
@@ -237,31 +266,48 @@ export const App: React.FC<AppProps> = ({
   } | null>(null);
   const userClearedThreadRef = useRef(false);
   const activeThreadReqRef = useRef(0);
+  const activeThreadRef = useRef<ConversationThreadPayload | null>(activeThread);
+  activeThreadRef.current = activeThread;
+  const liveStateRef = useRef<DeckLiveState | null>(liveState);
+  liveStateRef.current = liveState;
+  const loadedThreadSigRef = useRef<string | null>(null);
   const liveStateSeqRef = useRef(0);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const loadConversationThread = useCallback(async (conversationId: string, silent = false) => {
-    const bridge = bridgeRef.current;
-    if (!bridge || !conversationId) return;
-    const reqId = (activeThreadReqRef.current += 1);
-    if (!silent) setThreadLoading(true);
-    try {
-      const payload = await bridge.getConversationThread({ conversationId, maxMessages: 40 });
-      if (activeThreadReqRef.current === reqId && activeThreadIdRef.current === conversationId) {
-        setActiveThread(payload);
+  const loadConversationThread = useCallback(
+    async (conversationId: string, silent = false, expectedSig?: string | null) => {
+      const bridge = bridgeRef.current;
+      if (!bridge || !conversationId) return;
+      const reqId = (activeThreadReqRef.current += 1);
+      if (!silent) setThreadLoading(true);
+      try {
+        const payload = await bridge.getConversationThread({ conversationId, maxMessages: 40 });
+        if (activeThreadReqRef.current === reqId && activeThreadIdRef.current === conversationId) {
+          setActiveThread(payload);
+          const matchedSummary = liveStateRef.current?.superAgentThreads?.find(
+            (t) => t.conversationId === conversationId,
+          );
+          const resolvedSig =
+            expectedSig ??
+            (matchedSummary
+              ? `${matchedSummary.conversationId}|${matchedSummary.lastModifiedMs}|${matchedSummary.stepCount}|${matchedSummary.isRunning}|${matchedSummary.dispatchedCount}`
+              : null);
+          loadedThreadSigRef.current = resolvedSig;
+        }
+      } catch {
+        // 上下文查询异常时保留既有展示，待下次同步重试
+      } finally {
+        if (!silent && activeThreadReqRef.current === reqId) {
+          setThreadLoading(false);
+        }
       }
-    } catch {
-      // 上下文查询异常时保留既有展示，待下次同步重试
-    } finally {
-      if (!silent && activeThreadReqRef.current === reqId) {
-        setThreadLoading(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const refreshLiveState = useCallback(
-    async (hint?: DeckSurface) => {
+    async (hint?: DeckSurface, opts?: { readonly autoPoll?: boolean }) => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const reqSeq = (liveStateSeqRef.current += 1);
@@ -270,8 +316,24 @@ export const App: React.FC<AppProps> = ({
         if (liveStateSeqRef.current !== reqSeq) return;
         setLiveState(next);
         setErrorMsg(null);
-        if (surfaceRef.current === 'global' && activeThreadIdRef.current) {
-          void loadConversationThread(activeThreadIdRef.current, true);
+        const targetTid = activeThreadIdRef.current;
+        if (surfaceRef.current === 'global' && targetTid) {
+          const summary = next.superAgentThreads?.find((t) => t.conversationId === targetTid);
+          const summarySig = summary
+            ? `${summary.conversationId}|${summary.lastModifiedMs}|${summary.stepCount}|${summary.isRunning}|${summary.dispatchedCount}`
+            : null;
+          const alreadyLoadedSameConv = activeThreadRef.current?.conversationId === targetTid;
+          // 仅自动后台轮询时对空闲且摘要未变化的主控线程跳过重复拉取；手动点击立即刷新或变更操作仍强制刷新
+          const shouldSkipThreadReload = Boolean(
+            opts?.autoPoll &&
+              alreadyLoadedSameConv &&
+              summary &&
+              !summary.isRunning &&
+              loadedThreadSigRef.current === summarySig,
+          );
+          if (!shouldSkipThreadReload) {
+            void loadConversationThread(targetTid, true, summarySig);
+          }
         }
       } catch (err) {
         if (liveStateSeqRef.current === reqSeq) {
@@ -375,10 +437,10 @@ export const App: React.FC<AppProps> = ({
       return;
     }
     const timer = window.setInterval(() => {
-      void refreshLiveState();
-    }, refreshSec * 1000);
+      void refreshLiveState(undefined, { autoPoll: true });
+    }, effectiveRefreshSec * 1000);
     return () => window.clearInterval(timer);
-  }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, refreshSec, refreshLiveState]);
+  }, [isHidden, isPaused, surface, capabilities.canCallTools, pollIntervalMs, effectiveRefreshSec, refreshLiveState]);
 
   useEffect(() => {
     const serverMode = liveState?.settings?.themeMode;
@@ -1619,13 +1681,17 @@ export const App: React.FC<AppProps> = ({
             <select
               className="tree-select"
               aria-label="刷新间隔"
-              value={refreshSec}
-              onChange={(e) => setRefreshSec(Number(e.target.value))}
+              value={refreshMode === 'auto' ? 'auto' : String(refreshMode)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setRefreshMode(val === 'auto' ? 'auto' : Number(val));
+              }}
             >
-              <option value={2}>每 2 秒刷新</option>
-              <option value={5}>每 5 秒刷新</option>
-              <option value={15}>每 15 秒刷新</option>
-              <option value={30}>每 30 秒刷新</option>
+              <option value="auto">{`智能自适应 (${effectiveRefreshSec}s)`}</option>
+              <option value="2">每 2 秒刷新</option>
+              <option value="5">每 5 秒刷新</option>
+              <option value="15">每 15 秒刷新</option>
+              <option value="30">每 30 秒刷新</option>
             </select>
             <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
               {isPaused ? '继续' : '暂停'}
@@ -1651,6 +1717,7 @@ export const App: React.FC<AppProps> = ({
         embedded && composerMode === 'chat'
           ? (convId) => {
               userClearedThreadRef.current = convId === null;
+              loadedThreadSigRef.current = null;
               setActiveThreadId(convId);
               if (!convId) setActiveThread(null);
             }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { recordIoMetric } from './io-metrics.js';
 import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
@@ -98,19 +99,40 @@ function computeActiveDbPath(defaultDbPath: string, storageDir: string | null): 
   return path.join(storageDir, 'superagent.db');
 }
 
-// 读取用户授权状态、自定义 Memory 存储目录及三角色默认模型配置（缺省 fail-open）
+const settingsCache = new Map<
+  string,
+  { readonly sig: string; readonly defaultDbPath: string; readonly settings: DeckUserSettings }
+>();
+
+function statSettingsSig(settingsPath: string): string {
+  try {
+    const st = fs.statSync(settingsPath);
+    return `${st.size}:${st.mtimeMs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+// 读取用户授权状态、自定义 Memory 存储目录及三角色默认模型配置（缺省 fail-open，命中 stat 未变时复用缓存）
 export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
   const settingsPath = getSettingsFilePath(paths.dataDir);
+  const sig = statSettingsSig(settingsPath);
+  const cached = settingsCache.get(settingsPath);
+  if (cached && cached.sig === sig && cached.defaultDbPath === paths.superagentDbPath) {
+    recordIoMetric('settingsCacheHits');
+    return cached.settings;
+  }
+
   let raw: PersistedSettingsFile = {};
-  try {
-    if (fs.existsSync(settingsPath)) {
+  if (sig !== 'missing') {
+    try {
       const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         raw = parsed as PersistedSettingsFile;
       }
+    } catch {
+      raw = {};
     }
-  } catch {
-    raw = {};
   }
 
   const consent: MemoryConsentStatus =
@@ -142,7 +164,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     auditor: normalizeModelId(raw.models?.auditor, DEFAULT_ROLE_MODELS.auditor),
   };
 
-  return {
+  const resolved: DeckUserSettings = {
     autoTextSummary: raw.autoTextSummary === true,
     summaryEnabledAt: raw.autoTextSummary === true && typeof raw.summaryEnabledAt === 'string' ? raw.summaryEnabledAt : null,
     summaryModel: normalizeModelId(raw.summaryModel, 'flash'),
@@ -161,6 +183,16 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     themeMode,
     models,
   };
+  if (settingsCache.size >= 32) {
+    const oldest = settingsCache.keys().next().value;
+    if (oldest) settingsCache.delete(oldest);
+  }
+  settingsCache.set(settingsPath, {
+    sig,
+    defaultDbPath: paths.superagentDbPath,
+    settings: resolved,
+  });
+  return resolved;
 }
 
 // 校验并持久化 settings.json（空字符串存储目录表示还原默认插件数据目录）
@@ -263,15 +295,7 @@ export function saveDeckSettings(
     models: nextModels,
   };
 
-  fs.mkdirSync(paths.dataDir, { recursive: true });
-  if (persist) {
-    const target = getSettingsFilePath(paths.dataDir);
-    const tmp = target + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(toPersist, null, 2), 'utf8');
-    fs.renameSync(tmp, target);
-  }
-
-  return {
+  const nextSettings: DeckUserSettings = {
     ...summarySettings,
     memoryConsent: nextConsent,
     memoryConsentAt: nextConsentAt,
@@ -288,6 +312,21 @@ export function saveDeckSettings(
     themeMode: nextThemeMode,
     models: nextModels,
   };
+
+  fs.mkdirSync(paths.dataDir, { recursive: true });
+  if (persist) {
+    const target = getSettingsFilePath(paths.dataDir);
+    const tmp = target + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(toPersist, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
+    settingsCache.set(target, {
+      sig: statSettingsSig(target),
+      defaultDbPath: paths.superagentDbPath,
+      settings: nextSettings,
+    });
+  }
+
+  return nextSettings;
 }
 
 export function isSameFsPath(a: string, b: string): boolean {

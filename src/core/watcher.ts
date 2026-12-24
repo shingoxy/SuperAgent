@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
-import { listConversationSummaries } from './antigravity-read.js';
+import type { DatabaseSync } from 'node:sqlite';
+import { listConversationSummaries, withSummariesDb } from './antigravity-read.js';
 import { recoverStaleDeepAudits } from './auto-audit.js';
 import { appendBridgeLog, sanitizeBridgeLogText } from './bridge-log.js';
 import type { LedgerStore } from './db.js';
+import { recordIoMetric } from './io-metrics.js';
 import { resolveLanguageServerEndpoint, type ResolvedLsEndpoint } from './ls-discovery.js';
 import { extractTopicsFromText, matchProjectForPathOrText } from './memory-sync.js';
 import { createOutsideProject, loadProjects } from './projects.js';
@@ -10,11 +12,13 @@ import { isOpenStage } from './ticket-stage.js';
 import { loadDeckSettings } from './settings.js';
 import type {
   BridgeDeliveryRecord,
+  ConversationSummary,
   DeckBridgeStatus,
   DeckLiveState,
   DeckUserSettings,
   ProjectInfo,
   ResolvedPaths,
+  SessionCatalogRecord,
   WatcherPolicy,
 } from './types.js';
 import { checkConversationBusy, sendSuperAgentMessage } from '../mcp/dispatch.js';
@@ -56,7 +60,19 @@ export interface WatcherRuntimeContext {
     settings: DeckUserSettings,
     lsEndpoint: ResolvedLsEndpoint | null,
     nowMs: number,
-  ) => void;
+    extra?: {
+      readonly summariesDb?: DatabaseSync | null;
+      readonly recentConversations?: readonly ConversationSummary[];
+      readonly fromSharedCache?: boolean;
+    },
+  ) => DeckLiveState | void;
+  readonly getSharedLiveState?: (
+    nowMs: number,
+    settings: DeckUserSettings,
+    lsEndpoint: ResolvedLsEndpoint | null,
+  ) => DeckLiveState | null;
+  readonly onWriteQueuePending?: (lsEndpoint: ResolvedLsEndpoint | null) => void;
+  readonly onDeliveriesChanged?: () => void;
   readonly lastCatalogSyncMs?: number;
   readonly onCatalogSynced?: (nowMs: number) => void;
 }
@@ -91,7 +107,56 @@ export interface WatcherLoopController {
   isLeaseHeld(): boolean;
   getLastError(): string | null;
   runOnce(): Promise<WatcherTickResult>;
+  notifyActivity?(): void;
   stop(): void;
+}
+
+export interface AdaptiveWatcherIntervalInput {
+  readonly watcherEnabled: boolean;
+  readonly policyPollIntervalSec: number;
+  readonly liveState: DeckLiveState | null;
+  readonly enqueuedCount?: number;
+  readonly deferredCount?: number;
+  readonly hasPendingDeliveries?: boolean;
+  readonly hasWaitingDispatches?: boolean;
+}
+
+// 依据当前项目活跃度与队列深度计算后台 Watcher 自适应巡检间隔，空闲时安全退避降低读盘
+export function computeAdaptiveWatcherIntervalMs(input: AdaptiveWatcherIntervalInput): number {
+  const baseMs = Math.max(2, input.policyPollIntervalSec) * 1000;
+  if (!input.watcherEnabled && !input.hasPendingDeliveries && !input.hasWaitingDispatches) {
+    return Math.max(baseMs, 60_000);
+  }
+  if (
+    (input.enqueuedCount ?? 0) > 0 ||
+    (input.deferredCount ?? 0) > 0 ||
+    input.hasPendingDeliveries ||
+    input.hasWaitingDispatches
+  ) {
+    return baseMs;
+  }
+  const live = input.liveState;
+  if (!live) {
+    return Math.max(baseMs, 45_000);
+  }
+  if (
+    live.kpis.working > 0 ||
+    live.kpis.activeConversations > 0 ||
+    live.projects.some((p) => p.deepAuditRunning)
+  ) {
+    return baseMs;
+  }
+  if (
+    live.kpis.needsMyAction > 0 ||
+    live.kpis.attention > 0 ||
+    live.kpis.review > 0 ||
+    live.kpis.blockedOrStalled > 0 ||
+    (live.mediaPending?.length ?? 0) > 0 ||
+    (live.textInbox?.unread ?? 0) > 0
+  ) {
+    return Math.max(baseMs, 15_000);
+  }
+  return Math.max(baseMs, 45_000);
 }
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -772,11 +837,12 @@ export async function flushPendingBridgeDeliveries(
   };
 }
 
-// 轻量增量同步最近活跃的顶级会话至 session_catalog（不扫描磁盘 Codex 文件）
+// 轻量增量同步最近活跃的顶级会话至 session_catalog（不扫描磁盘 Codex 文件；无变化行跳过 SQLite 写入）
 export function syncRecentSessionCatalog(
   store: LedgerStore,
   paths: ResolvedPaths,
   nowMs = Date.now(),
+  summariesDb?: DatabaseSync | null,
 ): number {
   const loadedProjects = loadProjects(paths.projectsDir);
   const outside = createOutsideProject();
@@ -787,9 +853,28 @@ export function syncRecentSessionCatalog(
   const recent = listConversationSummaries(paths.summariesDbPath, {
     includeSubagents: false,
     limit: 30,
+    db: summariesDb,
   });
+  if (recent.length === 0) return 0;
+
+  const placeholders = recent.map(() => '?').join(',');
+  const existingRows = store.raw
+    .prepare(
+      `SELECT conversation_id, project_id, project_name, title, preview, status,
+              step_count, last_modified_time, last_modified_ms, not_fully_idle, topics_json
+       FROM session_catalog
+       WHERE conversation_id IN (${placeholders})`,
+    )
+    .all(...recent.map((c) => c.conversationId)) as Array<Record<string, unknown>>;
+  const existingById = new Map<string, Record<string, unknown>>();
+  for (const row of existingRows) {
+    existingById.set(String(row.conversation_id), row);
+  }
+
   const nowIso = new Date(nowMs).toISOString();
-  let count = 0;
+  const dirtyEntries: SessionCatalogRecord[] = [];
+  let unchangedCount = 0;
+
   for (const c of recent) {
     let proj: ProjectInfo | null =
       c.projectId && c.projectId !== 'outside-of-project'
@@ -804,7 +889,7 @@ export function syncRecentSessionCatalog(
       );
     }
     const finalProj = proj ?? outside;
-    store.upsertSessionCatalogEntry({
+    const entry: SessionCatalogRecord = {
       conversationId: c.conversationId,
       projectId: finalProj.id,
       projectName: finalProj.name,
@@ -817,10 +902,45 @@ export function syncRecentSessionCatalog(
       notFullyIdle: c.notFullyIdle,
       topics: extractTopicsFromText(`${c.title} ${c.preview}`),
       indexedAt: nowIso,
-    });
-    count += 1;
+    };
+
+    const existing = existingById.get(entry.conversationId);
+    if (
+      existing &&
+      String(existing.project_id) === entry.projectId &&
+      String(existing.project_name) === entry.projectName &&
+      String(existing.title) === entry.title &&
+      String(existing.preview) === entry.preview &&
+      String(existing.status) === entry.status &&
+      Number(existing.step_count) === entry.stepCount &&
+      String(existing.last_modified_time) === entry.lastModifiedTime &&
+      Number(existing.last_modified_ms) === entry.lastModifiedMs &&
+      Boolean(existing.not_fully_idle) === entry.notFullyIdle &&
+      String(existing.topics_json) === JSON.stringify(entry.topics)
+    ) {
+      unchangedCount += 1;
+      continue;
+    }
+
+    dirtyEntries.push(entry);
   }
-  return count;
+
+  if (dirtyEntries.length === 0) {
+    recordIoMetric('sessionCatalogSkips', unchangedCount);
+    return 0;
+  }
+
+  let written = 0;
+  store.writeAtomic(() => {
+    for (const entry of dirtyEntries) {
+      if (store.upsertSessionCatalogEntry(entry)) {
+        written += 1;
+      }
+    }
+  });
+  if (written > 0) recordIoMetric('sessionCatalogWrites', written);
+  if (unchangedCount > 0) recordIoMetric('sessionCatalogSkips', unchangedCount);
+  return written;
 }
 
 function enqueueHighPriorityEvents(
@@ -982,35 +1102,101 @@ function enqueueHighPriorityEvents(
   return enqueued;
 }
 
-// 执行单轮事件桥巡检：抢占单活租约 -> 脱离 UI 跑实时状态与自动对拍 -> 入队高优异常 -> 冲刷 Outbox
+// 执行单轮事件桥巡检：抢占单活租约 -> 按开关/共享缓存获取实时状态 -> 入队高优异常 -> 冲刷 Outbox
 export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<WatcherTickResult> {
+  const emptyFlush: FlushDeliveriesResult = {
+    sentCount: 0,
+    deferredCount: 0,
+    suppressedCount: 0,
+    skippedCount: 0,
+    failedCount: 0,
+    lastError: null,
+  };
   const nowMs = ctx.nowMs ?? Date.now();
   const ownerPid = ctx.ownerPid ?? process.pid;
+  const ttl = ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
   const leaseRes = ctx.store.acquireOrRenewWatcherLease(
     ctx.instanceId,
     ownerPid,
     nowMs,
-    ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
+    ttl,
   );
   if (!leaseRes.acquired) {
     return {
       leaseHeld: false,
       enqueuedCount: 0,
-      flush: {
-        sentCount: 0,
-        deferredCount: 0,
-        suppressedCount: 0,
-        skippedCount: 0,
-        failedCount: 0,
-        lastError: null,
-      },
+      flush: emptyFlush,
       liveState: null,
     };
   }
 
+  recordIoMetric('watcherTicks');
   const env = ctx.env ?? process.env;
   const fetchFn = ctx.fetchImpl ?? fetch;
   const settings = loadDeckSettings(ctx.paths);
+
+  // 关闭后台事件桥时仅在有待投递 Outbox 或排队写入工单时唤醒，否则直接零扫描快退
+  if (settings.watcherEnabled === false) {
+    const hasPending = ctx.store.hasPendingBridgeDeliveries();
+    const hasWaiting = ctx.store.hasWaitingTicketDispatches();
+    if (!hasPending && !hasWaiting) {
+      recordIoMetric('watcherFastSkippedTicks');
+      return {
+        leaseHeld: true,
+        enqueuedCount: 0,
+        flush: emptyFlush,
+        liveState: null,
+      };
+    }
+
+    const lsEndpoint = await resolveLanguageServerEndpoint({
+      env,
+      daemonDir: ctx.paths.daemonDir,
+      fetchImpl: fetchFn,
+    });
+    if (hasWaiting && lsEndpoint) {
+      ctx.onWriteQueuePending?.(lsEndpoint);
+    }
+    if (!hasPending) {
+      return {
+        leaseHeld: true,
+        enqueuedCount: 0,
+        flush: emptyFlush,
+        liveState: null,
+      };
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        if (ctx.store.raw.isOpen) {
+          ctx.store.acquireOrRenewWatcherLease(ctx.instanceId, ownerPid, Date.now(), ttl);
+        }
+      } catch { /* 单条投递仍有独立抢占保护 */ }
+    }, Math.max(1000, Math.floor(ttl / 3)));
+    heartbeat.unref();
+    try {
+      const flush = await flushPendingBridgeDeliveries({
+        store: ctx.store,
+        paths: ctx.paths,
+        settings,
+        env,
+        fetchImpl: fetchFn,
+        nowMs,
+      });
+      if (flush.sentCount > 0 || flush.failedCount > 0 || flush.suppressedCount > 0) {
+        ctx.onDeliveriesChanged?.();
+      }
+      return {
+        leaseHeld: true,
+        enqueuedCount: 0,
+        flush,
+        liveState: null,
+      };
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
   const policy = loadWatcherPolicy(ctx.store);
   const lsEndpoint = await resolveLanguageServerEndpoint({
     env,
@@ -1018,19 +1204,45 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
     fetchImpl: fetchFn,
   });
 
-  if (
-    settings.memoryConsent === 'granted' &&
-    nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
-  ) {
-    try {
-      syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs);
-      ctx.onCatalogSynced?.(nowMs);
-    } catch {
-      // 增量索引失败不影响事件桥主流程
-    }
-  }
+  const sharedLive = ctx.getSharedLiveState?.(nowMs, settings, lsEndpoint) ?? null;
+  let live: DeckLiveState;
 
-      const recoveredStale = recoverStaleDeepAudits(ctx.store, ctx.paths, { nowMs });
+  if (sharedLive) {
+    recordIoMetric('watcherSharedLiveHits');
+    live = sharedLive;
+    if (
+      settings.memoryConsent === 'granted' &&
+      nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
+    ) {
+      try {
+        syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs);
+        ctx.onCatalogSynced?.(nowMs);
+      } catch {
+        // 增量索引失败不影响事件桥主流程
+      }
+    }
+    const maybeUpdated = ctx.onLiveState?.(live, settings, lsEndpoint, nowMs, {
+      fromSharedCache: true,
+    });
+    if (maybeUpdated) live = maybeUpdated;
+  } else {
+    live = withSummariesDb(ctx.paths.summariesDbPath, (summariesDb) => {
+      if (
+        settings.memoryConsent === 'granted' &&
+        nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
+      ) {
+        try {
+          syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs, summariesDb);
+          ctx.onCatalogSynced?.(nowMs);
+        } catch {
+          // 增量索引失败不影响事件桥主流程
+        }
+      }
+
+      const recoveredStale = recoverStaleDeepAudits(ctx.store, ctx.paths, {
+        nowMs,
+        summariesDb,
+      });
       if (recoveredStale.failedAuditIds.length > 0) {
         appendBridgeLog(ctx.paths.dataDir, {
           level: 'warn',
@@ -1040,25 +1252,38 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
         });
       }
 
-  const live = buildLiveState(ctx.store, ctx.paths, {
-    nowMs,
-    env,
-    lsEndpoint,
-    settings,
-    activeAuditProjectIds: ctx.activeAuditProjectIds,
-  });
+      let recentConvs: readonly ConversationSummary[] = [];
+      let built = buildLiveState(ctx.store, ctx.paths, {
+        nowMs,
+        env,
+        lsEndpoint,
+        settings,
+        activeAuditProjectIds: ctx.activeAuditProjectIds,
+        bridgeStatus: buildBridgeStatusSummary(ctx.store, settings, { leaseHeld: true }),
+        summariesDb,
+        skipStaleAuditRecovery: true,
+        precomputedActiveAudits: recoveredStale.activeAudits,
+        onRecentConversations: (rc) => {
+          recentConvs = rc;
+        },
+      });
 
-  ctx.onLiveState?.(live, settings, lsEndpoint, nowMs);
-
-  let enqueuedCount = 0;
-  if (settings.watcherEnabled !== false) {
-    const masterConvId = resolveMasterConversationId(ctx.store, settings);
-    if (masterConvId) {
-      enqueuedCount = enqueueHighPriorityEvents(ctx.store, live, policy, masterConvId, nowMs);
-    }
+      const updated = ctx.onLiveState?.(built, settings, lsEndpoint, nowMs, {
+        summariesDb,
+        recentConversations: recentConvs,
+        fromSharedCache: false,
+      });
+      if (updated) built = updated;
+      return built;
+    });
   }
 
-  const ttl = ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+  let enqueuedCount = 0;
+  const masterConvId = resolveMasterConversationId(ctx.store, settings);
+  if (masterConvId) {
+    enqueuedCount = enqueueHighPriorityEvents(ctx.store, live, policy, masterConvId, nowMs);
+  }
+
   const heartbeat = setInterval(() => {
     try {
       if (ctx.store.raw.isOpen) ctx.store.acquireOrRenewWatcherLease(ctx.instanceId, ownerPid, Date.now(), ttl);
@@ -1075,6 +1300,9 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
       fetchImpl: fetchFn,
       nowMs,
     });
+    if (enqueuedCount > 0 || flush.sentCount > 0 || flush.failedCount > 0 || flush.suppressedCount > 0) {
+      ctx.onDeliveriesChanged?.();
+    }
 
     return {
       leaseHeld: true,
@@ -1087,7 +1315,7 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
   }
 }
 
-// 创建随 MCP Server 生命周期运行的后台事件桥控制器（支持跨盘切库后动态取最新 store）
+// 创建随 MCP Server 生命周期运行的后台事件桥控制器（支持跨盘切库后动态取最新 store 与空闲自适应退避）
 export function createWatcherLoop(opts: {
   readonly getStore: () => LedgerStore;
   readonly paths: ResolvedPaths;
@@ -1096,6 +1324,9 @@ export function createWatcherLoop(opts: {
   readonly activeAuditProjectIds?: ReadonlySet<string>;
   readonly getActiveAuditProjectIds?: () => ReadonlySet<string>;
   readonly onLiveState?: WatcherRuntimeContext['onLiveState'];
+  readonly getSharedLiveState?: WatcherRuntimeContext['getSharedLiveState'];
+  readonly onWriteQueuePending?: WatcherRuntimeContext['onWriteQueuePending'];
+  readonly onDeliveriesChanged?: WatcherRuntimeContext['onDeliveriesChanged'];
   readonly pollIntervalMs?: number;
 }): WatcherLoopController {
   const instanceId = `w_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
@@ -1104,6 +1335,8 @@ export function createWatcherLoop(opts: {
   let leaseHeld = false;
   let lastError: string | null = null;
   let lastCatalogSyncMs = 0;
+  let currentDelayMs = opts.pollIntervalMs ?? DEFAULT_WATCHER_POLICY.pollIntervalSec * 1000;
+  let nextLeaseTtlMs = Math.max(DEFAULT_LEASE_TTL_MS, currentDelayMs + 30_000);
 
   const executeTick = async (): Promise<WatcherTickResult> => {
     if (stopped || tickInFlight) {
@@ -1130,8 +1363,12 @@ export function createWatcherLoop(opts: {
         instanceId,
         env: opts.env,
         fetchImpl: opts.fetchImpl,
+        leaseTtlMs: nextLeaseTtlMs,
         activeAuditProjectIds: opts.getActiveAuditProjectIds?.() ?? opts.activeAuditProjectIds,
         onLiveState: opts.onLiveState,
+        getSharedLiveState: opts.getSharedLiveState,
+        onWriteQueuePending: opts.onWriteQueuePending,
+        onDeliveriesChanged: opts.onDeliveriesChanged,
         lastCatalogSyncMs,
         onCatalogSynced: (ts) => {
           lastCatalogSyncMs = ts;
@@ -1143,6 +1380,28 @@ export function createWatcherLoop(opts: {
       } else if (res.flush.sentCount > 0) {
         lastError = null;
       }
+
+      if (opts.pollIntervalMs !== undefined) {
+        currentDelayMs = Math.max(1000, opts.pollIntervalMs);
+      } else {
+        let policyPollIntervalSec = DEFAULT_WATCHER_POLICY.pollIntervalSec;
+        try {
+          policyPollIntervalSec = loadWatcherPolicy(store).pollIntervalSec;
+        } catch {
+          // 读取策略失败回退默认值
+        }
+        const settings = loadDeckSettings(opts.paths);
+        currentDelayMs = computeAdaptiveWatcherIntervalMs({
+          watcherEnabled: settings.watcherEnabled !== false,
+          policyPollIntervalSec,
+          liveState: res.liveState,
+          enqueuedCount: res.enqueuedCount,
+          deferredCount: res.flush.deferredCount,
+          hasPendingDeliveries: store.hasPendingBridgeDeliveries(),
+          hasWaitingDispatches: store.hasWaitingTicketDispatches(),
+        });
+      }
+      nextLeaseTtlMs = Math.max(DEFAULT_LEASE_TTL_MS, currentDelayMs + 30_000);
       return res;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -1170,14 +1429,31 @@ export function createWatcherLoop(opts: {
     }
   };
 
-  let timer: ReturnType<typeof setTimeout>;
-  const schedule = () => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = (overrideMs?: number) => {
     if (stopped) return;
-    let seconds = DEFAULT_WATCHER_POLICY.pollIntervalSec;
-    try { seconds = loadWatcherPolicy(opts.getStore()).pollIntervalSec; } catch { /* 下轮重新读取 */ }
-    timer = setTimeout(() => { void executeTick().finally(schedule); }, Math.max(1000, opts.pollIntervalMs ?? seconds * 1000));
+    if (timer) clearTimeout(timer);
+    let delayMs = overrideMs;
+    if (delayMs === undefined) {
+      if (opts.pollIntervalMs !== undefined) {
+        delayMs = Math.max(1000, opts.pollIntervalMs);
+      } else {
+        delayMs = Math.max(1000, currentDelayMs);
+      }
+    }
+    timer = setTimeout(() => {
+      void executeTick().finally(() => schedule());
+    }, Math.max(500, delayMs));
     timer.unref();
   };
+
+  // 启动首轮按当前策略基础间隔触发，随后按活跃度动态调整
+  try {
+    currentDelayMs =
+      opts.pollIntervalMs ?? loadWatcherPolicy(opts.getStore()).pollIntervalSec * 1000;
+  } catch {
+    currentDelayMs = opts.pollIntervalMs ?? DEFAULT_WATCHER_POLICY.pollIntervalSec * 1000;
+  }
   schedule();
 
   return {
@@ -1185,10 +1461,24 @@ export function createWatcherLoop(opts: {
     isLeaseHeld: () => leaseHeld,
     getLastError: () => lastError,
     runOnce: executeTick,
+    notifyActivity(): void {
+      if (stopped || tickInFlight || opts.pollIntervalMs !== undefined) return;
+      let baseMs = DEFAULT_WATCHER_POLICY.pollIntervalSec * 1000;
+      try {
+        baseMs = loadWatcherPolicy(opts.getStore()).pollIntervalSec * 1000;
+      } catch {
+        // 忽略策略读取异常
+      }
+      if (currentDelayMs > baseMs) {
+        currentDelayMs = baseMs;
+        nextLeaseTtlMs = Math.max(DEFAULT_LEASE_TTL_MS, currentDelayMs + 30_000);
+        schedule(Math.min(1000, baseMs));
+      }
+    },
     stop(): void {
       if (stopped) return;
       stopped = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       leaseHeld = false;
       try {
         opts.getStore().releaseWatcherLease(instanceId);

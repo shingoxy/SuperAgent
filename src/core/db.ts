@@ -111,12 +111,16 @@ CREATE TABLE IF NOT EXISTS text_results (
   UNIQUE(conversation_id, step)
 );
 CREATE INDEX IF NOT EXISTS idx_text_unread ON text_results(read_at, finished_at DESC);
+CREATE INDEX IF NOT EXISTS idx_text_finished ON text_results(finished_at DESC, project_id);
+CREATE INDEX IF NOT EXISTS idx_text_unread_project ON text_results(read_at, project_id, finished_at DESC);
 CREATE TABLE IF NOT EXISTS result_summaries (
   result_id TEXT NOT NULL REFERENCES text_results(id) ON DELETE CASCADE,
   model TEXT NOT NULL, status TEXT NOT NULL, conversation_id TEXT,
   body TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
   PRIMARY KEY(result_id, model)
 );
+CREATE INDEX IF NOT EXISTS idx_result_summaries_conv ON result_summaries(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_result_summaries_status ON result_summaries(status);
 CREATE TABLE IF NOT EXISTS media_reviews (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -172,6 +176,7 @@ CREATE TABLE IF NOT EXISTS audits (
 );
 CREATE INDEX IF NOT EXISTS idx_audits_ticket ON audits(ticket_id, audited_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audits_conv ON audits(conversation_id, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audits_deep_status ON audits(deep_status, audited_at DESC);
 
 CREATE TABLE IF NOT EXISTS activity_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -262,6 +267,7 @@ CREATE TABLE IF NOT EXISTS bridge_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_status_created ON bridge_deliveries(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bridge_target ON bridge_deliveries(target_conversation_id, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bridge_direction_created ON bridge_deliveries(direction, created_at DESC);
 `;
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -697,7 +703,7 @@ export interface LedgerStore {
   }): ProjectMemoryRecord[];
   searchMemories(opts?: SearchMemoriesOptions): ProjectMemoryRecord[];
   updateMemoryStatus(memoryId: string, status: MemoryStatus): ProjectMemoryRecord | null;
-  upsertSessionCatalogEntry(entry: SessionCatalogRecord): void;
+  upsertSessionCatalogEntry(entry: SessionCatalogRecord): boolean;
   listSessionCatalog(filter?: {
     projectId?: string;
     query?: string;
@@ -736,7 +742,13 @@ export interface LedgerStore {
     ttlMs?: number,
   ): { readonly acquired: boolean; readonly lease: WatcherLease };
   releaseWatcherLease(instanceId: string): boolean;
+  /** 返回反映同进程及跨进程写入的轻量化变更令牌（排除本连接租约续期干扰） */
+  getMutationToken(): string;
+  hasPendingBridgeDeliveries(): boolean;
+  hasWaitingTicketDispatches(): boolean;
 }
+
+const CURRENT_SCHEMA_VERSION = '8';
 
 // 幂等补齐已有数据库缺失列，保障旧版 superagent.db 平滑升级
 function ensureColumn(db: DatabaseSync, table: string, column: string, sqlDef: string): void {
@@ -768,8 +780,15 @@ export function openLedgerDb(
       PRAGMA foreign_keys = ON;
     `);
     const initialized = opts.hook && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()
-      && db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value === '7';
+      && db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value === CURRENT_SCHEMA_VERSION;
     if (!initialized) {
+      const hasMetaTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get(),
+      );
+      const prevVersionRaw = hasMetaTable
+        ? (db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get() as { value?: string } | undefined)?.value
+        : undefined;
+      const prevVersion = Number(prevVersionRaw ?? 0) || 0;
       db.exec(SCHEMA_SQL);
       // 不替用户选择历史重复事实；旧库有冲突时继续使用写事务保护。
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_memory_active_fact'").get()
@@ -791,8 +810,8 @@ export function openLedgerDb(
       ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
       ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
       ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
-      // 升级前已有的受管工单没有模式记录，按写入保守接管，绝不重发旧工单。
-      if (db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value !== '7') {
+      // 升级前已有的受管工单没有模式记录，按写入保守接管，绝不重发旧工单（仅 v7 以下历史库执行）。
+      if (prevVersion < 7) {
         db.exec(`INSERT OR IGNORE INTO ticket_dispatches(ticket_id, access_mode, dispatch_state)
           SELECT t.id,'write','issued' FROM tickets t
           WHERE t.stage NOT IN ('completed','stopped','dropped') AND t.project_id <> 'outside-of-project'
@@ -802,12 +821,17 @@ export function openLedgerDb(
       }
       db.prepare(
         'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)',
-      ).run('schema_version', '7');
+      ).run('schema_version', CURRENT_SCHEMA_VERSION);
     }
   } catch (err) {
     db.close();
     throw err;
   }
+
+  // 同连接自续租约不计入业务变更令牌，避免无谓击穿缓存
+  let leaseSelfRenewDelta = 0;
+  const getRawTotalChanges = (): number =>
+    Number((db.prepare('SELECT total_changes() AS tc').get() as { tc?: number } | undefined)?.tc ?? 0);
 
   // 先取得写锁再读当前绑定或事实，防止不同进程并发读到同一旧记录。
   function writeAtomic<T>(fn: () => T): T {
@@ -1766,8 +1790,8 @@ export function openLedgerDb(
       });
     },
 
-    upsertSessionCatalogEntry(entry: SessionCatalogRecord): void {
-      db.prepare(
+    upsertSessionCatalogEntry(entry: SessionCatalogRecord): boolean {
+      const res = db.prepare(
         `INSERT INTO session_catalog (
           conversation_id, project_id, project_name, title, preview, status,
           step_count, last_modified_time, last_modified_ms, not_fully_idle, topics_json, indexed_at
@@ -1783,7 +1807,17 @@ export function openLedgerDb(
           last_modified_ms = excluded.last_modified_ms,
           not_fully_idle = excluded.not_fully_idle,
           topics_json = excluded.topics_json,
-          indexed_at = excluded.indexed_at`,
+          indexed_at = excluded.indexed_at
+        WHERE project_id IS NOT excluded.project_id
+          OR project_name IS NOT excluded.project_name
+          OR title IS NOT excluded.title
+          OR preview IS NOT excluded.preview
+          OR status IS NOT excluded.status
+          OR step_count IS NOT excluded.step_count
+          OR last_modified_time IS NOT excluded.last_modified_time
+          OR last_modified_ms IS NOT excluded.last_modified_ms
+          OR not_fully_idle IS NOT excluded.not_fully_idle
+          OR topics_json IS NOT excluded.topics_json`,
       ).run(
         entry.conversationId,
         entry.projectId,
@@ -1798,6 +1832,7 @@ export function openLedgerDb(
         JSON.stringify(entry.topics),
         entry.indexedAt,
       );
+      return Number(res.changes ?? 0) > 0;
     },
 
     listSessionCatalog(filter = {}): SessionCatalogRecord[] {
@@ -2050,10 +2085,16 @@ export function openLedgerDb(
             existing && existing.instanceId === instanceId ? existing.acquiredAtMs : nowMs,
           expiresAtMs: nowMs + Math.max(5_000, ttlMs),
         };
+        const isSelfRenew = Boolean(existing && existing.instanceId === instanceId);
+        const beforeChanges = isSelfRenew ? getRawTotalChanges() : 0;
         db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(
           'watcher_lease_json',
           JSON.stringify(nextLease),
         );
+        if (isSelfRenew) {
+          const delta = getRawTotalChanges() - beforeChanges;
+          if (delta > 0) leaseSelfRenewDelta += delta;
+        }
         db.exec('COMMIT');
         return { acquired: true, lease: nextLease };
       } catch (err) {
@@ -2080,6 +2121,24 @@ export function openLedgerDb(
         db.exec('ROLLBACK');
         throw err;
       }
+    },
+
+    getMutationToken(): string {
+      const dv = Number(
+        (db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0,
+      );
+      const tc = getRawTotalChanges();
+      return `${dv}:${Math.max(0, tc - leaseSelfRenewDelta)}`;
+    },
+
+    hasPendingBridgeDeliveries(): boolean {
+      return Boolean(db.prepare("SELECT 1 FROM bridge_deliveries WHERE status = 'pending' LIMIT 1").get());
+    },
+
+    hasWaitingTicketDispatches(): boolean {
+      return Boolean(
+        db.prepare("SELECT 1 FROM ticket_dispatches WHERE dispatch_state IN ('waiting', 'sending') LIMIT 1").get(),
+      );
     },
   };
 }

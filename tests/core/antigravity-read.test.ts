@@ -4,11 +4,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  activeParentIds,
   getConversationSummary,
   listConversationSummaries,
   sanitizeFtsQuery,
   searchConversationsFts,
+  withSummariesDb,
 } from '../../src/core/antigravity-read.js';
+import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.js';
 import { resolvePaths } from '../../src/core/paths.js';
 
 const tempDirs: string[] = [];
@@ -159,5 +162,62 @@ describe('antigravity-read adapter', () => {
     expect(recent.length).toBeGreaterThan(0);
     const hits = searchConversationsFts(realDbPath, 'SuperAgent', { limit: 3 });
     expect(hits.length).toBeGreaterThanOrEqual(0);
+  });
+
+  it('reuses a single read-only handle via withSummariesDb and pushes sinceMs down cleanly across time formats', () => {
+    const dbPath = createMockSummariesDb();
+    const db = new DatabaseSync(dbPath);
+    try {
+      const insert = db.prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, ?, ?, ?, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-demo', '', 0, 0, ?)`,
+      );
+      insert.run(
+        'conv-space-utc',
+        '空格 UTC 会话',
+        'space',
+        2,
+        '2026-12-24 06:00:00.1234567+00:00',
+        '2026-12-24 05:59:00.0000000+00:00',
+      );
+      insert.run(
+        'conv-plus-08',
+        '东八区会话',
+        'tz',
+        2,
+        '2026-12-24T13:55:00+08:00', // UTC 05:55:00，应在 sinceMs 05:50:00 内
+        '2026-12-24T13:50:00+08:00',
+      );
+      insert.run(
+        'conv-too-old',
+        '过老会话',
+        'old',
+        2,
+        '2026-12-24 05:40:00.0000000+00:00',
+        '2026-12-24 05:39:00.0000000+00:00',
+      );
+    } finally {
+      db.close();
+    }
+
+    resetIoMetrics();
+    const sinceMs = Date.parse('2026-12-24T05:50:00Z');
+    const result = withSummariesDb(dbPath, (handle) => {
+      const active = listConversationSummaries(dbPath, { activeOnly: true, db: handle });
+      const parents = activeParentIds(dbPath, handle);
+      const filtered = listConversationSummaries(dbPath, { sinceMs, db: handle });
+      const single = getConversationSummary(dbPath, 'conv-space-utc', handle);
+      return { active, parents, filtered, single };
+    });
+
+    expect(result.filtered.map((c) => c.conversationId).sort()).toEqual([
+      'conv-plus-08',
+      'conv-space-utc',
+    ]);
+    expect(result.single?.conversationId).toBe('conv-space-utc');
+    expect(getIoMetricsSnapshot().counters.summariesDbOpens).toBe(1);
+    expect(getIoMetricsSnapshot().counters.summariesQueries).toBe(4);
   });
 });

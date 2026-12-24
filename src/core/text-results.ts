@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import type { LedgerStore } from './db.js';
+import { recordIoMetric } from './io-metrics.js';
 import type { DeckLiveState, DeckUserSettings, ResolvedPaths, ResultRequest, ResultResponse, TextResult } from './types.js';
 import { getConversationSummary, listConversationSummaries } from './antigravity-read.js';
 import { getTranscriptPath } from './paths.js';
@@ -93,28 +95,138 @@ function headers(rows: Record<string, unknown>[]): TextResult[] {
   })) as TextResult[];
 }
 
-export function textInbox(store: LedgerStore): DeckLiveState['textInbox'] {
+const MAX_ATTACHMENT_CACHE = 512;
+const attachmentNamesCache = new Map<string, readonly string[]>();
+
+function cacheAttachmentNames(key: string, names: readonly string[]): void {
+  if (attachmentNamesCache.size >= MAX_ATTACHMENT_CACHE) {
+    const oldest = attachmentNamesCache.keys().next().value;
+    if (oldest) attachmentNamesCache.delete(oldest);
+  }
+  attachmentNamesCache.set(key, names);
+}
+
+export interface TextInboxSnapshot {
+  readonly value: NonNullable<DeckLiveState['textInbox']>;
+  readonly nextExpiryMs: number;
+}
+
+const textInboxCache = new WeakMap<
+  LedgerStore['raw'],
+  {
+    readonly token: string;
+    readonly builtAtMs: number;
+    readonly nextExpiryMs: number;
+    readonly value: NonNullable<DeckLiveState['textInbox']>;
+  }
+>();
+
+const skippedTextCandidateCache = new WeakMap<LedgerStore['raw'], Set<string>>();
+
+function getSkippedCandidateSet(db: LedgerStore['raw']): Set<string> {
+  let set = skippedTextCandidateCache.get(db);
+  if (!set) {
+    set = new Set();
+    skippedTextCandidateCache.set(db, set);
+  }
+  return set;
+}
+
+export function textInboxWithExpiry(store: LedgerStore, nowMs = Date.now()): TextInboxSnapshot {
+  const token = typeof store.getMutationToken === 'function' ? store.getMutationToken() : null;
+  if (token !== null) {
+    const cached = textInboxCache.get(store.raw);
+    if (cached && cached.token === token && nowMs >= cached.builtAtMs && nowMs < cached.nextExpiryMs) {
+      recordIoMetric('textInboxCacheHits');
+      return { value: cached.value, nextExpiryMs: cached.nextExpiryMs };
+    }
+  }
+  recordIoMetric('textInboxQueries');
   const db = store.raw;
   const unread = Number(db.prepare('SELECT count(*) n FROM text_results WHERE read_at IS NULL').get()?.n);
   const latest = unread ? headers(db.prepare('SELECT ' + columns +
     ' FROM text_results WHERE rowid IN (SELECT rid FROM (SELECT rowid rid, row_number() OVER (PARTITION BY project_id ORDER BY finished_at DESC, rowid DESC) rn FROM text_results WHERE read_at IS NULL) WHERE rn=1)' + byNewest).all()) : [];
-  // 项目卡保留最近一轮的媒体入口，即使用户已经读过该报告。列表仍可回看更早轮次。
-  const illustrated = headers(db.prepare('SELECT ' + columns + ',body FROM text_results WHERE rowid IN ' +
+  // 项目卡保留最近一轮的媒体入口，即使用户已经读过该报告；仅对附件缓存未命中的报告回查正文解析，避免每轮扫大字段溢出页。
+  const illustratedRows = db.prepare('SELECT ' + columns + ' FROM text_results WHERE rowid IN ' +
     '(SELECT rid FROM (SELECT rowid rid, row_number() OVER (PARTITION BY project_id ORDER BY finished_at DESC, rowid DESC) rn ' +
-    'FROM text_results WHERE finished_at>=?) WHERE rn=1)' + byNewest).all(new Date(Date.now() - DAY).toISOString()))
-    .filter(r => r.attachments?.length);
-  return { unread, latest, illustrated };
+    'FROM text_results WHERE finished_at>=?) WHERE rn=1)' + byNewest).all(new Date(nowMs - DAY).toISOString()) as Record<string, unknown>[];
+
+  let nextExpiryMs = Infinity;
+  const missingIds: string[] = [];
+  for (const row of illustratedRows) {
+    const finMs = Date.parse(String(row.finishedAt ?? ''));
+    if (Number.isFinite(finMs)) {
+      const exp = finMs + DAY;
+      if (exp < nextExpiryMs) nextExpiryMs = exp;
+    }
+    const cacheKey = `${String(row.id)}:${Number(row.chars ?? 0)}`;
+    if (!attachmentNamesCache.has(cacheKey)) {
+      missingIds.push(String(row.id));
+    }
+  }
+
+  if (missingIds.length > 0) {
+    const placeholders = missingIds.map(() => '?').join(',');
+    const bodyRows = db
+      .prepare(`SELECT id, length(body) AS chars, body FROM text_results WHERE id IN (${placeholders})`)
+      .all(...missingIds) as Array<{ id?: unknown; chars?: unknown; body?: unknown }>;
+    for (const b of bodyRows) {
+      const names = typeof b.body === 'string' ? reportAttachments(b.body).map((img) => img.name) : [];
+      cacheAttachmentNames(`${String(b.id)}:${Number(b.chars ?? 0)}`, names);
+    }
+  }
+
+  const illustrated = headers(illustratedRows)
+    .map((item) => {
+      const cachedNames = attachmentNamesCache.get(`${item.id}:${item.chars}`) ?? [];
+      return cachedNames.length ? { ...item, attachments: [...cachedNames] } : item;
+    })
+    .filter((r) => r.attachments?.length);
+
+  const value: NonNullable<DeckLiveState['textInbox']> = { unread, latest, illustrated };
+  if (token !== null) {
+    textInboxCache.set(store.raw, { token, builtAtMs: nowMs, nextExpiryMs, value });
+  }
+  return { value, nextExpiryMs };
+}
+
+export function textInbox(store: LedgerStore, nowMs = Date.now()): DeckLiveState['textInbox'] {
+  return textInboxWithExpiry(store, nowMs).value;
+}
+
+export interface CollectTextResultsOptions {
+  readonly summariesDb?: DatabaseSync | null;
+  readonly recentConversations?: readonly ConversationSummary[];
 }
 
 // Stop、主动上报与普通会话完成均以实际最终答复为准。同一会话的不同轮次互不覆盖。
-export function collectTextResults(store: LedgerStore, paths: ResolvedPaths, live: DeckLiveState, now = Date.now()) {
+export function collectTextResults(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  live: DeckLiveState,
+  now = Date.now(),
+  opts: CollectTextResultsOptions = {},
+) {
   const db = store.raw;
   const last = Number(store.getMetaValue('text_results_scan') ?? 0);
   const since = last ? Math.min(last, now - DAY) : now - DAY;
   const projects = new Map(live.projects.map(c => [c.project.id, c.project]));
   const excluded = new Set(live.superAgentThreads?.map(t => t.conversationId));
-  const candidates = listConversationSummaries(paths.summariesDbPath, { includeSubagents: false, limit: 200, sinceMs: since });
+  const recentTail = opts.recentConversations?.[opts.recentConversations.length - 1];
+  const canReuseRecent = Boolean(
+    opts.recentConversations &&
+    (opts.recentConversations.length < 100 || (recentTail && recentTail.lastModifiedMs < since - 14 * 3_600_000)),
+  );
+  const candidates = canReuseRecent
+    ? opts.recentConversations!
+    : listConversationSummaries(paths.summariesDbPath, {
+        includeSubagents: false,
+        limit: 200,
+        sinceMs: since,
+        db: opts.summariesDb,
+      });
   const saved = db.prepare('INSERT OR IGNORE INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+  const skippedCache = getSkippedCandidateSet(db);
   let scanned = 0;
   for (const c of candidates) {
     const id = c.conversationId;
@@ -122,8 +234,6 @@ export function collectTextResults(store: LedgerStore, paths: ResolvedPaths, liv
     if (!p || p.isSystem || p.isOutsideProject || c.parentConversationId || c.killed || c.notFullyIdle ||
         c.status === 'CASCADE_RUN_STATUS_RUNNING' || c.lastModifiedMs < since || excluded.has(id) ||
         live.settings?.masterConversationId === id || !/^[\w-]+$/.test(id) || /^(深度审核|成果总结) · /.test(c.title)) continue;
-    if (db.prepare("SELECT 1 FROM activity_events WHERE conversation_id=? AND event_type='chat' AND json_valid(payload_json) AND json_extract(payload_json,'$.role') IN ('auditor','superagent') LIMIT 1").get(id) ||
-        db.prepare('SELECT 1 FROM result_summaries WHERE conversation_id=? LIMIT 1').get(id)) continue;
     try {
       const file = getTranscriptPath(paths.brainDir, id);
       const stat = fs.statSync(file);
@@ -131,6 +241,17 @@ export function collectTextResults(store: LedgerStore, paths: ResolvedPaths, liv
       const mark = [stat.size, stat.mtimeMs, c.lastModifiedMs].join('/');
       const [seen, offset] = (store.getMetaValue(key) ?? '').split('|');
       if (seen === mark) continue;
+      const skipSig = `${id}|${mark}`;
+      if (skippedCache.has(skipSig)) continue;
+      if (db.prepare("SELECT 1 FROM activity_events WHERE conversation_id=? AND event_type='chat' AND json_valid(payload_json) AND json_extract(payload_json,'$.role') IN ('auditor','superagent') LIMIT 1").get(id) ||
+          db.prepare('SELECT 1 FROM result_summaries WHERE conversation_id=? LIMIT 1').get(id)) {
+        if (skippedCache.size >= 256) {
+          const oldest = skippedCache.values().next().value;
+          if (oldest) skippedCache.delete(oldest);
+        }
+        skippedCache.add(skipSig);
+        continue;
+      }
       if (++scanned > 6) break;
       const { rows, cursor, complete } = replies(file, since, Number(offset) || 0);
       const asg = store.getAssignmentByConversation(id);
@@ -225,11 +346,11 @@ export async function requestResultSummary(store: LedgerStore, endpoint: Resolve
 }
 
 export function updateResultSummaries(store: LedgerStore, paths: ResolvedPaths, settings: DeckUserSettings,
-  endpoint: ResolvedLsEndpoint | null, fetchFn: typeof fetch = fetch) {
+  endpoint: ResolvedLsEndpoint | null, fetchFn: typeof fetch = fetch, summariesDb?: DatabaseSync | null) {
   const db = store.raw;
   for (const row of db.prepare("SELECT * FROM result_summaries WHERE status='running'").all()) {
     const cid = String(row.conversation_id ?? '');
-    const conv = cid && getConversationSummary(paths.summariesDbPath, cid);
+    const conv = cid && getConversationSummary(paths.summariesDbPath, cid, summariesDb);
     let text = '';
     if (conv && !conv.notFullyIdle && conv.status !== 'CASCADE_RUN_STATUS_RUNNING') {
       const file = getTranscriptPath(paths.brainDir, cid);

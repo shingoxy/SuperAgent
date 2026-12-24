@@ -7,6 +7,7 @@ import { reportAttachment, prepareMedia, captureReportMedia } from '../../src/co
 import { reportAttachments } from '../../src/core/media-links.js';
 import { buildLiveState } from '../../src/mcp/live-state.js';
 import { afterEach, expect, it, vi } from 'vitest';
+import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.js';
 import { openLedgerDb } from '../../src/core/db.js';
 import { getTranscriptPath, resolvePaths } from '../../src/core/paths.js';
 import { loadDeckSettings, saveDeckSettings } from '../../src/core/settings.js';
@@ -218,4 +219,34 @@ it('does not auto-send existing results, isolates model runs and reuses the same
   expect(result.body).toBe('新答复');
   expect(result.summaries?.map(s=>s.text).sort()).toEqual(['cheap 的结论','other 的结论']);
   expect(fetchImpl).toHaveBeenCalledTimes(2);
+});
+
+it('caches textInbox per mutation token and invalidates on direct writes or 24h expiry', () => {
+  const { store, paths, live, line, add, now } = fixture();
+  const dir = paths.dataDir;
+  const project = { id: 'p', name: 'Demo', folderPaths: [dir], folderUris: [], isSystem: false, isOutsideProject: false };
+  const img = path.join(dir, 'shot.png');
+  fs.writeFileSync(img, Buffer.from('89504e470d0a1a0a00000000', 'hex'));
+  const file = add('worker');
+  fs.writeFileSync(file, line(0, '出图', now - 5000) + line(1, `![图](${pathToFileURL(img).href})`, now - 4000));
+  collectTextResults(store, paths, { ...live, projects: [{ ...live.projects[0]!, project }] }, now);
+
+  resetIoMetrics();
+  const first = textInbox(store, now);
+  const second = textInbox(store, now + 1000);
+  expect(first).toEqual(second);
+  expect(getIoMetricsSnapshot().counters.textInboxQueries).toBe(1);
+  expect(getIoMetricsSnapshot().counters.textInboxCacheHits).toBe(1);
+
+  // 直接通过 store.raw 修改 read_at 时立即感知变更令牌失效
+  store.raw.prepare('UPDATE text_results SET read_at = ?').run(new Date(now).toISOString());
+  const third = textInbox(store, now + 2000);
+  expect(third?.unread).toBe(0);
+  expect(third?.illustrated).toHaveLength(1);
+  expect(getIoMetricsSnapshot().counters.textInboxQueries).toBe(2);
+
+  // 超过 24h 自动失效，illustrated 清空
+  const fourth = textInbox(store, now + 86_400_000 + 10_000);
+  expect(fourth?.illustrated).toEqual([]);
+  expect(getIoMetricsSnapshot().counters.textInboxQueries).toBe(3);
 });

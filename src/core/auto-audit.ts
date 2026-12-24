@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { getConversationSummary } from './antigravity-read.js';
 import { classifyModifiedFile, evaluateAuditRisk } from './audit-risk.js';
 import type { LedgerStore } from './db.js';
@@ -284,11 +285,14 @@ export interface RecoverStaleAuditsOptions {
   readonly nowMs?: number;
   readonly staleThresholdMs?: number;
   readonly finishedGraceMs?: number;
+  readonly summariesDb?: DatabaseSync | null;
 }
 
 export interface RecoverStaleAuditsResult {
   readonly completedCount: number;
   readonly failedAuditIds: readonly string[];
+  /** 回收后仍处于 running/queued 的在途二审记录，供态势聚合直接复用 */
+  readonly activeAudits: readonly AuditRecord[];
 }
 
 // 回收已结束、被归档或超时的僵尸 deep_status='running'|'queued' 审核记录（绝不覆盖 completed）
@@ -303,11 +307,12 @@ export function recoverStaleDeepAudits(
 
   const pending = store.listAuditsByDeepStatus(['running', 'queued'], 50);
   if (pending.length === 0) {
-    return { completedCount: 0, failedAuditIds: [] };
+    return { completedCount: 0, failedAuditIds: [], activeAudits: [] };
   }
 
   let completedCount = 0;
   const failedAuditIds: string[] = [];
+  const activeAudits: AuditRecord[] = [];
 
   for (const aud of pending) {
     const audMs = Date.parse(aud.auditedAt) || 0;
@@ -334,7 +339,11 @@ export function recoverStaleDeepAudits(
       const mins = Math.max(1, Math.round(staleThresholdMs / 60_000));
       failReason = `独立二审超时（超过 ${mins} 分钟未回写裁决），已自动回收为失败`;
     } else if (aud.auditorConversationId) {
-      const auditorSummary = getConversationSummary(paths.summariesDbPath, aud.auditorConversationId);
+      const auditorSummary = getConversationSummary(
+        paths.summariesDbPath,
+        aud.auditorConversationId,
+        opts.summariesDb,
+      );
       if (auditorSummary) {
         const stillRunning =
           !auditorSummary.killed &&
@@ -354,7 +363,10 @@ export function recoverStaleDeepAudits(
       failReason = '独立二审未成功绑定审核会话且超过等待期，已自动回收为失败';
     }
 
-    if (!failReason) continue;
+    if (!failReason) {
+      activeAudits.push(aud);
+      continue;
+    }
 
     const failed = store.failStaleAuditIfRunning(aud.id, failReason);
     if (!failed) continue;
@@ -362,7 +374,7 @@ export function recoverStaleDeepAudits(
 
     const projectId =
       (aud.ticketId ? store.getTicket(aud.ticketId)?.projectId : null) ??
-      getConversationSummary(paths.summariesDbPath, aud.conversationId)?.projectId ??
+      getConversationSummary(paths.summariesDbPath, aud.conversationId, opts.summariesDb)?.projectId ??
       null;
     store.insertActivityEvent(aud.conversationId, projectId, 'audit', {
       auditId: failed.id,
@@ -376,5 +388,5 @@ export function recoverStaleDeepAudits(
     });
   }
 
-  return { completedCount, failedAuditIds };
+  return { completedCount, failedAuditIds, activeAudits };
 }

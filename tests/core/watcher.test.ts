@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.js';
 import { openLedgerDb } from '../../src/core/db.js';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { resolvePaths } from '../../src/core/paths.js';
@@ -11,6 +12,7 @@ import type { ResolvedPaths } from '../../src/core/types.js';
 import {
   attemptSingleBridgeDelivery,
   buildBridgeStatusSummary,
+  computeAdaptiveWatcherIntervalMs,
   countActualCommanderWakeupsLastHour,
   DEFAULT_WATCHER_POLICY,
   flushPendingBridgeDeliveries,
@@ -18,6 +20,7 @@ import {
   recoverStaleDeepAudits,
   runWatcherTick,
   saveWatcherPolicy,
+  syncRecentSessionCatalog,
 } from '../../src/core/watcher.js';
 
 const tempDirs: string[] = [];
@@ -1199,6 +1202,108 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
       expect(workerReceived).toEqual(['conv-worker-revise']);
       expect(store.getBridgeDelivery(workerRevise.id)?.status).toBe('sent');
       expect(store.getBridgeDelivery(cmdSuppressed.id)?.status).toBe('suppressed');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('fast-skips watcher ticks when watcherEnabled=false and queues are empty, skips unchanged session_catalog writes, and adapts polling intervals', async () => {
+    const fx = createWatcherFixture();
+    const store = openLedgerDb(fx.paths.superagentDbPath);
+    const nowMs = Date.now();
+    try {
+      insertSummaryRow(fx.paths.summariesDbPath, {
+        conversationId: 'conv-idle-cat',
+        title: '空闲任务',
+        preview: '已完成',
+        projectId: 'proj-1',
+        projectName: 'DemoOne',
+        stepCount: 4,
+        notFullyIdle: false,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedIso: new Date(nowMs - 10_000).toISOString(),
+      });
+
+      resetIoMetrics();
+      const firstWritten = syncRecentSessionCatalog(store, fx.paths, nowMs);
+      expect(firstWritten).toBe(1);
+      const tokenAfterSync = store.getMutationToken();
+      const secondWritten = syncRecentSessionCatalog(store, fx.paths, nowMs + 60_000);
+      expect(secondWritten).toBe(0);
+      expect(store.getMutationToken()).toBe(tokenAfterSync);
+      expect(getIoMetricsSnapshot().counters.sessionCatalogSkips).toBe(1);
+
+      // watcherEnabled=false 且 Outbox/写入队列为空时：零宿主库扫描快退
+      saveDeckSettings(fx.paths, { watcherEnabled: false, memoryConsent: 'granted' });
+      resetIoMetrics();
+      const skippedTick = await runWatcherTick({
+        store,
+        paths: fx.paths,
+        instanceId: 'inst-fast-skip',
+        env: fx.env,
+        nowMs: nowMs + 120_000,
+      });
+      expect(skippedTick.leaseHeld).toBe(true);
+      expect(skippedTick.liveState).toBeNull();
+      expect(getIoMetricsSnapshot().counters.watcherFastSkippedTicks).toBe(1);
+      expect(getIoMetricsSnapshot().counters.summariesDbOpens).toBe(0);
+
+      // 自适应巡检周期：禁用空闲=60s，全空闲=45s，待拍板=15s，执行中=6s
+      expect(
+        computeAdaptiveWatcherIntervalMs({
+          watcherEnabled: false,
+          policyPollIntervalSec: 6,
+          liveState: null,
+        }),
+      ).toBe(60_000);
+      const baseLive = {
+        generatedAt: new Date(nowMs).toISOString(),
+        runtimeEnv: { hasLsAddress: true, hasCsrfToken: true },
+        kpis: {
+          attention: 0,
+          blockedOrStalled: 0,
+          review: 0,
+          working: 0,
+          idleProjects: 3,
+          totalProjects: 3,
+          activeConversations: 0,
+          needsMyAction: 0,
+          auditPending: 0,
+          reportOverdue: 0,
+        },
+        superAgentBrief: {
+          headline: 'ok',
+          subheadline: '',
+          actionItems: [],
+          auditInboxCount: 0,
+          auditBlockedProjects: [],
+          overdueCount: 0,
+        },
+        attentionQueue: [],
+        projects: [],
+        recentEvents: [],
+      };
+      expect(
+        computeAdaptiveWatcherIntervalMs({
+          watcherEnabled: true,
+          policyPollIntervalSec: 6,
+          liveState: baseLive,
+        }),
+      ).toBe(45_000);
+      expect(
+        computeAdaptiveWatcherIntervalMs({
+          watcherEnabled: true,
+          policyPollIntervalSec: 6,
+          liveState: { ...baseLive, kpis: { ...baseLive.kpis, attention: 1, needsMyAction: 1 } },
+        }),
+      ).toBe(15_000);
+      expect(
+        computeAdaptiveWatcherIntervalMs({
+          watcherEnabled: true,
+          policyPollIntervalSec: 6,
+          liveState: { ...baseLive, kpis: { ...baseLive.kpis, working: 1 } },
+        }),
+      ).toBe(6_000);
     } finally {
       store.close();
     }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { recordIoMetric } from './io-metrics.js';
 import { decodeFileUriToPath, parseAntigravityTimestamp } from './paths.js';
 import type { ConversationSummary, FtsHit } from './types.js';
 
@@ -9,6 +10,8 @@ export interface ListConversationOptions {
   readonly sinceMs?: number;
   readonly includeSubagents?: boolean;
   readonly limit?: number;
+  /** 可选复用同一轮巡检内已打开的只读句柄（避免同轮反复开关宿主库） */
+  readonly db?: DatabaseSync | null;
 }
 
 export interface SearchFtsOptions {
@@ -87,12 +90,27 @@ function mapSummaryRow(row: Record<string, unknown>): ConversationSummary {
   };
 }
 
-function withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T {
+function withReadOnlyDb<T>(
+  dbPath: string,
+  fallback: T,
+  fn: (db: DatabaseSync) => T,
+  existingDb?: DatabaseSync | null,
+): T {
+  if (existingDb && existingDb.isOpen) {
+    try {
+      recordIoMetric('summariesQueries');
+      return fn(existingDb);
+    } catch {
+      return fallback;
+    }
+  }
   if (!fs.existsSync(dbPath)) return fallback;
   let db: DatabaseSync | null = null;
   try {
     // 严格只读打开宿主库，防止干扰 Antigravity 进程写入
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    recordIoMetric('summariesDbOpens');
+    recordIoMetric('summariesQueries');
     return fn(db);
   } catch {
     return fallback;
@@ -105,14 +123,43 @@ function withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) =
   }
 }
 
+// 按单轮刷新/巡检作用域共享一个只读句柄并在结束时立即关闭，兼顾页缓存复用与 WAL 及时回收
+export function withSummariesDb<T>(
+  dbPath: string,
+  fn: (db: DatabaseSync | null) => T,
+): T {
+  if (!fs.existsSync(dbPath)) return fn(null);
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    recordIoMetric('summariesDbOpens');
+  } catch {
+    db = null;
+  }
+  try {
+    return fn(db);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 忽略关闭异常
+    }
+  }
+}
+
 // 仅取活跃子会话的父 ID，避免子会话挤占主会话查询额度。已退出的子会话不提供运行证据。
-export function activeParentIds(dbPath: string): Set<string> {
-  return withReadOnlyDb(dbPath, new Set<string>(), db => {
-    const rows = db.prepare(`SELECT DISTINCT parent_conversation_id FROM conversation_summaries
-      WHERE parent_conversation_id <> '' AND killed = 0
-      AND (not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING')`).all();
-    return new Set(rows.map(row => String(row.parent_conversation_id)));
-  });
+export function activeParentIds(dbPath: string, existingDb?: DatabaseSync | null): Set<string> {
+  return withReadOnlyDb(
+    dbPath,
+    new Set<string>(),
+    (db) => {
+      const rows = db.prepare(`SELECT DISTINCT parent_conversation_id FROM conversation_summaries
+        WHERE parent_conversation_id <> '' AND killed = 0
+        AND (not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING')`).all();
+      return new Set(rows.map((row) => String(row.parent_conversation_id)));
+    },
+    existingDb,
+  );
 }
 
 // 查询 conversation_summaries（支持按项目、活跃状态、时间窗与子 Agent 过滤）
@@ -120,67 +167,87 @@ export function listConversationSummaries(
   dbPath: string,
   opts: ListConversationOptions = {},
 ): ConversationSummary[] {
-  return withReadOnlyDb(dbPath, [], (db) => {
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
+  return withReadOnlyDb(
+    dbPath,
+    [],
+    (db) => {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
 
-    if (opts.projectId) {
-      clauses.push('project_id = ?');
-      params.push(opts.projectId);
-    }
-    if (opts.activeOnly) {
-      clauses.push("(not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING') AND killed = 0");
-    }
-    if (!opts.includeSubagents) {
-      clauses.push("parent_conversation_id = ''");
-    }
+      if (opts.projectId) {
+        clauses.push('project_id = ?');
+        params.push(opts.projectId);
+      }
+      if (opts.activeOnly) {
+        clauses.push("(not_fully_idle = 1 OR status = 'CASCADE_RUN_STATUS_RUNNING') AND killed = 0");
+      }
+      if (!opts.includeSubagents) {
+        clauses.push("parent_conversation_id = ''");
+      }
+      if (opts.sinceMs && opts.sinceMs > 0) {
+        // 真实库使用空格分隔 UTC 时间（ASCII ' ' < 'T'），下推前扣减 14h 安全兜底时区偏移，末尾保留精确毫秒过滤
+        const sqlSinceBound = new Date(Math.max(0, opts.sinceMs - 14 * 3_600_000))
+          .toISOString()
+          .replace('T', ' ')
+          .replace('Z', '');
+        clauses.push('last_modified_time >= ?');
+        params.push(sqlSinceBound);
+      }
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rawLimit = opts.limit ?? 200;
-    const sqlLimit = opts.sinceMs ? Math.max(rawLimit * 2, 200) : rawLimit;
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rawLimit = opts.limit ?? 200;
+      const sqlLimit = opts.sinceMs ? rawLimit + 32 : rawLimit;
 
-    const rows = db
-      .prepare(
-        `SELECT
-          conversation_id, title, preview, step_count, last_modified_time,
-          workspace_uris, status, source, project_id, agent_name,
-          parent_conversation_id, nesting_depth, not_fully_idle, killed,
-          last_user_input_time, last_user_input_step_index, group_id
-         FROM conversation_summaries
-         ${where}
-         ORDER BY last_modified_time DESC
-         LIMIT ?`,
-      )
-      .all(...params, sqlLimit) as Record<string, unknown>[];
+      const rows = db
+        .prepare(
+          `SELECT
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, status, source, project_id, agent_name,
+            parent_conversation_id, nesting_depth, not_fully_idle, killed,
+            last_user_input_time, last_user_input_step_index, group_id
+           FROM conversation_summaries
+           ${where}
+           ORDER BY last_modified_time DESC
+           LIMIT ?`,
+        )
+        .all(...params, sqlLimit) as Record<string, unknown>[];
 
-    let mapped = rows.map(mapSummaryRow);
-    if (opts.sinceMs && opts.sinceMs > 0) {
-      mapped = mapped.filter((item) => item.lastModifiedMs >= opts.sinceMs!);
-    }
-    return mapped.slice(0, rawLimit);
-  });
+      let mapped = rows.map(mapSummaryRow);
+      if (opts.sinceMs && opts.sinceMs > 0) {
+        mapped = mapped.filter((item) => item.lastModifiedMs >= opts.sinceMs!);
+      }
+      return mapped.slice(0, rawLimit);
+    },
+    opts.db,
+  );
 }
 
 // 获取单条对话汇总元数据
 export function getConversationSummary(
   dbPath: string,
   conversationId: string,
+  existingDb?: DatabaseSync | null,
 ): ConversationSummary | null {
   if (!conversationId.trim()) return null;
-  return withReadOnlyDb(dbPath, null, (db) => {
-    const row = db
-      .prepare(
-        `SELECT
-          conversation_id, title, preview, step_count, last_modified_time,
-          workspace_uris, status, source, project_id, agent_name,
-          parent_conversation_id, nesting_depth, not_fully_idle, killed,
-          last_user_input_time, last_user_input_step_index, group_id
-         FROM conversation_summaries
-         WHERE conversation_id = ?`,
-      )
-      .get(conversationId) as Record<string, unknown> | undefined;
-    return row ? mapSummaryRow(row) : null;
-  });
+  return withReadOnlyDb(
+    dbPath,
+    null,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, status, source, project_id, agent_name,
+            parent_conversation_id, nesting_depth, not_fully_idle, killed,
+            last_user_input_time, last_user_input_step_index, group_id
+           FROM conversation_summaries
+           WHERE conversation_id = ?`,
+        )
+        .get(conversationId) as Record<string, unknown> | undefined;
+      return row ? mapSummaryRow(row) : null;
+    },
+    existingDb,
+  );
 }
 
 // 清理用户输入中的 FTS5 保留操作符与特殊符号，避免 MATCH 语法错误

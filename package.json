@@ -1,6 +1,6 @@
 {
   "name": "superagent-deck",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "description": "Antigravity dashboard for cross-project task dispatch, live status, read-only local media previews, and evidence-based review.",

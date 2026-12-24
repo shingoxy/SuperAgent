@@ -1,7 +1,7 @@
 {
   "name": "superagent-deck",
   "displayName": "SuperAgent Deck",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Antigravity dashboard for cross-project task dispatch, live status, read-only local media previews, and evidence-based review.",
   "logo": "assets/logo.svg",
   "license": "MIT",

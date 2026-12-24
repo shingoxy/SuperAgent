@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { recordIoMetric } from './io-metrics.js';
 import { decodeFileUriToPath, normalizeFsPathForCompare } from './paths.js';
 import type { ProjectInfo } from './types.js';
+
+const projectsCache = new Map<
+  string,
+  { readonly signature: string; readonly projects: readonly ProjectInfo[] }
+>();
 
 interface RawProjectResource {
   readonly folderUri?: string;
@@ -77,13 +83,47 @@ export function parseProjectJson(raw: unknown, fallbackId: string): ProjectInfo 
   };
 }
 
-// 只读加载 ~/.gemini/config/projects/*.json
+// 计算项目目录成员文件名 + size/mtime 轻量签名，供缓存在不重读 JSON 的前提下感知外部改动
+export function getProjectsSignature(projectsDir: string): string {
+  if (!fs.existsSync(projectsDir)) {
+    projectsCache.delete(projectsDir);
+    return 'missing';
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(projectsDir).filter((name) => name.endsWith('.json')).sort();
+  } catch {
+    projectsCache.delete(projectsDir);
+    return 'error';
+  }
+  const sigParts: string[] = [];
+  for (const fileName of entries) {
+    const fullPath = path.join(projectsDir, fileName);
+    try {
+      const st = fs.statSync(fullPath);
+      sigParts.push(`${fileName}:${st.size}:${st.mtimeMs}`);
+    } catch {
+      sigParts.push(`${fileName}:err`);
+    }
+  }
+  return sigParts.join('|');
+}
+
+// 只读加载 ~/.gemini/config/projects/*.json（目录成员 stat 未变化时直接命中内存缓存）
 export function loadProjects(projectsDir: string): ProjectInfo[] {
-  if (!fs.existsSync(projectsDir)) return [];
+  const signature = getProjectsSignature(projectsDir);
+  if (signature === 'missing' || signature === 'error') {
+    return [];
+  }
+  const cached = projectsCache.get(projectsDir);
+  if (cached && cached.signature === signature) {
+    recordIoMetric('projectsCacheHits');
+    return [...cached.projects];
+  }
 
   let entries: string[];
   try {
-    entries = fs.readdirSync(projectsDir).filter((name) => name.endsWith('.json'));
+    entries = fs.readdirSync(projectsDir).filter((name) => name.endsWith('.json')).sort();
   } catch {
     return [];
   }
@@ -104,10 +144,16 @@ export function loadProjects(projectsDir: string): ProjectInfo[] {
     }
   }
 
-  return projects.sort((a, b) => {
+  const sorted = projects.sort((a, b) => {
     if (a.isSystem !== b.isSystem) return a.isSystem ? 1 : -1;
     return a.name.localeCompare(b.name, 'zh-CN');
   });
+  if (projectsCache.size >= 32) {
+    const oldest = projectsCache.keys().next().value;
+    if (oldest) projectsCache.delete(oldest);
+  }
+  projectsCache.set(projectsDir, { signature, projects: sorted });
+  return [...sorted];
 }
 
 // 根据工作区路径反查所属项目（优先精确匹配，其次前缀归属）

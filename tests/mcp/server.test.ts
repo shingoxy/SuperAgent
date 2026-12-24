@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.js';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { handleHookEvent } from '../../src/hooks/lifecycle.js';
 import { cleanupAuditorConversations, dispatchTicket, drainWriteQueue } from '../../src/mcp/dispatch.js';
@@ -4778,6 +4779,67 @@ describe('SuperAgent MCP Server', () => {
 
       await c2.close();
     } finally {
+      await srv.close();
+    }
+  });
+
+  it('hits shared LiveState cache on unchanged consecutive polls, invalidates on mutations, and exposes ioMetrics on ui_bridge_control', async () => {
+    const fx = createTestFixtureEnv();
+    const sumDb = new DatabaseSync(fx.summariesDbPath);
+    sumDb.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0");
+    sumDb.close();
+
+    const srv = createSuperAgentServer({
+      dataDir: fx.dataDir,
+      projectsDir: fx.projectsDir,
+      summariesDbPath: fx.summariesDbPath,
+      brainDir: fx.brainDir,
+      daemonDir: fx.daemonDir,
+      codexMemoriesV2Dir: fx.codexMemoriesV2Dir,
+      env: {},
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'io-cache-test', version: '1.0.0' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+
+    try {
+      resetIoMetrics();
+      await client.callTool({ name: 'ui_get_live_state', arguments: { viewHint: 'global' } });
+      expect(getIoMetricsSnapshot().counters.liveStateBuilds).toBe(1);
+      expect(getIoMetricsSnapshot().counters.liveStateCacheHits).toBe(0);
+
+      // 第二次短时间拉取直接命中共享 LiveState 缓存（零二次构表）
+      const second = await client.callTool({ name: 'ui_get_live_state', arguments: { viewHint: 'aux_pane' } });
+      expect(getIoMetricsSnapshot().counters.liveStateBuilds).toBe(1);
+      expect(getIoMetricsSnapshot().counters.liveStateCacheHits).toBe(1);
+      expect((second.structuredContent as { viewHint?: string }).viewHint).toBe('aux_pane');
+
+      // open_deck 也可复用已计算的 baseLive
+      const openDeck = await client.callTool({ name: 'open_deck', arguments: {} });
+      expect(getIoMetricsSnapshot().counters.liveStateBuilds).toBe(1);
+      expect(getIoMetricsSnapshot().counters.liveStateCacheHits).toBe(2);
+      expect((openDeck.structuredContent as { viewHint?: string }).viewHint).toBeUndefined();
+
+      // 业务写入使共享缓存立即失效，下一次轮询重新计算
+      await client.callTool({
+        name: 'ui_memory_control',
+        arguments: { action: 'save', projectId: 'proj-1', content: '新关键事实使缓存失效' },
+      });
+      await client.callTool({ name: 'ui_get_live_state', arguments: { viewHint: 'global' } });
+      expect(getIoMetricsSnapshot().counters.liveStateBuilds).toBe(2);
+
+      // ui_bridge_control 返回轻量化进程级 ioMetrics 诊断信息
+      const bridgeRes = await client.callTool({
+        name: 'ui_bridge_control',
+        arguments: { action: 'status' },
+      });
+      const sc = bridgeRes.structuredContent as {
+        ioMetrics?: { counters?: { liveStateBuilds?: number; liveStateCacheHits?: number } };
+      };
+      expect(sc.ioMetrics?.counters?.liveStateBuilds).toBe(2);
+      expect(sc.ioMetrics?.counters?.liveStateCacheHits).toBe(2);
+    } finally {
+      await client.close();
       await srv.close();
     }
   });

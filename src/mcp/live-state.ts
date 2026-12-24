@@ -1,10 +1,12 @@
 import fs from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import { pendingMedia } from '../core/media.js';
 import { currentReport } from '../core/text-results.js';
 import {
   activeParentIds,
   getConversationSummary,
   listConversationSummaries,
+  withSummariesDb,
 } from '../core/antigravity-read.js';
 import type { LedgerStore } from '../core/db.js';
 import {
@@ -81,6 +83,14 @@ export interface LiveStateOptions {
   readonly availableModels?: readonly ModelOption[];
   readonly activeAuditProjectIds?: ReadonlySet<string>;
   readonly bridgeStatus?: DeckBridgeStatus;
+  /** 可选传入当前轮已打开的只读 conversation_summaries 句柄 */
+  readonly summariesDb?: DatabaseSync | null;
+  /** 调用方已执行 stale recovery 时跳过二次恢复扫描 */
+  readonly skipStaleAuditRecovery?: boolean;
+  /** 调用方传入的在途二审记录（避免重复查询 audits 表） */
+  readonly precomputedActiveAudits?: readonly AuditRecord[];
+  /** 回传本轮已读取的近期会话列表，供同轮 collectTextResults 复用 */
+  readonly onRecentConversations?: (convs: readonly ConversationSummary[]) => void;
 }
 
 export interface TicketDetailQuery {
@@ -164,6 +174,7 @@ function buildSuperAgentThreads(
   recentConvs: readonly ConversationSummary[],
   allEvents: readonly ActivityEventRecord[],
   masterConversationId: string | null = null,
+  summariesDb?: DatabaseSync | null,
 ): readonly ConversationThreadSummary[] {
   const resolveName = (projectId: string): string | null =>
     projectMap.get(projectId)?.name ?? null;
@@ -222,7 +233,7 @@ function buildSuperAgentThreads(
   const knownProjects = getKnownRouteProjects(projectMap);
   const summaries: ConversationThreadSummary[] = [];
   for (const convId of candidateIds) {
-    const conv = convById.get(convId) ?? getConversationSummary(paths.summariesDbPath, convId);
+    const conv = convById.get(convId) ?? getConversationSummary(paths.summariesDbPath, convId, summariesDb);
     const chatEvs = chatEventsByConv.get(convId) ?? [];
     const dispatchEvs = dispatchEventsByConv.get(convId) ?? [];
     if (!conv && chatEvs.length === 0) continue;
@@ -384,6 +395,19 @@ export function buildLiveState(
   paths: ResolvedPaths,
   opts: LiveStateOptions = {},
 ): DeckLiveState {
+  const runWithDb = (summariesDb: DatabaseSync | null): DeckLiveState =>
+    buildLiveStateWithDb(store, paths, opts, summariesDb);
+  return opts.summariesDb !== undefined
+    ? runWithDb(opts.summariesDb)
+    : withSummariesDb(paths.summariesDbPath, runWithDb);
+}
+
+function buildLiveStateWithDb(
+  store: LedgerStore,
+  paths: ResolvedPaths,
+  opts: LiveStateOptions,
+  summariesDb: DatabaseSync | null,
+): DeckLiveState {
   const nowMs = opts.nowMs ?? Date.now();
   const stallThresholdSec = opts.stallThresholdSec ?? 180;
   const env = opts.env ?? process.env;
@@ -402,13 +426,18 @@ export function buildLiveState(
     activeOnly: true,
     includeSubagents: false,
     limit: 100,
+    db: summariesDb,
   });
-  const activeParents = activeConvs.length ? activeParentIds(paths.summariesDbPath) : new Set<string>();
+  const activeParents = activeConvs.length
+    ? activeParentIds(paths.summariesDbPath, summariesDb)
+    : new Set<string>();
   const activeById = new Map(activeConvs.map(c => [c.conversationId, c]));
   const recentConvs = listConversationSummaries(paths.summariesDbPath, {
     includeSubagents: false,
     limit: 100,
+    db: summariesDb,
   });
+  opts.onRecentConversations?.(recentConvs);
 
   const activeConvIdSet = new Set(activeConvs.map((c) => c.conversationId));
   const targetSnapshots = new Map<string, LiveActionSnapshot>();
@@ -458,6 +487,7 @@ export function buildLiveState(
     recentConvs,
     allRecentEvents,
     opts.settings?.masterConversationId ?? null,
+    summariesDb,
   );
   const superAgentMainConvIds = new Set(superAgentThreads.map((t) => t.conversationId));
 
@@ -477,18 +507,21 @@ export function buildLiveState(
     if (evMs > prev) llmAuditMaxMsByProj.set(ev.projectId, evMs);
   }
 
-  recoverStaleDeepAudits(store, paths, { nowMs });
+  // 合并僵尸二审回收与在途列表查询，消除同刷新周期重复全表扫描 audits
+  const activeAudits = opts.skipStaleAuditRecovery
+    ? (opts.precomputedActiveAudits ?? store.listAuditsByDeepStatus(['running', 'queued'], 50))
+    : recoverStaleDeepAudits(store, paths, { nowMs, summariesDb }).activeAudits;
 
   const auditorConvIds = new Set<string>();
   const auditingProjectIds = new Set<string>(opts.activeAuditProjectIds ?? []);
-  for (const aud of store.listAuditsByDeepStatus(['running', 'queued'], 50)) {
+  for (const aud of activeAudits) {
     if (aud.auditorConversationId) {
       auditorConvIds.add(aud.auditorConversationId);
     }
     const projId =
       (aud.ticketId ? store.getTicket(aud.ticketId)?.projectId : null) ??
       convSummaryById.get(aud.conversationId)?.projectId ??
-      getConversationSummary(paths.summariesDbPath, aud.conversationId)?.projectId ??
+      getConversationSummary(paths.summariesDbPath, aud.conversationId, summariesDb)?.projectId ??
       null;
     if (!projId || projId === outsideProject.id) continue;
 
@@ -961,6 +994,7 @@ export function buildTicketDetail(
   query: TicketDetailQuery,
   opts: { readonly nowMs?: number; readonly stallThresholdSec?: number } = {},
 ): TicketDetailPayload {
+  return withSummariesDb(paths.summariesDbPath, (summariesDb) => {
   const nowMs = opts.nowMs ?? Date.now();
   const stallThresholdSec = opts.stallThresholdSec ?? 180;
   const projects = loadProjects(paths.projectsDir);
@@ -995,6 +1029,7 @@ export function buildTicketDetail(
       projectId: resolvedProjectId,
       includeSubagents: false,
       limit: 12,
+      db: summariesDb,
     });
   }
   if (!ticket && !primaryConvId && conversations.length > 0) {
@@ -1002,7 +1037,7 @@ export function buildTicketDetail(
   }
 
   const convSummary = primaryConvId
-    ? getConversationSummary(paths.summariesDbPath, primaryConvId)
+    ? getConversationSummary(paths.summariesDbPath, primaryConvId, summariesDb)
     : null;
   if (convSummary && !conversations.some((c) => c.conversationId === convSummary.conversationId)) {
     conversations = [convSummary, ...conversations];
@@ -1044,7 +1079,7 @@ export function buildTicketDetail(
       paths,
       primaryConvId,
       isActive && convSummary ? convSummary : undefined,
-      isActive && activeParentIds(paths.summariesDbPath).has(primaryConvId),
+      isActive && activeParentIds(paths.summariesDbPath, summariesDb).has(primaryConvId),
       nowMs,
       stallThresholdSec,
     );
@@ -1185,6 +1220,7 @@ export function buildTicketDetail(
     memories,
     catalogSessions,
   };
+  });
 }
 
 // 按需读取单个对话的多轮上下文消息与跨项目派单关联链路
@@ -1194,6 +1230,7 @@ export function buildConversationThread(
   conversationId: string,
   opts: { readonly maxMessages?: number; readonly masterConversationId?: string | null } = {},
 ): ConversationThreadPayload {
+  return withSummariesDb(paths.summariesDbPath, (summariesDb) => {
   const loadedProjects = loadProjects(paths.projectsDir);
   const outside = createOutsideProject();
   const projectMap = new Map<string, ProjectInfo>();
@@ -1203,10 +1240,16 @@ export function buildConversationThread(
   projectMap.set(outside.id, outside);
   const resolveName = (pid: string): string | null => projectMap.get(pid)?.name ?? null;
 
-  const conv = getConversationSummary(paths.summariesDbPath, conversationId);
-  const convEvents = store
-    .listActivityEvents({ limit: 80 })
-    .filter((e) => e.conversationId === conversationId);
+  const summaryCache = new Map<string, ConversationSummary | null>();
+  const readSummary = (cid: string): ConversationSummary | null => {
+    if (summaryCache.has(cid)) return summaryCache.get(cid)!;
+    const hit = getConversationSummary(paths.summariesDbPath, cid, summariesDb);
+    summaryCache.set(cid, hit);
+    return hit;
+  };
+
+  const conv = readSummary(conversationId);
+  const convEvents = store.listActivityEvents({ conversationId, limit: 80 });
   const knownProjects = getKnownRouteProjects(projectMap);
   const txPath = getTranscriptPath(paths.brainDir, conversationId);
   const maxMessages = opts.maxMessages ?? 40;
@@ -1295,7 +1338,7 @@ export function buildConversationThread(
     const targetConversationId =
       link.targetConversationId ?? matchedAssignment?.conversationId ?? null;
     const convSummary = targetConversationId
-      ? getConversationSummary(paths.summariesDbPath, targetConversationId)
+      ? readSummary(targetConversationId)
       : null;
     const sessionTitle = link.sessionTitle ?? convSummary?.title ?? null;
 
@@ -1356,4 +1399,5 @@ export function buildConversationThread(
     messages: enrichedMessages,
     dispatchLinks: enrichedLinks,
   };
+  });
 }
