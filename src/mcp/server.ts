@@ -103,9 +103,7 @@ import {
   collectTrackedTranscriptSigs,
   computeExternalSignature,
   createLiveStateCache,
-  hasActiveWorkForCacheTtl,
-  LIVE_CACHE_ACTIVE_TTL_MS,
-  LIVE_CACHE_IDLE_TTL_MS,
+  liveStateTtlMs,
   overlayLiveView,
   stripViewFields,
 } from './live-state-cache.js';
@@ -686,6 +684,7 @@ export function createSuperAgentServer(
     readonly viewHint?: 'global' | 'aux_pane' | 'inline';
     readonly stallThresholdSec?: number;
     readonly nowMs?: number;
+    readonly forceRefresh?: boolean;
     readonly includePostProcess: boolean;
     readonly includeAvailableModels: boolean;
   }): Promise<{
@@ -710,7 +709,7 @@ export function createSuperAgentServer(
       activeAuditSig: buildActiveAuditSig(),
       bridgeRuntimeSig: buildBridgeRuntimeSig(),
     });
-    const hit = liveStateCache.get(preSig, nowMs, req.includePostProcess);
+    const hit = req.forceRefresh ? null : liveStateCache.get(preSig, nowMs, req.includePostProcess);
     if (hit) {
       recordIoMetric('liveStateCacheHits');
       const availableModels = req.includeAvailableModels
@@ -727,7 +726,9 @@ export function createSuperAgentServer(
 
     const built = withSummariesDb(paths.summariesDbPath, (summariesDb) => {
       let recentConvs: readonly ConversationSummary[] = [];
+      let nextExpiryMs = Infinity;
       const rawLive = buildLiveState(store, paths, {
+        onExpiry: deadline => { nextExpiryMs = Math.min(nextExpiryMs, deadline); },
         stallThresholdSec,
         nowMs,
         env,
@@ -744,10 +745,11 @@ export function createSuperAgentServer(
       let inboxSnap: TextInboxSnapshot | undefined;
       if (req.includePostProcess) {
         try {
-          collectTextResults(store, paths, rawLive, nowMs, {
+          const { hasBacklog } = collectTextResults(store, paths, rawLive, nowMs, {
             summariesDb,
             recentConversations: recentConvs,
           });
+          if (hasBacklog) nextExpiryMs = nowMs;
           updateResultSummaries(store, paths, settings, lsEndpoint, options.fetchImpl, summariesDb);
         } catch {
           // 单次文件读取失败时仍可打开上次已保存的成果。
@@ -770,7 +772,7 @@ export function createSuperAgentServer(
         }
         inboxSnap = textInboxWithExpiry(store, nowMs);
       }
-      return { processedLive, inboxSnap };
+      return { processedLive, inboxSnap, nextExpiryMs };
     });
 
     recordIoMetric('liveStateBuilds');
@@ -788,10 +790,8 @@ export function createSuperAgentServer(
     liveStateCache.set({
       signature: postSig,
       builtAtMs: nowMs,
-      ttlMs: hasActiveWorkForCacheTtl(store, cleanBase)
-        ? LIVE_CACHE_ACTIVE_TTL_MS
-        : LIVE_CACHE_IDLE_TTL_MS,
-      textInboxNextExpiryMs: built.inboxSnap?.nextExpiryMs ?? Infinity,
+      ttlMs: liveStateTtlMs(store, cleanBase, nowMs, stallThresholdSec, built.inboxSnap?.value),
+      textInboxNextExpiryMs: Math.min(built.nextExpiryMs, built.inboxSnap?.nextExpiryMs ?? Infinity),
       postProcessed: req.includePostProcess,
       lsEndpoint,
       baseLive: cleanBase,
@@ -924,7 +924,7 @@ export function createSuperAgentServer(
           bridgeRuntimeSig: buildBridgeRuntimeSig(true),
         });
         const hit = liveStateCache.get(sig, nowMs, true);
-        return hit ? hit.baseLive : null;
+        return hit ? { ...hit.baseLive, textInbox: hit.textInbox } : null;
       },
       onWriteQueuePending: (lsEndpoint) => {
         if (lsEndpoint) advanceQueue();
@@ -938,11 +938,13 @@ export function createSuperAgentServer(
           return;
         }
         if (lsEndpoint && store.hasWaitingTicketDispatches()) advanceQueue();
+        let nextExpiryMs = extra?.nextExpiryMs ?? Infinity;
         try {
-          collectTextResults(store, paths, live, nowMs, {
+          const { hasBacklog } = collectTextResults(store, paths, live, nowMs, {
             summariesDb: extra?.summariesDb,
             recentConversations: extra?.recentConversations,
           });
+          if (hasBacklog) nextExpiryMs = nowMs;
           updateResultSummaries(
             store,
             paths,
@@ -985,17 +987,15 @@ export function createSuperAgentServer(
         liveStateCache.set({
           signature: postSig,
           builtAtMs: nowMs,
-          ttlMs: hasActiveWorkForCacheTtl(store, cleanBase)
-            ? LIVE_CACHE_ACTIVE_TTL_MS
-            : LIVE_CACHE_IDLE_TTL_MS,
-          textInboxNextExpiryMs: inboxSnap.nextExpiryMs,
+          ttlMs: liveStateTtlMs(store, cleanBase, nowMs, 180, inboxSnap.value),
+          textInboxNextExpiryMs: Math.min(nextExpiryMs, inboxSnap.nextExpiryMs),
           postProcessed: true,
           lsEndpoint,
           baseLive: cleanBase,
           textInbox: inboxSnap.value,
           trackedTranscripts: collectTrackedTranscriptSigs(paths, cleanBase),
         });
-        return processedLive;
+        return { ...processedLive, textInbox: inboxSnap.value };
       },
     });
   }
@@ -2194,6 +2194,7 @@ export function createSuperAgentServer(
       description: 'App-only 增量态势拉取接口',
       inputSchema: {
         viewHint: z.enum(['global', 'aux_pane', 'inline']).optional(),
+        forceRefresh: z.boolean().optional(),
         stallThresholdSec: z.number().int().min(30).max(3600).optional(),
       },
       _meta: {
@@ -2203,6 +2204,7 @@ export function createSuperAgentServer(
     async (args) => {
       const { live, textInbox } = await resolveSharedLiveState({
         viewHint: args.viewHint,
+        forceRefresh: args.forceRefresh,
         stallThresholdSec: args.stallThresholdSec,
         includePostProcess: true,
         includeAvailableModels: true,

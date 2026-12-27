@@ -7,6 +7,7 @@ import type { LedgerStore } from './db.js';
 import type { DeckLiveState, MediaItem, MediaRequest, MediaResponse, ProjectInfo, TicketRecord } from './types.js';
 import { decodeFileUriToPath, getTranscriptPath } from './paths.js';
 import { parseTranscriptLine } from './transcript.js';
+import { recordIoMetric } from './io-metrics.js';
 import { reportAttachments } from './media-links.js';
 
 const run = promisify(execFile);
@@ -65,8 +66,108 @@ function inside(root: string, file: string) {
   return rel !== '' && !path.isAbsolute(rel) && !rel.split(path.sep).includes('..');
 }
 
-type ReportFile = { fingerprint: string; bytes: number; modifiedMs: number };
-type MediaReader<T> = (meta: ReportFile & {file: string; mime: string}, fd: number) => T;
+type ReportFile = { fingerprint: string; bytes: number; modifiedMs: number; contentHash?: string; legacyFingerprint?: string };
+type MediaMeta = { file: string; mime: string; bytes: number; fingerprint: string; legacyFingerprint: string; modifiedMs: number };
+type MediaReader<T> = (meta: MediaMeta, fd: number) => T;
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const CONTENT_HASH_CACHE_LIMIT = 256;
+const CONTENT_HASH_CHUNK_BYTES = 1024 * 1024;
+const verifiedContentHashes = new Map<string, string>();
+const REPORT_CHANGED_ERROR = '原报告附件已变化，无法确认原版本，请让原会话重新交付';
+
+// 以流式分块计算文件 SHA-256，避免为大视频一次性分配整块内存；同时检测读取期间的文件截断或追加。
+function hashFdSha256(fd: number, bytes: number): string {
+  const hash = createHash('sha256');
+  const buf = Buffer.alloc(Math.min(Math.max(bytes, 1), CONTENT_HASH_CHUNK_BYTES));
+  let offset = 0;
+  while (offset < bytes) {
+    const toRead = Math.min(buf.length, bytes - offset);
+    const n = fs.readSync(fd, buf, 0, toRead, offset);
+    if (n <= 0) throw new Error('媒体读取不完整');
+    recordIoMetric('mediaHashBytes', n);
+    hash.update(buf.subarray(0, n));
+    offset += n;
+  }
+  const extra = Buffer.alloc(1);
+  if (fs.readSync(fd, extra, 0, 1, offset) > 0) throw new Error('媒体读取不完整');
+  return hash.digest('hex');
+}
+
+// 缓存键同时包含稳定指纹与旧版指纹（含 ctimeNs），任一元数据变动即失效重算。
+function getContentHashKey(meta: MediaMeta): string {
+  return `${meta.fingerprint}:${meta.legacyFingerprint}`;
+}
+
+function rememberContentHash(meta: MediaMeta, hash: string): void {
+  const key = getContentHashKey(meta);
+  if (verifiedContentHashes.has(key)) verifiedContentHashes.delete(key);
+  verifiedContentHashes.set(key, hash);
+  if (verifiedContentHashes.size > CONTENT_HASH_CACHE_LIMIT) {
+    const oldest = verifiedContentHashes.keys().next().value;
+    if (oldest !== undefined) verifiedContentHashes.delete(oldest);
+  }
+}
+
+function cachedHash(meta: MediaMeta) {
+  const hash = verifiedContentHashes.get(getContentHashKey(meta));
+  if (hash) recordIoMetric('mediaHashCacheHits');
+  return hash;
+}
+
+function sameFileVersion(fd: number, meta: MediaMeta) {
+  const s = fs.fstatSync(fd, {bigint:true});
+  return createHash('sha256').update([s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')).digest('hex') === meta.legacyFingerprint;
+}
+
+function readCachedContentHash(meta: MediaMeta, read: <T>(use: MediaReader<T>) => T): string {
+  const cached = cachedHash(meta);
+  if (cached !== undefined) return cached;
+  return read((m, fd) => {
+    const hash = hashFdSha256(fd, m.bytes);
+    if (m.fingerprint !== meta.fingerprint || m.legacyFingerprint !== meta.legacyFingerprint ||
+        !sameFileVersion(fd, m)) {
+      throw new Error('媒体已变化，请重新打开');
+    }
+    rememberContentHash(m, hash);
+    return hash;
+  });
+}
+
+function isValidSavedEntry(value: unknown): value is ReportFile {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.fingerprint === 'string' &&
+    SHA256_HEX_RE.test(candidate.fingerprint) &&
+    typeof candidate.bytes === 'number' &&
+    Number.isFinite(candidate.bytes) &&
+    typeof candidate.modifiedMs === 'number' &&
+    Number.isFinite(candidate.modifiedMs)
+  );
+}
+
+// 核验当前文件与入库快照是否匹配：快验指纹 -> 新报告内容哈希兜底 -> 旧报告 bytes+mtime 兼容。
+function verifySavedEntry(
+  entry: ReportFile,
+  current: MediaMeta,
+  read: <T>(use: MediaReader<T>) => T,
+): { unverified: boolean } {
+  // 新记录同时核对 ctime，避免等长覆盖并还原 mtime 后误用旧的内容证据。
+  if (entry.fingerprint === current.legacyFingerprint ||
+      (entry.fingerprint === current.fingerprint && (!entry.legacyFingerprint || entry.legacyFingerprint === current.legacyFingerprint))) {
+    return { unverified: false };
+  }
+  if (typeof entry.contentHash === 'string' && SHA256_HEX_RE.test(entry.contentHash)) {
+    if (entry.bytes !== current.bytes) throw new Error(REPORT_CHANGED_ERROR);
+    if (readCachedContentHash(current, read) !== entry.contentHash) throw new Error(REPORT_CHANGED_ERROR);
+    return { unverified: false };
+  }
+  if (entry.bytes === current.bytes && entry.modifiedMs === current.modifiedMs) {
+    return { unverified: true };
+  }
+  throw new Error(REPORT_CHANGED_ERROR);
+}
 
 let localDrives = '';
 let drivesExpire = 0;
@@ -114,8 +215,10 @@ function readMedia<T>(target: string, root: string | null, use: MediaReader<T>):
     const header = Buffer.alloc(16);
     fs.readSync(fd, header, 0, header.length, 0);
     if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
-    const fingerprint = createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')).digest('hex');
-    return use({ file, mime, bytes, fingerprint, modifiedMs: Number(stat.mtimeMs) }, fd);
+    // 稳定指纹移除易被 OneDrive/杀软属性刷新改动的 ctimeNs；legacyFingerprint 仅用于兼容历史记录。
+    const fingerprint = createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':')).digest('hex');
+    const legacyFingerprint = createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')).digest('hex');
+    return use({ file, mime, bytes, fingerprint, legacyFingerprint, modifiedMs: Number(stat.mtimeMs) }, fd);
   } finally {
     fs.closeSync(fd);
   }
@@ -151,12 +254,79 @@ async function thumbnail(file: string, mime: string) {
   return stdout.toString('base64');
 }
 
-export function captureReportMedia(body: string) {
+// 每轮收录共享同步预算。超出预算的文件只记录元数据，交给进程内单队列分块补全。
+export function createHashBudget() {
+  return { remaining: CONTENT_HASH_CHUNK_BYTES };
+}
+
+export function captureReportMedia(body: string, budget = createHashBudget(), deferred: MediaMeta[] = []) {
   return reportAttachments(body).map(link => {
     try {
-      return inspectPreviewMedia(link.file, ({fingerprint, bytes, modifiedMs}) => ({fingerprint, bytes, modifiedMs}));
+      return inspectPreviewMedia(link.file, (meta, fd): ReportFile => {
+        const {fingerprint, bytes, modifiedMs} = meta;
+        let contentHash = cachedHash(meta);
+        if (!contentHash && bytes <= budget.remaining) {
+          budget.remaining -= bytes;
+          contentHash = hashFdSha256(fd, bytes);
+          if (!sameFileVersion(fd, meta)) throw new Error('读取期间媒体已变化');
+          rememberContentHash(meta, contentHash);
+        }
+        if (!contentHash) deferred.push(meta);
+        return {fingerprint, bytes, modifiedMs, contentHash, legacyFingerprint: meta.legacyFingerprint};
+      });
     } catch { return null; }
   });
+}
+
+let hashQueue = Promise.resolve();
+
+async function backgroundHash(meta: MediaMeta, store: LedgerStore) {
+  const cached = cachedHash(meta);
+  if (cached) return cached;
+  const handle = await fs.promises.open(meta.file, 'r');
+  try {
+    if (!sameFileVersion(handle.fd, meta)) return;
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(Math.min(CONTENT_HASH_CHUNK_BYTES, meta.bytes));
+    for (let pos = 0; pos < meta.bytes;) {
+      if (!store.raw.isOpen) return;
+      const {bytesRead} = await handle.read(buf, 0, Math.min(buf.length, meta.bytes - pos), pos);
+      if (!bytesRead) return;
+      recordIoMetric('mediaHashBytes', bytesRead);
+      hash.update(buf.subarray(0, bytesRead));
+      pos += bytesRead;
+      if (pos < meta.bytes) await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (!sameFileVersion(handle.fd, meta)) return;
+    const result = hash.digest('hex');
+    rememberContentHash(meta, result);
+    return result;
+  } finally { await handle.close(); }
+}
+
+export type DeferredMedia = MediaMeta;
+
+// 只补全本次登记的精确快照，不因重命名、替换、并发改写或切换账本覆盖历史证据。
+export function queueReportHashes(store: LedgerStore, key: string, snapshot: string, files: MediaMeta[]) {
+  hashQueue = hashQueue.then(async () => {
+    if (!store.raw.isOpen || store.getMetaValue(key) !== snapshot) return;
+    const entries: (ReportFile | null)[] = JSON.parse(snapshot);
+    for (const meta of files) {
+      if (!store.raw.isOpen) return;
+      try {
+        const hash = await backgroundHash(meta, store);
+        if (hash) for (const entry of entries) {
+          if (entry?.legacyFingerprint === meta.legacyFingerprint && entry.fingerprint === meta.fingerprint &&
+              !entry.contentHash) entry.contentHash = hash;
+        }
+      } catch { /* 文件离线时保留已有指纹，不把当前文件冒充原件。 */ }
+    }
+    const next = JSON.stringify(entries);
+    if (next !== snapshot && store.raw.isOpen) {
+      store.raw.prepare('UPDATE schema_meta SET value=? WHERE key=? AND value=?').run(next,key,snapshot);
+    }
+  }).catch(() => { /* 账本关闭或锁冲突不阻塞后续报告。 */ });
+  return hashQueue;
 }
 
 export async function reportAttachment(body: string, index: number,
@@ -176,6 +346,7 @@ export async function reportAttachment(body: string, index: number,
   };
   let meta = read(m => m);
   let unverified = false;
+  let savedEntry: ReportFile | null | undefined;
   if (original) {
     if (original.files === null) {
       // 无登记记录的旧版报告保留原来的时间限制。
@@ -188,32 +359,44 @@ export async function reportAttachment(body: string, index: number,
       try { saved = JSON.parse(original.files); } catch { throw new Error('报告附件记录损坏'); }
       if (!Array.isArray(saved) || index >= saved.length) throw new Error('报告附件记录不完整');
       // 只有明确登记失败的项可恢复，不回填、替换或伪造历史指纹。
-      unverified = saved[index] === null;
-      if (!unverified && saved[index]?.fingerprint !== meta.fingerprint) {
-        throw new Error('原报告附件已变化，无法确认原版本，请让原会话重新交付');
+      if (saved[index] === null) {
+        savedEntry = null;
+        unverified = true;
+      } else {
+        if (!isValidSavedEntry(saved[index])) throw new Error(REPORT_CHANGED_ERROR);
+        savedEntry = saved[index];
+        unverified = verifySavedEntry(savedEntry, meta, read).unverified;
       }
     }
   }
   if (action === 'thumbnail') {
-    // 云盘初次读取可能改变文件元数据。仅无历史指纹时允许重新验证并重做一次缩略图。
+    // 云盘初次读取可能改变文件元数据。仅无历史指纹或新元数据仍通过原版本校验时允许重试一次。
     for (let attempt = 0; ; attempt++) {
       const data = await thumbnail(meta.file, meta.mime).catch(error => {
         if (error?.code === 'ENOENT') throw new Error('未找到 FFmpeg，无法生成缩略图，可点击查看原件');
         throw new Error('缩略图生成失败，请检查文件是否已同步并可解码');
       });
       const current = read(m => m);
-      if (current.fingerprint === meta.fingerprint) return { data, unverified };
-      if (attempt || !unverified || original?.files === null) {
-        throw new Error('生成缩略图时文件发生变化，请等待同步完成再刷新');
+      if (current.legacyFingerprint === meta.legacyFingerprint) return { data, unverified };
+      if (attempt === 0) {
+        if (savedEntry === null) {
+          meta = current;
+          continue;
+        }
+        if (savedEntry !== undefined) {
+          unverified = verifySavedEntry(savedEntry, current, read).unverified;
+          meta = current;
+          continue;
+        }
       }
-      meta = current;
+      throw new Error('生成缩略图时文件发生变化，请等待同步完成再刷新');
     }
   }
   if (offset === undefined) {
     return { attachment: { mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint, unverified } };
   }
   return read((m, fd) => {
-    if (m.fingerprint !== fingerprint || m.fingerprint !== meta.fingerprint) throw new Error('媒体已变化，请重新打开');
+    if (m.fingerprint !== fingerprint || m.legacyFingerprint !== meta.legacyFingerprint) throw new Error('媒体已变化，请重新打开');
     if (offset >= m.bytes) throw new Error('媒体读取位置越界');
     const buf = Buffer.alloc(Math.min(384 * 1024, m.bytes - offset));
     if (fs.readSync(fd, buf, 0, buf.length, offset) !== buf.length) throw new Error('媒体读取不完整');
@@ -232,7 +415,8 @@ export function registerMedia(store: LedgerStore, ticket: TicketRecord, conversa
   input: ReturnType<typeof prepareMedia>, candidate = false) {
   const db = store.raw;
   const args = [ticket.id, conversationId, input.file, input.fingerprint] as const;
-  const row = db.prepare('SELECT id,state FROM media_reviews WHERE ticket_id=? AND conversation_id=? AND file_path=? AND fingerprint=?').get(...args);
+  const row = db.prepare('SELECT id,state FROM media_reviews WHERE ticket_id=? AND conversation_id=? AND file_path=? AND fingerprint IN (?, ?)')
+    .get(ticket.id, conversationId, input.file, input.fingerprint, input.legacyFingerprint);
   if (row) {
     if (!candidate && input.requiresReview && ['candidate', 'reference', 'dismissed'].includes(String(row.state))) {
       db.prepare("UPDATE media_reviews SET state='pending',title=?,version=COALESCE(?,version) WHERE id=?")
@@ -348,7 +532,9 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   const project = projects.find((p) => p.id === item.projectId);
   const file = String(source.file_path);
   const read = (offset: number, length: number) => inspectProjectMedia(project, file, (meta, fd) => {
-    if (meta.fingerprint !== source.fingerprint) throw new Error('文件已被覆盖，请让原会话用新版本重新上报');
+    if (meta.fingerprint !== source.fingerprint && meta.legacyFingerprint !== source.fingerprint) {
+      throw new Error('文件已被覆盖，请让原会话用新版本重新上报');
+    }
     if (offset >= item.bytes) throw new Error('读取位置超出文件范围');
     const buf = Buffer.alloc(Math.min(length, item.bytes - offset));
     if (fs.readSync(fd, buf, 0, buf.length, offset) !== buf.length) throw new Error('媒体读取不完整');

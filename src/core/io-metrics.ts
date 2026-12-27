@@ -13,6 +13,8 @@ export type IoMetricsKey =
   | 'sessionCatalogWrites'
   | 'sessionCatalogSkips'
   | 'projectsCacheHits'
+  | 'mediaHashBytes'
+  | 'mediaHashCacheHits'
   | 'settingsCacheHits';
 
 export interface IoMetricsSnapshot {
@@ -34,6 +36,8 @@ const ALL_KEYS: readonly IoMetricsKey[] = [
   'sessionCatalogWrites',
   'sessionCatalogSkips',
   'projectsCacheHits',
+  'mediaHashBytes',
+  'mediaHashCacheHits',
   'settingsCacheHits',
 ];
 
@@ -51,6 +55,8 @@ function createEmptyCounters(): Record<IoMetricsKey, number> {
     sessionCatalogWrites: 0,
     sessionCatalogSkips: 0,
     projectsCacheHits: 0,
+    mediaHashBytes: 0,
+    mediaHashCacheHits: 0,
     settingsCacheHits: 0,
   };
 }

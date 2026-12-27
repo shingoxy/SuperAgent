@@ -307,12 +307,12 @@ export const App: React.FC<AppProps> = ({
   );
 
   const refreshLiveState = useCallback(
-    async (hint?: DeckSurface, opts?: { readonly autoPoll?: boolean }) => {
+    async (hint?: DeckSurface, opts?: { readonly autoPoll?: boolean; readonly forceRefresh?: boolean }) => {
       const bridge = bridgeRef.current;
       if (!bridge) return;
       const reqSeq = (liveStateSeqRef.current += 1);
       try {
-        const next = await bridge.getLiveState(hint ?? surfaceRef.current);
+        const next = await bridge.getLiveState(hint ?? surfaceRef.current, opts?.forceRefresh);
         if (liveStateSeqRef.current !== reqSeq) return;
         setLiveState(next);
         setErrorMsg(null);
@@ -1696,7 +1696,7 @@ export const App: React.FC<AppProps> = ({
             <button type="button" className="btn" onClick={() => setIsPaused((p) => !p)}>
               {isPaused ? '继续' : '暂停'}
             </button>
-            <button type="button" className="btn btn-accent" onClick={() => void refreshLiveState()}>
+            <button type="button" className="btn btn-accent" onClick={() => void refreshLiveState(undefined, {forceRefresh:true})}>
               立即刷新 ↑
             </button>
           </div>

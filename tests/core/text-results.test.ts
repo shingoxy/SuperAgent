@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { reportAttachment, prepareMedia, captureReportMedia } from '../../src/core/media.js';
+import { reportAttachment, prepareMedia, captureReportMedia, createHashBudget, queueReportHashes, type DeferredMedia } from '../../src/core/media.js';
 import { reportAttachments } from '../../src/core/media-links.js';
 import { buildLiveState } from '../../src/mcp/live-state.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -249,4 +249,102 @@ it('caches textInbox per mutation token and invalidates on direct writes or 24h 
   const fourth = textInbox(store, now + 86_400_000 + 10_000);
   expect(fourth?.illustrated).toEqual([]);
   expect(getIoMetricsSnapshot().counters.textInboxQueries).toBe(3);
+});
+
+it('hashes two reports referencing the same video once, outside foreground collection', async () => {
+  const {store,paths,live,add,line}=fixture();
+  const file=path.join(paths.dataDir,'large.mp4');
+  const bytes=Buffer.concat([Buffer.from('0000001866747970','hex'),Buffer.alloc(2*1024*1024)]);
+  fs.writeFileSync(file,bytes);
+  const body=pathToFileURL(file).href;
+  fs.writeFileSync(add('worker'),line(0,'first')+line(1,body)+line(2,'second')+line(3,body));
+  resetIoMetrics();
+  collectTextResults(store,paths,live);
+  expect(getIoMetricsSnapshot().counters.mediaHashBytes).toBe(0);
+  const hashes=()=>store.raw.prepare("SELECT value FROM schema_meta WHERE key LIKE 'report_files:%'").all()
+    .map(row=>JSON.parse(String(row.value))[0].contentHash);
+  expect(hashes()).toEqual([undefined,undefined]);
+  await vi.waitFor(()=>expect(hashes()).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/),expect.any(String)]));
+  expect(hashes()[0]).toBe(hashes()[1]);
+  expect(getIoMetricsSnapshot().counters.mediaHashBytes).toBe(bytes.length);
+  expect(getIoMetricsSnapshot().counters.mediaHashCacheHits).toBeGreaterThan(0);
+  expect(captureReportMedia(body)[0]?.contentHash).toBe(hashes()[0]);
+  expect(getIoMetricsSnapshot().counters.mediaHashBytes).toBe(bytes.length);
+});
+
+it('shares a per-pass budget and never fills changed files or overwritten snapshots',async()=>{
+  const {store,paths}=fixture();
+  const file=path.join(paths.dataDir,'budget.png');
+  const image=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),Buffer.alloc(650000)]);
+  fs.writeFileSync(file,image);
+  const budget=createHashBudget();
+  resetIoMetrics();
+  const first=pathToFileURL(file).href;
+  expect(captureReportMedia(first,budget)[0]?.contentHash).toBeDefined();
+  expect(captureReportMedia(first,budget)[0]?.contentHash).toBeDefined();
+  const deferred: DeferredMedia[]=[];
+  const second=path.join(paths.dataDir,'second.png');
+  fs.writeFileSync(second,image);
+  const snapshot=JSON.stringify(captureReportMedia(pathToFileURL(second).href,budget,deferred));
+  expect(deferred).toHaveLength(1);
+  expect(getIoMetricsSnapshot().counters.mediaHashBytes).toBe(image.length);
+  const key='report_files:budget';
+  store.setMetaValue(key,snapshot);
+  fs.appendFileSync(second,'changed');
+  await queueReportHashes(store,key,snapshot,deferred);
+  expect(store.getMetaValue(key)).toBe(snapshot);
+  const other: DeferredMedia[]=[];
+  const next=JSON.stringify(captureReportMedia(pathToFileURL(second).href,budget,other));
+  store.setMetaValue(key,'[null]');
+  await queueReportHashes(store,key,next,other);
+  expect(store.getMetaValue(key)).toBe('[null]');
+});
+
+it('verifies contentHash across metadata changes, rejects same-size tampering, and tolerates legacy metadata-only drift', async () => {
+  const { paths } = fixture();
+  const file = path.join(paths.dataDir, 'cloud.png');
+  const originalBytes = Buffer.from('89504e470d0a1a0a0000000100000002', 'hex');
+  fs.writeFileSync(file, originalBytes);
+  const body = pathToFileURL(file).href;
+
+  const captured = captureReportMedia(body);
+  expect(captured[0]?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+  const savedWithHash = JSON.stringify(captured);
+  const original = { files: savedWithHash, finishedAt: '2026-12-25T05:32:00Z' };
+
+  // 模拟云盘替换 inode 且修改 mtime，但文件内容逐字节一致 -> 通过 contentHash 核验并保持已验证状态
+  const tempCopy = path.join(paths.dataDir, 'cloud.png.tmp');
+  fs.writeFileSync(tempCopy, originalBytes);
+  const shiftedTime = new Date(Date.now() + 60_000);
+  fs.utimesSync(tempCopy, shiftedTime, shiftedTime);
+  fs.renameSync(tempCopy, file);
+
+  const synced = await reportAttachment(body, 0, 'attachment', undefined, undefined, original);
+  expect(synced.attachment?.unverified).toBe(false);
+  expect(synced.attachment?.fingerprint).not.toBe(captured[0]!.fingerprint);
+  const syncedChunk = await reportAttachment(body, 0, 'attachment', 0, synced.attachment!.fingerprint, original);
+  expect(syncedChunk.data).toBe(originalBytes.toString('base64'));
+
+  // 等字节长度篡改且元数据指纹不一致 -> 必须由 contentHash 拦截
+  const tamperedBytes = Buffer.from('89504e470d0a1a0a00000001000000ff', 'hex');
+  expect(tamperedBytes.length).toBe(originalBytes.length);
+  fs.writeFileSync(file, tamperedBytes);
+  const tamperedTime = new Date(Date.now() + 120_000);
+  fs.utimesSync(file, tamperedTime, tamperedTime);
+  await expect(reportAttachment(body, 0, 'attachment', undefined, undefined, original)).rejects.toThrow('原报告附件已变化');
+
+  // 旧记录（无 contentHash，仅模拟旧 ctimeNs 导致的指纹不一致，bytes 与 modifiedMs 精确匹配）-> 兼容放行并标记未验证
+  const stat = fs.statSync(file);
+  const legacyEntry = [{ fingerprint: 'a'.repeat(64), bytes: stat.size, modifiedMs: stat.mtimeMs }];
+  const legacyOriginal = { files: JSON.stringify(legacyEntry), finishedAt: '2026-12-25T05:32:00Z' };
+  const legacyRes = await reportAttachment(body, 0, 'attachment', undefined, undefined, legacyOriginal);
+  expect(legacyRes.attachment?.unverified).toBe(true);
+  const legacyChunk = await reportAttachment(body, 0, 'attachment', 0, legacyRes.attachment!.fingerprint, legacyOriginal);
+  expect(legacyChunk.data).toBe(tamperedBytes.toString('base64'));
+
+  // 旧记录若 bytes 或 modifiedMs 不一致 -> 仍严格拦截
+  const wrongBytes = { ...legacyOriginal, files: JSON.stringify([{ ...legacyEntry[0]!, bytes: stat.size + 1 }]) };
+  const wrongMtime = { ...legacyOriginal, files: JSON.stringify([{ ...legacyEntry[0]!, modifiedMs: stat.mtimeMs + 1 }]) };
+  await expect(reportAttachment(body, 0, 'attachment', undefined, undefined, wrongBytes)).rejects.toThrow('原报告附件已变化');
+  await expect(reportAttachment(body, 0, 'attachment', undefined, undefined, wrongMtime)).rejects.toThrow('原报告附件已变化');
 });

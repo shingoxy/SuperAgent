@@ -30,6 +30,32 @@ afterEach(() => {
 });
 
 describe('SQLite WAL ledger & state machine', () => {
+  it('adds deep_status before creating the audit index on legacy ledgers', () => {
+    const file = makeTempDbPath();
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE audits(id TEXT PRIMARY KEY,ticket_id TEXT,conversation_id TEXT,
+      verdict TEXT,evidence_json TEXT,notes TEXT,audited_at TEXT);
+      INSERT INTO audits(id) VALUES('legacy')`);
+    old.close();
+    const store = openLedgerDb(file);
+    try {
+      expect(store.raw.prepare('SELECT deep_status FROM audits').get()?.deep_status).toBe('none');
+      expect(store.raw.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_audits_deep_status'").get()).toBeDefined();
+    } finally { store.close(); }
+  });
+
+  it.each(['stopped','dropped'] as const)('ignores %s queue rows for adaptive polling', stage => {
+    const store = openLedgerDb(makeTempDbPath());
+    try {
+      const {id} = store.createTicket({projectId:'p',projectName:'P',title:'t',goal:'g'});
+      store.raw.prepare("INSERT INTO ticket_dispatches(ticket_id,access_mode,dispatch_state,payload) VALUES(?,'write','waiting','{}')").run(id);
+      expect(store.hasWaitingTicketDispatches()).toBe(true);
+      store.updateTicketStage(id,stage);
+      expect(store.hasWaitingTicketDispatches()).toBe(false);
+      expect(store.raw.prepare('SELECT payload FROM ticket_dispatches').get()?.payload).toBeNull();
+    } finally { store.close(); }
+  });
+
   it('serializes attention retries across ledger connections and retains the first decision', () => {
     const file = makeTempDbPath();
     const first = openLedgerDb(file);

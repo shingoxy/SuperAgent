@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.js';
+import { liveStateTtlMs, createLiveStateCache } from '../../src/mcp/live-state-cache.js';
 import { openLedgerDb } from '../../src/core/db.js';
 import { clearLsEndpointCache } from '../../src/core/ls-discovery.js';
 import { resolvePaths } from '../../src/core/paths.js';
@@ -1297,6 +1298,28 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
           liveState: { ...baseLive, kpis: { ...baseLive.kpis, attention: 1, needsMyAction: 1 } },
         }),
       ).toBe(15_000);
+      const inbox = {unread:1,latest:[]};
+      expect(computeAdaptiveWatcherIntervalMs({
+        watcherEnabled:true, policyPollIntervalSec:6, liveState:{...baseLive,textInbox:inbox},
+      })).toBe(15_000);
+      const now = Date.now();
+      expect(liveStateTtlMs(store,baseLive,now,180)).toBe(50_000);
+      expect(liveStateTtlMs(store,baseLive,now,180,inbox)).toBe(12_000);
+      const active = {...baseLive,kpis:{...baseLive.kpis,working:1}};
+      const ttlMs = liveStateTtlMs(store,active,now,180);
+      expect(ttlMs).toBe(4000);
+      const cache = createLiveStateCache();
+      cache.set({signature:'a',builtAtMs:now,ttlMs,textInboxNextExpiryMs:now+2600,postProcessed:true,
+        lsEndpoint:null,baseLive:active,textInbox:inbox,trackedTranscripts:[]});
+      expect(cache.get('a',now+2000,true)?.textInbox?.unread).toBe(1);
+      expect(cache.get('a',now+2600,true)).toBeNull();
+      expect(cache.get('b',now+100,true)).toBeNull();
+      const timed = {...active,projects:[{
+        activeTicket:{stage:'working/active',createdAt:new Date(now-59000).toISOString(),heartbeatIntervalSec:60},
+        liveSnapshots:[{lastStepMs:now-178000}],
+      }]} as unknown as typeof baseLive;
+      expect(liveStateTtlMs(store,timed,now,180)).toBe(1000);
+      expect(liveStateTtlMs(store,timed,now+1000,180)).toBe(1000);
       expect(
         computeAdaptiveWatcherIntervalMs({
           watcherEnabled: true,

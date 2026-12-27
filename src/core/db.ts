@@ -176,7 +176,6 @@ CREATE TABLE IF NOT EXISTS audits (
 );
 CREATE INDEX IF NOT EXISTS idx_audits_ticket ON audits(ticket_id, audited_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audits_conv ON audits(conversation_id, audited_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audits_deep_status ON audits(deep_status, audited_at DESC);
 
 CREATE TABLE IF NOT EXISTS activity_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -803,6 +802,8 @@ export function openLedgerDb(
       ensureColumn(db, 'reports', 'next_step', 'TEXT');
       ensureColumn(db, 'audits', 'audit_tier', "TEXT NOT NULL DEFAULT 'rule_auto'");
       ensureColumn(db, 'audits', 'deep_status', "TEXT NOT NULL DEFAULT 'none'");
+      // 旧表可能还没有 deep_status，必须先补列再建索引。
+      db.exec('CREATE INDEX IF NOT EXISTS idx_audits_deep_status ON audits(deep_status, audited_at DESC)');
       ensureColumn(db, 'audits', 'recommendation', 'TEXT');
       ensureColumn(db, 'audits', 'requirement_summary', 'TEXT');
       ensureColumn(db, 'audits', 'auditor_conversation_id', 'TEXT');
@@ -948,6 +949,10 @@ export function openLedgerDb(
         if (!ticket) return null;
         if (ticket.dispatchState === 'waiting' && !['stopped', 'dropped'].includes(stage)) {
           throw new Error('该写入工单尚在排队，只能停止或放弃');
+        }
+        if (ticket.dispatchState === 'waiting' && isOpenStage(ticket.stage)) {
+          // 取消尚未投递的工单时清除派发载荷，保留历史模式及禁止重新绑定的状态。
+          db.prepare('UPDATE ticket_dispatches SET payload=NULL WHERE ticket_id=?').run(ticketId);
         }
         if (ticket.dispatchState === 'sending' && stage !== 'working/active') {
           throw new Error('正在派发，请稍后重试');
@@ -2137,7 +2142,9 @@ export function openLedgerDb(
 
     hasWaitingTicketDispatches(): boolean {
       return Boolean(
-        db.prepare("SELECT 1 FROM ticket_dispatches WHERE dispatch_state IN ('waiting', 'sending') LIMIT 1").get(),
+        db.prepare(`SELECT 1 FROM ticket_dispatches d JOIN tickets t ON t.id=d.ticket_id
+          WHERE d.dispatch_state='sending' OR (d.dispatch_state='waiting' AND t.stage='working/queued')
+          LIMIT 1`).get(),
       );
     },
   };

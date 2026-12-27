@@ -9,7 +9,7 @@ import { getTranscriptPath } from './paths.js';
 import { extractTurnDigestFromReply, parseTranscriptLine, stripThreadPromptWrappers } from './transcript.js';
 import type { ResolvedLsEndpoint } from './ls-discovery.js';
 import { reportAttachments } from './media-links.js';
-import { captureReportMedia } from './media.js';
+import { captureReportMedia, createHashBudget, queueReportHashes, type DeferredMedia } from './media.js';
 import type { ConversationSummary } from './types.js';
 
 // 只允许跨过连续、成功的系统通知。未读到对应轨迹、步骤有缺口或出现新输入时不推断。
@@ -227,6 +227,7 @@ export function collectTextResults(
       });
   const saved = db.prepare('INSERT OR IGNORE INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
   const skippedCache = getSkippedCandidateSet(db);
+  const budget = createHashBudget();
   let scanned = 0;
   for (const c of candidates) {
     const id = c.conversationId;
@@ -262,13 +263,18 @@ export function collectTextResults(
         const resultId = createHash('sha256').update(id + ':' + r.step).digest('hex');
         if (db.prepare('SELECT 1 FROM text_results WHERE id=?').get(resultId)) continue;
         // 文件检查在事务外完成，报告和版本证据一起提交。
-        const files = reportAttachments(r.body).length ? captureReportMedia(r.body) : null;
+        const deferred: DeferredMedia[] = [];
+        const files = reportAttachments(r.body).length ? captureReportMedia(r.body, budget, deferred) : null;
+        const snapshot = files && JSON.stringify(files);
+        const key = 'report_files:' + resultId;
         const needsAction = Number(extractTurnDigestFromReply(r.body).needsUserAction);
-        store.writeAtomic(() => {
+        const savedReport = store.writeAtomic(() => {
           const inserted = saved.run(resultId, p.id, p.name, id, ticket, r.step, r.title || c.title || '项目答复',
             resultExcerpt(r.body), r.body, new Date(r.time).toISOString(), needsAction);
-          if (inserted.changes && files) store.setMetaValue('report_files:' + resultId, JSON.stringify(files));
+          if (inserted.changes && snapshot) store.setMetaValue(key, snapshot);
+          return inserted.changes;
         });
+        if (savedReport && snapshot && deferred.length) void queueReportHashes(store, key, snapshot, deferred);
       }
       const tail = rows.at(-1);
       store.setMetaValue('report_tail:' + id, tail && tail.end > tail.step ? tail.end + '/' + tail.step : '');
@@ -279,6 +285,7 @@ export function collectTextResults(
     }
   }
   if (scanned <= 6 && candidates.length && (!last || now - last > 60_000)) store.setMetaValue('text_results_scan', String(now));
+  return { hasBacklog: scanned > 6 };
 }
 
 export function listTextResults(store: LedgerStore, args: ResultRequest): ResultResponse {

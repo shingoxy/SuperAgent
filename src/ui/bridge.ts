@@ -180,7 +180,7 @@ export interface DeckBridge {
     readonly surfaceHint: DeckSurface;
   }>;
   disconnect(): void;
-  getLiveState(viewHint?: DeckSurface): Promise<DeckLiveState>;
+  getLiveState(viewHint?: DeckSurface, forceRefresh?: boolean): Promise<DeckLiveState>;
   getTicketDetail(query: {
     readonly ticketId?: string;
     readonly conversationId?: string;
@@ -476,13 +476,16 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
       }
     },
 
-    async getLiveState(viewHint?: DeckSurface): Promise<DeckLiveState> {
+    async getLiveState(viewHint?: DeckSurface, forceRefresh?: boolean): Promise<DeckLiveState> {
       // 合并并发轮询，保证在 24 并发上限内安全运行
-      if (inFlightLiveState) return inFlightLiveState;
+      if (inFlightLiveState) {
+        if (!forceRefresh) return inFlightLiveState;
+        await inFlightLiveState.catch(() => undefined);
+      }
       inFlightLiveState = app
         .callServerTool({
           name: 'ui_get_live_state',
-          arguments: viewHint ? { viewHint } : {},
+          arguments: { ...(viewHint ? { viewHint } : {}), ...(forceRefresh ? {forceRefresh} : {}) },
         })
         .then((res) => {
           if (res.isError || !res.structuredContent) {

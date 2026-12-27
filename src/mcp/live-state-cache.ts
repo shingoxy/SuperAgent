@@ -6,8 +6,9 @@ import { getProjectsSignature } from '../core/projects.js';
 import { getSettingsFilePath } from '../core/settings.js';
 import type { DeckLiveState, ResolvedPaths } from '../core/types.js';
 
-export const LIVE_CACHE_ACTIVE_TTL_MS = 1500;
-export const LIVE_CACHE_IDLE_TTL_MS = 5000;
+const LIVE_CACHE_ACTIVE_TTL_MS = 4000;
+const LIVE_CACHE_PENDING_TTL_MS = 12000;
+const LIVE_CACHE_IDLE_TTL_MS = 50000;
 const MAX_TRACKED_TRANSCRIPTS = 48;
 
 export interface TrackedTranscriptSig {
@@ -179,17 +180,26 @@ export function stripViewFields(live: DeckLiveState): DeckLiveState {
   return rest;
 }
 
-export function hasActiveWorkForCacheTtl(store: LedgerStore, live: DeckLiveState): boolean {
-  if (
-    live.kpis.activeConversations > 0 ||
-    live.kpis.working > 0 ||
-    live.projects.some((p) => p.deepAuditRunning)
-  ) {
-    return true;
+// 签名变化仍立即失效；纯时间驱动的状态不能等到整段 TTL 用完。
+export function liveStateTtlMs(store: LedgerStore, live: DeckLiveState, now: number,
+  stallThresholdSec: number, inbox?: DeckLiveState['textInbox']) {
+  const active = live.kpis.activeConversations || live.kpis.working ||
+    live.projects.some(p => p.deepAuditRunning) ||
+    store.raw.prepare("SELECT 1 FROM result_summaries WHERE status='running' LIMIT 1").get();
+  const pending = live.kpis.needsMyAction || live.kpis.attention || live.kpis.review ||
+    live.kpis.blockedOrStalled || live.mediaPending?.length || inbox?.unread || live.bridgeStatus?.pendingCount;
+  let ttl = active ? LIVE_CACHE_ACTIVE_TTL_MS : pending ? LIVE_CACHE_PENDING_TTL_MS : LIVE_CACHE_IDLE_TTL_MS;
+  const limit = (deadline: number) => {
+    if (deadline > now) ttl = Math.min(ttl, deadline - now);
+  };
+  for (const card of live.projects) {
+    const ticket = card.activeTicket;
+    if (ticket?.stage === 'working/active') {
+      limit(Date.parse(card.lastWorkerReportAt ?? ticket.createdAt) + ticket.heartbeatIntervalSec * 1000);
+    }
+    for (const snap of card.liveSnapshots) limit(snap.lastStepMs + stallThresholdSec * 1000);
   }
-  return Boolean(
-    store.raw.prepare("SELECT 1 FROM result_summaries WHERE status='running' LIMIT 1").get(),
-  );
+  return ttl;
 }
 
 export function overlayLiveView(

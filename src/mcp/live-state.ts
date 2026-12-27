@@ -11,6 +11,8 @@ import {
 import type { LedgerStore } from '../core/db.js';
 import {
   recoverStaleDeepAudits,
+  DEFAULT_FINISHED_DEEP_AUDIT_GRACE_MS,
+  DEFAULT_STALE_DEEP_AUDIT_THRESHOLD_MS,
   runAutoEvidenceAudit,
   shouldAutoAuditFinishedConversation,
   shouldAutoAuditReadyTicket,
@@ -88,6 +90,7 @@ export interface LiveStateOptions {
   /** 调用方已执行 stale recovery 时跳过二次恢复扫描 */
   readonly skipStaleAuditRecovery?: boolean;
   /** 调用方传入的在途二审记录（避免重复查询 audits 表） */
+  readonly onExpiry?: (deadline: number) => void;
   readonly precomputedActiveAudits?: readonly AuditRecord[];
   /** 回传本轮已读取的近期会话列表，供同轮 collectTextResults 复用 */
   readonly onRecentConversations?: (convs: readonly ConversationSummary[]) => void;
@@ -438,6 +441,10 @@ function buildLiveStateWithDb(
     db: summariesDb,
   });
   opts.onRecentConversations?.(recentConvs);
+  const expire = (deadline: number) => {
+    if (deadline > nowMs) opts.onExpiry?.(deadline);
+  };
+  for (const conv of recentConvs) expire(conv.lastModifiedMs + RECENT_TAIL_WINDOW_MS + 1);
 
   const activeConvIdSet = new Set(activeConvs.map((c) => c.conversationId));
   const targetSnapshots = new Map<string, LiveActionSnapshot>();
@@ -515,6 +522,10 @@ function buildLiveStateWithDb(
   const auditorConvIds = new Set<string>();
   const auditingProjectIds = new Set<string>(opts.activeAuditProjectIds ?? []);
   for (const aud of activeAudits) {
+    const started = Date.parse(aud.auditedAt);
+    expire(started + DEFAULT_FINISHED_DEEP_AUDIT_GRACE_MS);
+    expire(started + DEFAULT_STALE_DEEP_AUDIT_THRESHOLD_MS);
+    expire(started + (aud.auditorConversationId ? 600_000 : 90_000));
     if (aud.auditorConversationId) {
       auditorConvIds.add(aud.auditorConversationId);
     }
@@ -557,6 +568,7 @@ function buildLiveStateWithDb(
       continue;
     }
     const existingConv = convSummaryById.get(ev.conversationId);
+    if (!existingConv) expire(chatMs + 60_000);
     if (!existingConv && chatMs > 0 && nowMs - chatMs < 60_000) {
       auditingProjectIds.add(ev.projectId);
     }

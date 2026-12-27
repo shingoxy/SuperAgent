@@ -5,9 +5,11 @@
 ## 1.0.3 更新
 
 - **SQLite 索引与重复扫描消除**：账本升级至 Schema `v8`，为 `audits(deep_status, audited_at DESC)`、`text_results` 时间/未读分区、`result_summaries` 及 `bridge_deliveries(direction, created_at DESC)` 补齐索引；合并同周期僵尸二审回收与在途审核查询，消除每轮重复全表扫描。
-- **前后台共享实时状态与文字成果缓存**：`ui_get_live_state`、`open_deck`、`deck_overview` 与后台事件桥共享带变更令牌与外部文件元数据指纹的状态快照（活跃 `1.5s` / 空闲 `5s` TTL），写入操作即时失效；`textInbox` 剥离大字段正文按需回查并缓存。
+- **前后台共享实时状态与文字成果缓存**：`ui_get_live_state`、`open_deck`、`deck_overview` 与后台事件桥共享带变更令牌与外部文件元数据指纹的状态快照（活跃最多 4 秒、待处理最多 12 秒、空闲最多 50 秒）。手动刷新跳过缓存，心跳逾期、执行静默、审核超时及附件展示到期会提前使缓存失效。`textInbox` 剥离大字段正文按需回查并缓存。
 - **单轮只读连接复用与自适应轮询**：单轮刷新复用单个 `{ readOnly: true }` `conversation_summaries.db` 句柄并在结束时即刻关闭，同时下推时间窗过滤；前端默认「智能自适应」刷新（执行中 `2s` / 待处理 `5s` / 全空闲 `20s`，空闲未变主控线程跳过重复全文拉取，支持手动锁定与后台隐藏暂停），后台事件桥按活跃度在 `6s / 15s / 45s / 60s` 间自动退避。
 - **关闭事件桥快退与增量索引**：`watcherEnabled = false` 且无待办队列时跳过全量扫描；`session_catalog` 同步跳过无变化记录避免无效写入；`ui_bridge_control` 附带轻量进程级 `ioMetrics` 诊断计数（零新增 MCP 工具）。
+
+- **媒体读取预算**。每轮收录最多同步读取 1 MiB 用于计算内容哈希，剩余文件在后台逐个分块处理。相同文件版本复用进程内缓存。可通过 `ioMetrics` 的 `mediaHashBytes` 和 `mediaHashCacheHits` 查看哈希读取字节和复用次数。后台任务中断时保留登记指纹，不会用已变化的文件补写历史证据。
 
 ## 1.0.2 更新
 

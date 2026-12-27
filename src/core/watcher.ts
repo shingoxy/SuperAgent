@@ -64,6 +64,7 @@ export interface WatcherRuntimeContext {
       readonly summariesDb?: DatabaseSync | null;
       readonly recentConversations?: readonly ConversationSummary[];
       readonly fromSharedCache?: boolean;
+      readonly nextExpiryMs?: number;
     },
   ) => DeckLiveState | void;
   readonly getSharedLiveState?: (
@@ -1253,7 +1254,9 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
       }
 
       let recentConvs: readonly ConversationSummary[] = [];
+      let nextExpiryMs = Infinity;
       let built = buildLiveState(ctx.store, ctx.paths, {
+        onExpiry: deadline => { nextExpiryMs = Math.min(nextExpiryMs, deadline); },
         nowMs,
         env,
         lsEndpoint,
@@ -1272,6 +1275,7 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
         summariesDb,
         recentConversations: recentConvs,
         fromSharedCache: false,
+        nextExpiryMs,
       });
       if (updated) built = updated;
       return built;
