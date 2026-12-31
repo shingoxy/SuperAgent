@@ -52,9 +52,9 @@
 
 ![SuperAgent Deck 1.1.0 统一交付验收台，展示结构化轻量整理、交付物视觉审验与拍板决策栏](./docs/assets/delivery-center.png)
 
-本地摘录不调用模型。自动轻量整理默认开启（带单调水位线与小时配额保护，可在「模型与长期记忆」中随时关闭、切换模型或手动重整理），并支持在「模型对比」中手动比较不同模型与原文。详见[文字成果中心与费用说明](./docs/TEXT_RESULTS.md)。
+本地摘录不调用模型。**自动轻量整理默认开启，可能产生模型费用**。可在「模型与记忆」里关闭或更换默认模型，也可在交付验收台为单份报告选择模型，点击「重新整理」。详见[文字成果与费用说明](./docs/TEXT_RESULTS.md)。
 
-报告中明确引用的本机图片和视频可以直接在成果中心只读预览，包括浏览器沙箱、临时目录及其他本地盘符。无需为每个项目配置预览目录。预览不授予源文件修改权限，正式成果登记和审核仍限于项目授权目录。
+报告中明确引用的本机图片和视频可以直接在交付验收台只读预览，包括浏览器沙箱、临时目录及其他本地盘符。无需为每个项目配置预览目录。预览不授予源文件修改权限，正式成果登记和审核仍限于项目授权目录。
 
 ## 图片与视频审核
 
@@ -66,7 +66,7 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 
 ![独立成果审核窗口，左侧列出三版合成片头待审图，右侧展示全幅预览、预审建议与通过/退回操作栏](./docs/assets/media-review.png)
 
-普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
+Windows 上普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
 
 ## 界面预览（三套主题 · 脱敏示例）
 
@@ -114,6 +114,12 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 - **跨项目长期记忆与会话目录**
   - 基于 `project_memories` 与 `project_memories_fts`（FTS5 `unicode61` + 中文 2-gram 自动回退）持久化项目决策、背景约束与踩坑经验（同 `factKey` 自动版本取代），支持只读索引全机项目与历史归档。
 
+### 可选的 ZeroMemory 团队记忆
+
+单机使用无需安装 ZeroMemory。团队记忆、写入和本机自动启动服务默认均关闭。需要接入时，先核对回环服务的实例 ID，在「模型与记忆」中设置项目映射。默认要求显式映射，缺少映射时停止该项目的团队召回。
+
+只读凭据通过插件进程的 `SUPERAGENT_TEAM_MEMORY_READ_TOKEN` 或 `SUPERAGENT_TEAM_MEMORY_READ_TOKEN_FILE`（绝对路径）提供。不要把令牌写进仓库或插件模板。团队记忆仅供参考，独立审核员不接收这些内容。宿主无法提供可信调用方身份时，模型主动读取团队记忆会受限。
+
 ---
 
 ## 架构与三目录约定
@@ -148,9 +154,11 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 
 ### 构建、测试与本地部署
 
+`v1.1.0` 提供源码。请在目标机器上安装依赖并构建，确保终端能运行 `agy`，Antigravity 启动的插件进程也能找到 `node`。部署会同步插件目录并清除其中多余的文件，请勿在该目录保存个人配置。
+
 ```bash
 # 1. 安装依赖
-pnpm install
+pnpm install --frozen-lockfile
 
 # 2. 类型检查与全量离线测试
 pnpm typecheck
@@ -166,6 +174,20 @@ pnpm run validate:plugin
 pnpm run deploy:local
 ```
 
+### macOS 试用范围
+
+1.1.0 在 Windows 上构建和校验。Mac 可拉取同一标签，按上面的步骤在本机重新构建。**尚未在 macOS 的 Antigravity 中完成真机验收**。不要复制 Windows 的 `node_modules`、账本或带盘符的目录设置。
+
+```bash
+git clone --branch v1.1.0 --depth 1 https://github.com/shingoxy/SuperAgent.git
+cd SuperAgent
+```
+
+- **项目与派单**。插件使用当前用户的 `~/.gemini` 目录。安装后先确认 Deck 能列出 Mac 本地项目，再用测试项目验证派单和回传。若无法连接宿主，请检查插件进程的 PATH、项目目录和本机 Language Server 连接。
+- **报告附件**。建议每行单独放一个文件 URI，例如 `file:///Users/demo/Project%20A/result.png`。直接写 `/Users/…` 可能无法识别，图片、视频和文档链接挤在同一行也可能漏掉文档。
+- **系统媒体操作**。普通聊天中的盘符链接识别，以及系统打开、定位文件、复制图片、文件或路径等操作依赖 Windows。Mac 上请先用 Finder 打开原文件。
+- **测试范围**。部分测试使用 Windows 路径和 PowerShell。外部 ZeroMemory 集成测试在缺少对应 Windows Python 环境时会跳过。
+
 > **开发与验证边界说明**：当前 Phase 1–3 核心功能、Vitest 离线测试套件、单文件构建（`dist/mcp-server.mjs`、`dist/hook-lifecycle.mjs`、`dist/deck.html`）及 `agy plugin validate --strict` 均已离线验证通过，UI 静态布局已确认；Antigravity App 宿主内的长程动态交互功能链点检与待办清单详见 [第三阶段主实施计划](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)。
 
 ---
@@ -174,8 +196,8 @@ pnpm run deploy:local
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [AGENTS.md](./AGENTS.md) | 技术栈基线、编码偏好、Antigravity 数据边界、UI 显存纪律与 MCP Apps 强制约束 |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v6`、22 个 MCP 工具契约与流光视觉规范 |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 完整架构设计、本机只读数据源格式、SQLite Schema `v10`、22 个 MCP 工具契约与流光视觉规范 |
+| [docs/TEXT_RESULTS.md](./docs/TEXT_RESULTS.md) | 文字成果、自动轻量整理、手动重整和模型费用 |
 | [docs/MEDIA_REVIEW.md](./docs/MEDIA_REVIEW.md) | 图片与视频上报示例、版本对照、审核回传、历史候选及隐私边界 |
 | [docs/PHASE1_PLAN.md](./docs/PHASE1_PLAN.md) / [PHASE1_SUMMARY.md](./docs/PHASE1_SUMMARY.md) | 第一阶段（M0–M5）实施拆解、成果清单与交接摘要 |
 | [docs/PHASE2_PLAN.md](./docs/PHASE2_PLAN.md) / [PHASE2_SUMMARY.md](./docs/PHASE2_SUMMARY.md) | 第二阶段（内嵌 Outbox 事件桥、风险分级二审、`v4` Schema、多信号路由）计划与总结 |
