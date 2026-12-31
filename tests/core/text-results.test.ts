@@ -1,9 +1,21 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { reportAttachment, prepareMedia, captureReportMedia, createHashBudget, queueReportHashes, type DeferredMedia } from '../../src/core/media.js';
+import {
+  captureReportMedia,
+  createHashBudget,
+  type DeferredMedia,
+  mediaAction,
+  performLocalMediaAction,
+  performReportMediaAction,
+  prepareMedia,
+  queueReportHashes,
+  registerMedia,
+  reportAttachment,
+} from '../../src/core/media.js';
 import { reportAttachments } from '../../src/core/media-links.js';
 import { buildLiveState } from '../../src/mcp/live-state.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -11,7 +23,8 @@ import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.
 import { openLedgerDb } from '../../src/core/db.js';
 import { getTranscriptPath, resolvePaths } from '../../src/core/paths.js';
 import { loadDeckSettings, saveDeckSettings } from '../../src/core/settings.js';
-import { checkFollowTarget, collectTextResults, getResult, listTextResults, readTextResult, requestResultSummary, textInbox, updateResultSummaries } from '../../src/core/text-results.js';
+import { checkFollowTarget, collectTextResults, getResult, listTextResults, readDeliveryDossier, readTextResult, requestResultSummary, textInbox, updateResultSummaries } from '../../src/core/text-results.js';
+import { parseStructuredDigest } from '../../src/core/deliverables.js';
 import type { DeckLiveState } from '../../src/core/types.js';
 
 const cleanups: (()=>void)[] = [];
@@ -198,8 +211,11 @@ it('does not auto-send existing results, isolates model runs and reuses the same
     return new Response(JSON.stringify({conversation:{id:'summary-'+body.model}}));
   });
   const defaults=loadDeckSettings(paths);
-  expect(defaults.autoTextSummary).toBe(false);
+  expect(defaults.autoTextSummary).toBe(true);
+  // 首次默认开启只写水位线，绝不倒扫旧报告
   updateResultSummaries(store,paths,defaults,endpoint,fetchImpl);
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(store.getMetaValue('summary_auto_since')).toBeTruthy();
   const settings=saveDeckSettings(paths,{autoTextSummary:true,summaryModel:'cheap'});
   expect(settings.models).toEqual(defaults.models);
   expect(loadDeckSettings(paths).summaryModel).toBe('cheap');
@@ -213,12 +229,19 @@ it('does not auto-send existing results, isolates model runs and reuses the same
   await requestResultSummary(store,endpoint,id,'cheap',fetchImpl);
   await requestResultSummary(store,endpoint,id,'other',fetchImpl);
   expect(fetchImpl).toHaveBeenCalledTimes(2);
-  for (const model of ['cheap','other']) fs.writeFileSync(add('summary-'+model,''),line(0,'总结')+line(1,model+' 的结论'));
+  fs.writeFileSync(add('summary-cheap',''),line(0,'总结')+line(1,'```json\n{"completionStatus":"completed_with_pending","headline":"cheap 已整理","completed":["a"],"pending":["b"],"nextDecision":"请确认"}\n```'));
+  fs.writeFileSync(add('summary-other',''),line(0,'总结')+line(1,'other 的结论'));
   updateResultSummaries(store,paths,settings,endpoint,fetchImpl);
   const result=readTextResult(store,id);
   expect(result.body).toBe('新答复');
-  expect(result.summaries?.map(s=>s.text).sort()).toEqual(['cheap 的结论','other 的结论']);
+  expect(result.summaries?.find(s=>s.model==='cheap')?.structured).toMatchObject({
+    completionStatus:'completed_with_pending',headline:'cheap 已整理',completed:['a'],pending:['b'],nextDecision:'请确认',
+  });
+  expect(result.summaries?.find(s=>s.model==='other')?.text).toBe('other 的结论');
   expect(fetchImpl).toHaveBeenCalledTimes(2);
+  // 已完成的模型允许用户手动点击「重新整理」再次发起请求
+  await requestResultSummary(store,endpoint,id,'cheap',fetchImpl,false);
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
 });
 
 it('caches textInbox per mutation token and invalidates on direct writes or 24h expiry', () => {
@@ -347,4 +370,308 @@ it('verifies contentHash across metadata changes, rejects same-size tampering, a
   const wrongMtime = { ...legacyOriginal, files: JSON.stringify([{ ...legacyEntry[0]!, modifiedMs: stat.mtimeMs + 1 }]) };
   await expect(reportAttachment(body, 0, 'attachment', undefined, undefined, wrongBytes)).rejects.toThrow('原报告附件已变化');
   await expect(reportAttachment(body, 0, 'attachment', undefined, undefined, wrongMtime)).rejects.toThrow('原报告附件已变化');
+});
+
+it('performs local clipboard/explorer actions safely across image, webp, video, deleted paths, and media review', async () => {
+  const { store, paths } = fixture();
+  const dir = paths.dataDir;
+  const pngFile = path.join(dir, 'frame [01] 中文.png');
+  const webpFile = path.join(dir, 'still.webp');
+  const mp4File = path.join(dir, 'clip.mp4');
+  const pngBytes = Buffer.from('89504e470d0a1a0a00000000', 'hex');
+  fs.writeFileSync(pngFile, pngBytes);
+  fs.writeFileSync(webpFile, Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'ascii'));
+  fs.writeFileSync(mp4File, Buffer.from('0000001866747970', 'hex'));
+
+  const psCalls: Array<{ script: string; env: Record<string, string> }> = [];
+  const spawnCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+  const deps = {
+    execPowershell: async (script: string, env: Record<string, string>) => {
+      psCalls.push({ script, env });
+    },
+    spawnImpl: ((cmd: string, args: readonly string[]) => {
+      spawnCalls.push({ cmd, args });
+      const ev = new EventEmitter() as unknown as ReturnType<typeof import('node:child_process').spawn>;
+      (ev as unknown as { unref: () => void }).unref = () => {};
+      queueMicrotask(() => ev.emit('spawn'));
+      return ev;
+    }) as unknown as typeof import('node:child_process').spawn,
+    renderWebpToPng: async (_src: string, dest: string) => {
+      fs.writeFileSync(dest, pngBytes);
+    },
+  };
+
+  // PNG 图片复制、资源管理器定位与文件引用
+  await expect(performLocalMediaAction(pngFile, 'copy_image', deps)).resolves.toBe('已复制图片');
+  expect(psCalls.at(-1)?.env.SA_CLIP_IMAGE).toBe(fs.realpathSync.native(pngFile));
+  await expect(performLocalMediaAction(pngFile, 'reveal', deps)).resolves.toBe('已在资源管理器中定位文件');
+  expect(spawnCalls.at(-1)?.args).toEqual(['/select,' + fs.realpathSync.native(pngFile)]);
+
+  // WebP 通过临时 PNG 转码后写入位图，并清理临时目录
+  await expect(performLocalMediaAction(webpFile, 'copy_image', deps)).resolves.toBe('已复制图片');
+  const tempWebpPng = psCalls.at(-1)?.env.SA_CLIP_IMAGE ?? '';
+  expect(tempWebpPng.endsWith('image.png')).toBe(true);
+  expect(fs.existsSync(path.dirname(tempWebpPng))).toBe(false);
+
+  // 视频禁止复制图片画面，但支持复制视频文件（CF_HDROP）
+  await expect(performLocalMediaAction(mp4File, 'copy_image', deps)).rejects.toThrow('仅支持复制图片画面');
+  await expect(performLocalMediaAction(mp4File, 'copy_file', deps)).resolves.toBe('已复制文件');
+  expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -LiteralPath $env:SA_CLIP_PATH');
+  expect(psCalls.at(-1)?.env.SA_CLIP_PATH).toBe(fs.realpathSync.native(mp4File));
+
+  // 报告附件动作：篡改后拦截 copy_file，但已移动/删除文件的 copy_path 仍放行
+  const reportBody = `${pathToFileURL(pngFile).href}\n${pathToFileURL(mp4File).href}`;
+  const original = { files: JSON.stringify(captureReportMedia(reportBody)), finishedAt: new Date().toISOString() };
+  fs.appendFileSync(pngFile, 'tampered');
+  await expect(performReportMediaAction(reportBody, 0, 'copy_file', original, deps)).rejects.toThrow('原报告附件已变化');
+  fs.unlinkSync(mp4File);
+  await expect(performReportMediaAction(reportBody, 1, 'copy_path', original, deps)).resolves.toEqual({ notice: '已复制路径' });
+  expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -Value $env:SA_CLIP_VALUE');
+  expect(psCalls.at(-1)?.env.SA_CLIP_VALUE).toBe(path.win32.normalize(mp4File));
+  await expect(performLocalMediaAction('\\\\server\\share\\x.png', 'copy_path', deps)).rejects.toThrow('本机');
+
+  // 已登记的项目成果在 mediaAction(local) 中执行版本与目录隔离校验
+  const project = { id: 'p', name: 'Demo', folderPaths: [dir], folderUris: [], isSystem: false, isOutsideProject: false };
+  const ticket = store.createTicket({ projectId: 'p', projectName: 'Demo', title: 'media', goal: 'verify' });
+  const copyImgPath = path.join(dir, 'ok.png');
+  fs.writeFileSync(copyImgPath, pngBytes);
+  const { id: mediaId } = registerMedia(store, ticket, 'conv-local', prepareMedia(project, { path: copyImgPath }));
+  await expect(mediaAction(store, [project], { action: 'local', id: mediaId, op: 'copy_image' }, paths.brainDir, deps)).resolves.toEqual({ notice: '已复制图片' });
+  fs.unlinkSync(copyImgPath);
+  await expect(mediaAction(store, [project], { action: 'local', id: mediaId, op: 'copy_file' }, paths.brainDir, deps)).rejects.toThrow('成果文件不存在');
+  await expect(mediaAction(store, [project], { action: 'local', id: mediaId, op: 'copy_path' }, paths.brainDir, deps)).resolves.toEqual({ notice: '已复制路径' });
+});
+
+it('reflects completed ticket stage over pendingExternal reports and LLM digests', () => {
+  const { store, paths, live, line, add, now } = fixture();
+  const ticket = store.createTicket({ projectId: 'p', projectName: 'Demo', title: '验收测试', goal: 'verify stage' });
+  const asg = store.createAssignment({ projectId: 'p', ticketId: ticket.id, conversationId: 'worker' });
+  store.raw.prepare('UPDATE assignments SET started_at=? WHERE id=?').run(new Date(now - 10_000).toISOString(), asg.id);
+  const file = add('worker');
+  fs.writeFileSync(
+    file,
+    line(0, `[SuperAgent Deck 工单契约 | ticketId=${ticket.id}] 开始`, now - 4000) +
+      line(1, '已完成离线检查，待真机确认。', now - 2000),
+  );
+  collectTextResults(store, paths, live, now);
+  const item = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(item.ticketId).toBe(ticket.id);
+
+  store.insertReport({
+    ticketId: ticket.id,
+    assignmentId: asg.id,
+    conversationId: 'worker',
+    kind: 'ready',
+    summary: '同轮汇报：待实机',
+    verifiedOffline: ['vitest 通过'],
+    pendingExternal: ['真机验收'],
+    nextStep: '请确认验收通过',
+    source: 'worker_tool',
+  });
+  const before = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(before.completionStatus).toBe('completed_with_pending');
+  expect(before.digest?.source).toBe('worker_report');
+  expect(before.digest?.nextDecision).toBe('请确认验收通过');
+
+  // 即使存在旧 LLM 摘要标记为 completed_with_pending，工单验收通过后仍以已验收状态为准。
+  store.raw.prepare('INSERT INTO result_summaries (result_id, model, status, body, structured_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(
+      item.id,
+      'flash',
+      'ready',
+      '{}',
+      JSON.stringify({
+        completionStatus: 'completed_with_pending',
+        headline: '旧整理结论',
+        completed: ['离线测试'],
+        pending: ['真机验收'],
+        nextDecision: '是否放行',
+        source: 'llm',
+      }),
+      new Date(now).toISOString(),
+    );
+  store.updateTicketStage(ticket.id, 'completed', undefined, 'decision');
+
+  const afterList = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(afterList.ticketStage).toBe('completed');
+  expect(afterList.completionStatus).toBe('completed');
+  expect(afterList.digest?.nextDecision).toBeNull();
+
+  const dossier = readDeliveryDossier(store, paths, item.id);
+  expect(dossier.item.ticketStage).toBe('completed');
+  expect(dossier.item.completionStatus).toBe('completed');
+  expect(dossier.item.digest?.nextDecision).toBeNull();
+});
+
+it('does not let a 14-day-old worker_report hijack a newer turn in the same conversation', () => {
+  const { store, paths, live, line, add, now } = fixture();
+  const ticket = store.createTicket({ projectId: 'p', projectName: 'Demo', title: '历史工单', goal: 'old report' });
+  const asg = store.createAssignment({ projectId: 'p', ticketId: ticket.id, conversationId: 'worker' });
+  store.raw.prepare('UPDATE assignments SET started_at=? WHERE id=?').run(new Date(now - 15 * 86_400_000).toISOString(), asg.id);
+  const fourteenDaysAgo = new Date(now - 14 * 86_400_000).toISOString();
+  store.raw.prepare(
+    'INSERT INTO reports (id, ticket_id, assignment_id, conversation_id, kind, summary, verified_offline, pending_external, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    'rpt_old_14d',
+    ticket.id,
+    asg.id,
+    'worker',
+    'ready',
+    '14 天前的旧复审报告',
+    '[]',
+    JSON.stringify(['旧待实机项']),
+    'worker_tool',
+    fourteenDaysAgo,
+  );
+  const file = add('worker');
+  fs.writeFileSync(
+    file,
+    line(0, `[SuperAgent Deck 工单契约 | ticketId=${ticket.id}] 追问`, now - 4000) +
+      line(1, '是的，已经部署到本机插件目录并完成热刷新。', now - 2000),
+  );
+  collectTextResults(store, paths, live, now);
+  const item = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(item.ticketId).toBe(ticket.id);
+  expect(item.digest?.source).toBe('heuristic');
+  expect(item.digest?.headline).toContain('已经部署到本机插件目录');
+  expect(item.digest?.headline).not.toContain('14 天前的旧复审报告');
+  expect(item.digest?.pending).toEqual([]);
+});
+
+it('extracts real tail question in heuristic digest, parses decisionOptions, and honors approved/rejected decisions', () => {
+  const { store, paths, live, line, add, now } = fixture();
+  const parsed = parseStructuredDigest(
+    JSON.stringify({
+      completionStatus: 'needs_decision',
+      headline: '请二选一方案',
+      completed: ['已完成尺寸核算'],
+      pending: ['待选方案'],
+      nextDecision: '选方案 A 还是方案 B？',
+      decisionOptions: ['选方案 A（±180°）', '选方案 B（±90°）', '选方案 B（±90°）', '第三项', '超出忽略'],
+    }),
+    'flash',
+  );
+  expect(parsed?.decisionOptions).toEqual(['选方案 A（±180°）', '选方案 B（±90°）', '第三项']);
+
+  const file = add('worker');
+  const replyBody = [
+    '明白了深沟！方案可行。',
+    '',
+    '### 下一步需要确认',
+    '1. 你更倾向方案 A（±180°）还是方案 B（±90°）？',
+  ].join('\n');
+  fs.writeFileSync(file, line(0, '帮我看下 FPC 长度', now - 4000) + line(1, replyBody, now - 2000));
+  collectTextResults(store, paths, live, now);
+
+  const pending = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(pending.needsAction).toBe(true);
+  expect(pending.digest?.nextDecision).toContain('你更倾向方案 A');
+  expect(pending.digest?.nextDecision).not.toBe('需要你确认或拍板');
+
+  // 即使走 textInbox（未预传 body），也会对未决待拍板项批量抽取真实提问句
+  const inboxItem = textInbox(store, now + 1000)!.latest[0]!;
+  expect(inboxItem.digest?.nextDecision).toContain('你更倾向方案 A');
+
+  store.raw
+    .prepare("UPDATE text_results SET decision='approved', decided_at=?, read_at=?, needs_action=0 WHERE id=?")
+    .run(new Date(now).toISOString(), new Date(now).toISOString(), pending.id);
+  const approved = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(approved.decision).toBe('approved');
+  expect(approved.completionStatus).toBe('completed');
+  expect(approved.digest?.nextDecision).toBeNull();
+
+  store.raw
+    .prepare("UPDATE text_results SET decision='rejected', decision_note='改为双面 FPC' WHERE id=?")
+    .run(pending.id);
+  const rejected = listTextResults(store, { action: 'list' }).items![0]!;
+  expect(rejected.decision).toBe('rejected');
+  expect(rejected.decisionNote).toBe('改为双面 FPC');
+  expect(rejected.completionStatus).toBe('partial');
+  expect(rejected.digest?.nextDecision).toBeNull();
+});
+
+it('includes project-direct sessions in onlyTickets filter and excludes outside-of-project chat', () => {
+  const { store, now } = fixture();
+  const ins = store.raw.prepare(
+    'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  const ts = new Date(now).toISOString();
+  ins.run('a'.repeat(64), 'proj-1', 'Demo', 'c1', null, 1, '项目直接工单', '摘要1', '正文1', ts, 0);
+  ins.run('b'.repeat(64), 'outside-of-project', '未归属项目', 'c2', null, 1, '无项目聊天', '摘要2', '正文2', ts, 0);
+  const filtered = listTextResults(store, { action: 'list', onlyTickets: true }).items!;
+  expect(filtered.map((x) => x.id)).toEqual(['a'.repeat(64)]);
+});
+
+it('enforces monotonic summary watermark, preserves ready summary on failed re-run, and filters pendingDecision', async () => {
+  const { store, paths } = fixture();
+  const id = 'e'.repeat(64);
+  store.raw.prepare(
+    'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,read_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(id, 'proj-1', 'Demo', 'c1', null, 1, '已读待拍板', '摘要', '请确认？', '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z', 1);
+
+  // M8: 已读但未决策的 needs_action=1 仍出现在 pendingDecision 列表
+  expect(listTextResults(store, { action: 'list', pendingDecision: true }).items?.map((i) => i.id)).toEqual([id]);
+
+  // M1: 配置开启时间早于账本水位线时取较晚值，严禁倒扫历史报告
+  store.setMetaValue('summary_auto_since', '2026-02-01T00:00:00.000Z');
+  const fetchSpy = vi.fn(async () => new Response('fail', { status: 500 }));
+  const oldSettings = {
+    ...loadDeckSettings(paths),
+    autoTextSummary: true,
+    summaryEnabledAt: '2025-12-01T00:00:00.000Z',
+  };
+  updateResultSummaries(store, paths, oldSettings, { address: '127.0.0.1:1', csrfToken: 't', source: 'env' }, fetchSpy);
+  expect(fetchSpy).not.toHaveBeenCalled();
+
+  // M9: 手动重新整理失败时保留上一个 ready 版本的正文和结构化结果
+  store.raw.prepare(
+    "INSERT INTO result_summaries (result_id, model, status, body, structured_json, created_at) VALUES (?, 'flash', 'ready', '{\"headline\":\"旧结论\"}', ?, ?)",
+  ).run(id, JSON.stringify({ completionStatus: 'partial', headline: '旧结论', completed: [], pending: [], source: 'llm' }), '2026-01-02T00:00:00.000Z');
+  await expect(
+    requestResultSummary(store, { address: '127.0.0.1:1', csrfToken: 't', source: 'env' }, id, 'flash', fetchSpy, false),
+  ).rejects.toThrow();
+  const kept = store.raw.prepare('SELECT status, body FROM result_summaries WHERE result_id=? AND model=?').get(id, 'flash') as { status: string; body: string };
+  expect(kept).toMatchObject({ status: 'ready', body: '{"headline":"旧结论"}' });
+});
+
+it('R6: separates currentAudit from auditHistory when only an older turn has an audit', () => {
+  const { store, paths, now } = fixture();
+  const ins = store.raw.prepare(
+    'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  const step1Id = '1'.repeat(64);
+  const step3Id = '3'.repeat(64);
+  ins.run(step1Id, 'p', 'Demo', 'c-r6', null, 1, '旧报告', '旧摘要', '旧正文', new Date(now - 10_000).toISOString(), 0);
+  ins.run(step3Id, 'p', 'Demo', 'c-r6', null, 3, '新报告', '新摘要', '新正文', new Date(now - 2_000).toISOString(), 0);
+  const oldAudit = store.insertAudit({
+    ticketId: null,
+    conversationId: 'c-r6',
+    verdict: 'pass_offline',
+    notes: '旧轮次已通过',
+    auditTier: 'deep_ai',
+    deepStatus: 'completed',
+    evidence: {
+      conversationId: 'c-r6',
+      fileExists: true,
+      totalSteps: 2,
+      lastStepIndex: 1,
+      commands: [],
+      modifiedFiles: ['src/old.ts'],
+      errors: [],
+      truncatedStepsCount: 0,
+      lastUserInput: 'u1',
+      lastAssistantReply: 'a1',
+      claimRisks: [],
+      suggestedVerdict: 'pass_offline',
+    },
+  });
+
+  const dossier1 = readDeliveryDossier(store, paths, step1Id);
+  expect(dossier1.currentAudit?.id).toBe(oldAudit.id);
+  expect(dossier1.auditHistory).toHaveLength(0);
+
+  const dossier3 = readDeliveryDossier(store, paths, step3Id);
+  expect(dossier3.currentAudit).toBeNull();
+  expect(dossier3.evidenceSummary).toBeNull();
+  expect(dossier3.auditHistory.map((a) => a.id)).toEqual([oldAudit.id]);
 });

@@ -1,0 +1,243 @@
+.delivery-card-summary {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--c-blue-bg, rgba(96, 165, 250, 0.1));
+  border: 1px solid color-mix(in srgb, var(--c-blue, #60a5fa) 32%, transparent);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.delivery-card-summary.is-defect {
+  background: color-mix(in srgb, var(--c-red, #f87171) 12%, transparent);
+  border-color: color-mix(in srgb, var(--c-red, #f87171) 48%, transparent);
+}
+.delivery-card-summary.is-pending-media {
+  border-color: color-mix(in srgb, var(--c-amber, #fbbf24) 48%, transparent);
+}
+.delivery-card-head,
+.delivery-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.delivery-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.delivery-card-headline {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.delivery-card-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--link-ink, var(--c-blue));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.delivery-card-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.delivery-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: var(--well, rgba(148, 163, 184, 0.16));
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+.delivery-pill.is-ok {
+  color: var(--c-teal, #2dd4bf);
+  border-color: color-mix(in srgb, var(--c-teal, #2dd4bf) 42%, transparent);
+  background: color-mix(in srgb, var(--c-teal, #2dd4bf) 12%, transparent);
+}
+.delivery-pill.is-warn {
+  color: var(--c-amber, #fbbf24);
+  border-color: color-mix(in srgb, var(--c-amber, #fbbf24) 45%, transparent);
+  background: var(--c-amber-bg, rgba(251, 191, 36, 0.12));
+}
+.delivery-pill.is-bad {
+  color: var(--c-red, #f87171);
+  border-color: color-mix(in srgb, var(--c-red, #f87171) 48%, transparent);
+  background: color-mix(in srgb, var(--c-red, #f87171) 14%, transparent);
+}
+.delivery-pill.is-info {
+  color: var(--link-ink, var(--c-blue, #60a5fa));
+  border-color: color-mix(in srgb, var(--c-blue, #60a5fa) 38%, transparent);
+  background: var(--c-blue-bg, rgba(96, 165, 250, 0.12));
+}
+.delivery-section {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--well, rgba(148, 163, 184, 0.06));
+  margin-bottom: 12px;
+}
+.delivery-section h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.delivery-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.delivery-tile-wrap {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.delivery-issue-box {
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--node-bg);
+  border: 1px solid var(--line);
+}
+.delivery-doc-list {
+  display: grid;
+  gap: 6px;
+}
+.delivery-doc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--node-bg);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.delivery-doc-preview {
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--node-bg);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.delivery-code-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.delivery-code-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--node-bg);
+  border: 1px solid var(--line);
+}
+.delivery-media-embedded {
+  margin-top: 12px;
+}
+.delivery-media-embedded .review-layout {
+  margin-top: 10px;
+}
+.delivery-inline-cta {
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--c-blue, #60a5fa) 48%, transparent);
+  background: var(--c-blue-bg, rgba(96, 165, 250, 0.14));
+  color: var(--link-ink, var(--c-blue, #60a5fa));
+  cursor: pointer;
+}
+.delivery-inline-cta:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c-blue, #60a5fa) 22%, transparent);
+}
+.delivery-decision-bar {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--c-blue, #60a5fa) 28%, transparent);
+  background: var(--node-bg);
+}
+.delivery-option-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.delivery-option-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong, var(--line));
+  background: var(--well, rgba(148, 163, 184, 0.1));
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.delivery-option-chip:hover:not(:disabled) {
+  border-color: var(--c-blue, #60a5fa);
+  background: var(--c-blue-bg, rgba(96, 165, 250, 0.12));
+}
+.delivery-reject-box {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--c-red, #f87171) 45%, transparent);
+  background: color-mix(in srgb, var(--c-red, #f87171) 8%, transparent);
+}
+.delivery-reject-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 54px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--node-bg);
+  color: var(--ink);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+.delivery-reject-btn {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--c-red, #f87171) 55%, transparent);
+  background: color-mix(in srgb, var(--c-red, #f87171) 14%, transparent);
+  color: var(--c-red, #f87171);
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+.delivery-reject-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c-red, #f87171) 24%, transparent);
+}
+.delivery-reject-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

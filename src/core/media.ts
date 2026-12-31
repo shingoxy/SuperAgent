@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { LedgerStore } from './db.js';
-import type { DeckLiveState, MediaItem, MediaRequest, MediaResponse, ProjectInfo, TicketRecord } from './types.js';
+import type { DeckLiveState, LocalMediaAction, MediaItem, MediaRequest, MediaResponse, ProjectInfo, TicketRecord } from './types.js';
 import { decodeFileUriToPath, getTranscriptPath } from './paths.js';
 import { parseTranscriptLine } from './transcript.js';
 import { recordIoMetric } from './io-metrics.js';
@@ -35,13 +36,35 @@ function matches(header: Buffer, mime: string) {
   }
 }
 
-// 系统打开单独校验，不把报告预览授权用于启动任意文件。
-export async function openLocalMedia(file: string) {
-  if (process.platform !== 'win32' || !/^[A-Za-z]:\\/.test(file) ||
-      /[:\x00-\x1f<>"|?*]/.test(file.slice(2))) throw new Error('仅支持本机媒体文件');
-  assertLocalPath(file);
-  const mime = formats.get(path.extname(file).toLowerCase());
-  if (!mime || !fs.existsSync(file)) throw new Error('未找到媒体文件，请确认文件已同步且没有移动');
+export interface LocalMediaActionDeps {
+  readonly spawnImpl?: typeof spawn;
+  readonly execPowershell?: (script: string, env: Record<string, string>) => Promise<void>;
+  readonly renderWebpToPng?: (srcFile: string, destPng: string) => Promise<void>;
+}
+
+const LOCAL_ACTION_NOTICE: Readonly<Record<LocalMediaAction, string>> = {
+  open: '已请求系统打开文件',
+  reveal: '已在资源管理器中定位文件',
+  copy_path: '已复制路径',
+  copy_file: '已复制文件',
+  copy_image: '已复制图片',
+};
+
+function validateLocalMediaPath(file: string): { normalized: string; mime: string } {
+  const normalized = path.win32.normalize(file);
+  if (process.platform !== 'win32' || !/^[A-Za-z]:\\/.test(normalized) ||
+      /[:\x00-\x1f<>"|?*]/.test(normalized.slice(2))) {
+    throw new Error('仅支持本机媒体文件');
+  }
+  assertLocalPath(normalized);
+  const mime = formats.get(path.extname(normalized).toLowerCase());
+  if (!mime) throw new Error('仅支持 PNG、JPEG、WebP、GIF、MP4、MOV 或 WebM');
+  return { normalized, mime };
+}
+
+export function inspectExistingLocalMedia(file: string): { real: string; mime: string } {
+  const { mime } = validateLocalMediaPath(file);
+  if (!fs.existsSync(file)) throw new Error('未找到媒体文件，请确认文件已同步且没有移动');
   const real = fs.realpathSync.native(file);
   assertLocalPath(real);
   if (formats.get(path.extname(real).toLowerCase()) !== mime || !fs.statSync(real).isFile()) {
@@ -53,17 +76,304 @@ export async function openLocalMedia(file: string) {
     fs.readSync(fd, header, 0, header.length, 0);
     if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
   } finally { fs.closeSync(fd); }
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), [real],
-      { windowsHide: true, stdio: 'ignore', shell: false });
-    child.once('error', () => reject(new Error('无法启动系统查看器')));
-    child.once('spawn', () => { child.unref(); resolve(); });
-  });
+  return { real, mime };
+}
+
+async function defaultExecPowershell(script: string, extraEnv: Record<string, string>): Promise<void> {
+  const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  try {
+    await run(shell, ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], {
+      windowsHide: true,
+      timeout: 8000,
+      env: { ...process.env, ...extraEnv },
+    });
+  } catch {
+    throw new Error('无法写入剪贴板，请改用「在资源管理器中定位」或「用系统打开」');
+  }
+}
+
+async function defaultRenderWebpToPng(srcFile: string, destPng: string): Promise<void> {
+  try {
+    await run('ffmpeg', [
+      '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
+      '-f', 'image2', '-pattern_type', 'none', '-i', srcFile,
+      '-frames:v', '1', '-f', 'image2', '-vcodec', 'png', '-y', destPng,
+    ], { timeout: 10000, windowsHide: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new Error('未找到 FFmpeg，无法转换 WebP 画面，请使用复制文件');
+    }
+    throw new Error('无法解码 WebP 图片，请改用复制文件');
+  }
+}
+
+// 统一执行已获授权的本机媒体动作；路径一律通过环境变量传给固定脚本，杜绝命令行拼接注入。
+export async function performLocalMediaAction(
+  file: string,
+  op: LocalMediaAction,
+  deps: LocalMediaActionDeps = {},
+): Promise<string> {
+  if (op === 'copy_path') {
+    const { normalized } = validateLocalMediaPath(file);
+    if (fs.existsSync(normalized)) assertLocalPath(fs.realpathSync.native(normalized));
+    const execPs = deps.execPowershell ?? defaultExecPowershell;
+    await execPs('Set-Clipboard -Value $env:SA_CLIP_VALUE', { SA_CLIP_VALUE: normalized });
+    return LOCAL_ACTION_NOTICE.copy_path;
+  }
+
+  const { real, mime } = inspectExistingLocalMedia(file);
+
+  if (op === 'open' || op === 'reveal') {
+    const explorerArgs = op === 'reveal' ? ['/select,' + real] : [real];
+    const spawnFn = deps.spawnImpl ?? spawn;
+    await new Promise<void>((resolve, reject) => {
+      const child = spawnFn(path.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), explorerArgs,
+        { windowsHide: true, stdio: 'ignore', shell: false });
+      child.once('error', () => reject(new Error('无法启动系统文件管理器')));
+      child.once('spawn', () => { child.unref(); resolve(); });
+    });
+    return LOCAL_ACTION_NOTICE[op];
+  }
+
+  const execPs = deps.execPowershell ?? defaultExecPowershell;
+  if (op === 'copy_file') {
+    await execPs('Set-Clipboard -LiteralPath $env:SA_CLIP_PATH', { SA_CLIP_PATH: real });
+    return LOCAL_ACTION_NOTICE.copy_file;
+  }
+
+  if (!mime.startsWith('image/')) {
+    throw new Error('仅支持复制图片画面，视频请使用复制文件');
+  }
+  const setImageScript =
+    'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; ' +
+    '$img = [System.Drawing.Image]::FromFile($env:SA_CLIP_IMAGE); ' +
+    'try { [System.Windows.Forms.Clipboard]::SetImage($img) } finally { if ($img) { $img.Dispose() } }';
+
+  if (mime === 'image/webp') {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-clip-'));
+    try {
+      const tempPng = path.join(tmpDir, 'image.png');
+      const renderPng = deps.renderWebpToPng ?? defaultRenderWebpToPng;
+      await renderPng(real, tempPng);
+      await execPs(setImageScript, { SA_CLIP_IMAGE: tempPng });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    return LOCAL_ACTION_NOTICE.copy_image;
+  }
+
+  await execPs(setImageScript, { SA_CLIP_IMAGE: real });
+  return LOCAL_ACTION_NOTICE.copy_image;
+}
+
+// 系统打开单独校验，不把报告预览授权用于启动任意文件。
+export async function openLocalMedia(file: string) {
+  await performLocalMediaAction(file, 'open');
 }
 
 function inside(root: string, file: string) {
   const rel = path.relative(root, file);
   return rel !== '' && !path.isAbsolute(rel) && !rel.split(path.sep).includes('..');
+}
+
+export function normalizeAllowedRoots(roots: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of roots ?? []) {
+    const trimmed = raw?.trim();
+    if (!trimmed || !path.isAbsolute(trimmed) || /^[\\/]{2}/.test(trimmed)) continue;
+    try {
+      assertLocalPath(trimmed);
+      if (!fs.existsSync(trimmed)) continue;
+      const real = fs.realpathSync.native(trimmed);
+      assertLocalPath(real);
+      const key = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(real);
+    } catch {
+      // 忽略无效或离线目录
+    }
+  }
+  return out;
+}
+
+export function isInsideAllowedRoots(realPath: string, allowedRoots: readonly string[]): boolean {
+  return allowedRoots.some((root) => inside(root, realPath));
+}
+
+const MAX_VISUAL_SNAPSHOT_CONCURRENCY = 4;
+const MAX_VISUAL_SNAPSHOT_TOTAL_BYTES = 160 * 1024 * 1024;
+let activeVisualSnapshotCount = 0;
+let activeVisualSnapshotBytes = 0;
+
+export function getVisualSnapshotStats(): { readonly activeCount: number; readonly activeBytes: number } {
+  return { activeCount: activeVisualSnapshotCount, activeBytes: activeVisualSnapshotBytes };
+}
+
+export interface VerifiedVisualMediaSnapshot {
+  readonly snapshotPath: string;
+  readonly real: string;
+  readonly mime: string;
+  readonly bytes: number;
+  readonly fingerprint: string;
+  readonly cleanup: () => void;
+}
+
+// 视觉先审专用稳定文件快照：在同一只读 fd 内校验身份并流式复制，彻底消除 FFmpeg 二次按路径打开的 TOCTOU 窗口。
+export function createVerifiedVisualMediaSnapshot(
+  file: string,
+  opts: {
+    readonly allowedRoots: readonly string[];
+    readonly expectedFingerprint?: string | null;
+    readonly reportSnapshot?: { readonly files: string | null; readonly index: number } | null;
+  },
+): VerifiedVisualMediaSnapshot {
+  const roots = normalizeAllowedRoots(opts.allowedRoots);
+  if (roots.length === 0) {
+    throw new Error('文件位于项目与白名单授权目录之外，已禁止自动发送给视觉模型');
+  }
+  return readMedia(file, null, (meta, fd) => {
+    if (!isInsideAllowedRoots(meta.file, roots)) {
+      throw new Error('文件位于项目与白名单授权目录之外，已禁止自动发送给视觉模型');
+    }
+    let expectedContentHash: string | null = null;
+    if (opts.expectedFingerprint) {
+      if (opts.expectedFingerprint !== meta.fingerprint && opts.expectedFingerprint !== meta.legacyFingerprint) {
+        throw new Error('已登记媒体文件已变化，无法发送给视觉模型');
+      }
+    } else if (opts.reportSnapshot) {
+      if (!opts.reportSnapshot.files) {
+        throw new Error('原报告未记录有效附件指纹，已禁止自动发送给视觉模型');
+      }
+      const saved = parseSavedReportEntry(opts.reportSnapshot.files, opts.reportSnapshot.index);
+      if (!saved) {
+        throw new Error('原报告快照未记录有效文件版本，无法自动发送给视觉模型');
+      }
+      if (typeof saved.contentHash === 'string' && SHA256_HEX_RE.test(saved.contentHash)) {
+        expectedContentHash = saved.contentHash;
+      }
+      verifySavedEntry(saved, meta, (use) => use(meta, fd));
+    }
+
+    if (activeVisualSnapshotCount >= MAX_VISUAL_SNAPSHOT_CONCURRENCY) {
+      throw new Error('视觉先审快照并发已达上限，请稍后重试');
+    }
+    if (activeVisualSnapshotBytes + meta.bytes > MAX_VISUAL_SNAPSHOT_TOTAL_BYTES) {
+      throw new Error('视觉先审临时快照总容量已达上限，请稍后重试');
+    }
+
+    const ext = path.extname(meta.file).toLowerCase() || (meta.mime.startsWith('video/') ? '.mp4' : '.png');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-vis-'));
+    const snapshotPath = path.join(tmpDir, `snap${ext}`);
+    const reservedBytes = meta.bytes;
+    activeVisualSnapshotCount += 1;
+    activeVisualSnapshotBytes += reservedBytes;
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      activeVisualSnapshotCount = Math.max(0, activeVisualSnapshotCount - 1);
+      activeVisualSnapshotBytes = Math.max(0, activeVisualSnapshotBytes - reservedBytes);
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // 清理失败不覆盖主流程错误
+      }
+    };
+
+    let destFd: number | null = null;
+    try {
+      destFd = fs.openSync(snapshotPath, 'wx', 0o600);
+      const hash = createHash('sha256');
+      const buf = Buffer.alloc(Math.min(Math.max(meta.bytes, 1), CONTENT_HASH_CHUNK_BYTES));
+      let offset = 0;
+      while (offset < meta.bytes) {
+        const toRead = Math.min(buf.length, meta.bytes - offset);
+        const got = fs.readSync(fd, buf, 0, toRead, offset);
+        if (got <= 0) throw new Error('媒体快照复制不完整，文件可能被截断');
+        const chunk = buf.subarray(0, got);
+        hash.update(chunk);
+        let written = 0;
+        while (written < got) {
+          const w = fs.writeSync(destFd, chunk, written, got - written);
+          if (w <= 0) throw new Error('媒体快照写入失败');
+          written += w;
+        }
+        offset += got;
+      }
+      const extra = Buffer.alloc(1);
+      if (fs.readSync(fd, extra, 0, 1, offset) > 0) {
+        throw new Error('媒体快照复制期间文件体积增长，已中止');
+      }
+      if (!sameFileVersion(fd, meta)) {
+        throw new Error('媒体快照复制期间原文件版本发生变化，已中止');
+      }
+      const pathStat = fs.statSync(meta.file, { bigint: true });
+      const fdStat = fs.fstatSync(fd, { bigint: true });
+      if (
+        fs.realpathSync.native(meta.file) !== meta.file ||
+        pathStat.dev !== fdStat.dev ||
+        pathStat.ino !== fdStat.ino ||
+        pathStat.nlink !== 1n ||
+        pathStat.size !== fdStat.size ||
+        pathStat.mtimeNs !== fdStat.mtimeNs ||
+        pathStat.ctimeNs !== fdStat.ctimeNs
+      ) {
+        throw new Error('媒体快照复制期间原文件被替换或出现硬链接，已中止');
+      }
+      const digest = hash.digest('hex');
+      if (expectedContentHash && digest !== expectedContentHash) {
+        throw new Error(REPORT_CHANGED_ERROR);
+      }
+      rememberContentHash(meta, digest);
+      // 先关闭写入句柄，确保 Windows 上 FFmpeg/FFprobe 可无锁读取快照。
+      fs.closeSync(destFd);
+      destFd = null;
+      return { snapshotPath, real: meta.file, mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint, cleanup };
+    } catch (err) {
+      if (destFd !== null) {
+        try { fs.closeSync(destFd); } catch { /* 忽略关闭错误 */ }
+      }
+      cleanup();
+      throw err;
+    }
+  });
+}
+
+// 视觉先审统一复用正式媒体的路径、硬链接、体积、魔数与版本指纹检查，禁止未授权外部路径自动发送给视觉模型。
+export function inspectAuthorizedVisualMedia(
+  file: string,
+  opts: {
+    readonly allowedRoots: readonly string[];
+    readonly expectedFingerprint?: string | null;
+    readonly reportSnapshot?: { readonly files: string | null; readonly index: number } | null;
+  },
+): { real: string; mime: string; bytes: number; fingerprint: string } {
+  const roots = normalizeAllowedRoots(opts.allowedRoots);
+  if (roots.length === 0) {
+    throw new Error('文件位于项目与白名单授权目录之外，已禁止自动发送给视觉模型');
+  }
+  return readMedia(file, null, (meta, fd) => {
+    if (!isInsideAllowedRoots(meta.file, roots)) {
+      throw new Error('文件位于项目与白名单授权目录之外，已禁止自动发送给视觉模型');
+    }
+    if (opts.expectedFingerprint) {
+      if (opts.expectedFingerprint !== meta.fingerprint && opts.expectedFingerprint !== meta.legacyFingerprint) {
+        throw new Error('已登记媒体文件已变化，无法发送给视觉模型');
+      }
+    } else if (opts.reportSnapshot) {
+      if (!opts.reportSnapshot.files) {
+        throw new Error('原报告未记录有效附件指纹，已禁止自动发送给视觉模型');
+      }
+      const saved = parseSavedReportEntry(opts.reportSnapshot.files, opts.reportSnapshot.index);
+      if (!saved) {
+        throw new Error('原报告快照未记录有效文件版本，无法自动发送给视觉模型');
+      }
+      verifySavedEntry(saved, meta, (use) => use(meta, fd));
+    }
+    return { real: meta.file, mime: meta.mime, bytes: meta.bytes, fingerprint: meta.fingerprint };
+  });
 }
 
 type ReportFile = { fingerprint: string; bytes: number; modifiedMs: number; contentHash?: string; legacyFingerprint?: string };
@@ -173,7 +483,7 @@ let localDrives = '';
 let drivesExpire = 0;
 
 // Windows 上盘符也可能映射到网络共享。固定命令只枚举驱动器类型，不接收报告里的路径。
-function assertLocalPath(file: string) {
+export function assertLocalPath(file: string) {
   if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file) ||
       /[:\x00-\x1f<>|"?*]/.test(file.replace(/^[a-z]:[\\/]/i, '')) ||
       /(?:^|[\\/])(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)/i.test(file)) {
@@ -329,21 +639,70 @@ export function queueReportHashes(store: LedgerStore, key: string, snapshot: str
   return hashQueue;
 }
 
+function mapPreviewReadError(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === 'EPERM' || code === 'EACCES') throw new Error('系统拒绝读取该文件，请检查本机访问权限');
+  if (code === 'ENOENT') throw new Error('文件已移动或删除，请核对报告链接');
+  if (code) throw new Error('本机无法读取文件（' + code + '），请检查云盘同步状态或文件占用后重试');
+  throw error;
+}
+
+function readPreviewWithFriendlyError<T>(file: string, use: MediaReader<T>): T {
+  try { return inspectPreviewMedia(file, use); }
+  catch (error) { return mapPreviewReadError(error); }
+}
+
+function parseSavedReportEntry(files: string, index: number): ReportFile | null {
+  let saved: unknown;
+  try { saved = JSON.parse(files); } catch { throw new Error('报告附件记录损坏'); }
+  if (!Array.isArray(saved) || index >= saved.length) throw new Error('报告附件记录不完整');
+  if (saved[index] === null) return null;
+  if (!isValidSavedEntry(saved[index])) throw new Error(REPORT_CHANGED_ERROR);
+  return saved[index];
+}
+
+export async function performReportMediaAction(
+  body: string,
+  index: number,
+  op: LocalMediaAction,
+  original?: { files: string | null; finishedAt: string },
+  deps?: LocalMediaActionDeps,
+): Promise<{ notice: string }> {
+  const link = reportAttachments(body)[index];
+  if (!link) throw new Error('本轮答复未引用该媒体');
+  if (op === 'copy_path') {
+    return { notice: await performLocalMediaAction(link.file, 'copy_path', deps) };
+  }
+  if (original) {
+    if (original.files === null) {
+      let modifiedMs: number;
+      try {
+        const { real } = inspectExistingLocalMedia(link.file);
+        modifiedMs = fs.statSync(real).mtimeMs;
+      } catch (error) {
+        mapPreviewReadError(error);
+      }
+      if (!(modifiedMs < Date.parse(original.finishedAt) + 1000)) {
+        throw new Error('文件在报告生成后被修改，无法确认旧报告原版本');
+      }
+    } else {
+      const savedEntry = parseSavedReportEntry(original.files, index);
+      if (savedEntry !== null) {
+        const read = <T>(use: MediaReader<T>) => readPreviewWithFriendlyError(link.file, use);
+        const meta = read(m => m);
+        verifySavedEntry(savedEntry, meta, read);
+      }
+    }
+  }
+  return { notice: await performLocalMediaAction(link.file, op, deps) };
+}
+
 export async function reportAttachment(body: string, index: number,
   action: 'thumbnail' | 'attachment', offset?: number, fingerprint?: string,
   original?: { files: string | null; finishedAt: string }): Promise<Pick<import('./types.js').ResultResponse, 'attachment' | 'data' | 'unverified'>> {
   const link = reportAttachments(body)[index];
   if (!link) throw new Error('本轮答复未引用该媒体');
-  const read = <T>(use: MediaReader<T>) => {
-    try { return inspectPreviewMedia(link.file, use); }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'EPERM' || code === 'EACCES') throw new Error('系统拒绝读取该文件，请检查本机访问权限');
-      if (code === 'ENOENT') throw new Error('文件已移动或删除，请核对报告链接');
-      if (code) throw new Error('本机无法读取文件（' + code + '），请检查云盘同步状态或文件占用后重试');
-      throw error;
-    }
-  };
+  const read = <T>(use: MediaReader<T>) => readPreviewWithFriendlyError(link.file, use);
   let meta = read(m => m);
   let unverified = false;
   let savedEntry: ReportFile | null | undefined;
@@ -355,16 +714,13 @@ export async function reportAttachment(body: string, index: number,
       }
       unverified = true;
     } else {
-      let saved: unknown;
-      try { saved = JSON.parse(original.files); } catch { throw new Error('报告附件记录损坏'); }
-      if (!Array.isArray(saved) || index >= saved.length) throw new Error('报告附件记录不完整');
       // 只有明确登记失败的项可恢复，不回填、替换或伪造历史指纹。
-      if (saved[index] === null) {
+      const entry = parseSavedReportEntry(original.files, index);
+      if (entry === null) {
         savedEntry = null;
         unverified = true;
       } else {
-        if (!isValidSavedEntry(saved[index])) throw new Error(REPORT_CHANGED_ERROR);
-        savedEntry = saved[index];
+        savedEntry = entry;
         unverified = verifySavedEntry(savedEntry, meta, read).unverified;
       }
     }
@@ -515,7 +871,13 @@ function discover(store: LedgerStore, projects: readonly ProjectInfo[], brainDir
   return discovered;
 }
 
-export async function mediaAction(store: LedgerStore, projects: readonly ProjectInfo[], args: Exclude<MediaRequest, {action:'openChat'}>, brainDir: string): Promise<MediaResponse> {
+export async function mediaAction(
+  store: LedgerStore,
+  projects: readonly ProjectInfo[],
+  args: Exclude<MediaRequest, {action:'openChat'}>,
+  brainDir: string,
+  deps?: LocalMediaActionDeps,
+): Promise<MediaResponse> {
   const db = store.raw;
   if (args.action === 'discover') return { discovered: discover(store, projects, brainDir) };
   if (args.action === 'list') {
@@ -561,8 +923,23 @@ export async function mediaAction(store: LedgerStore, projects: readonly Project
   }
   if (args.action === 'open') {
     read(0, 1);
-    await openLocalMedia(file);
+    await performLocalMediaAction(file, 'open', deps);
     return {};
+  }
+  if (args.action === 'local') {
+    if (args.op === 'copy_path') {
+      if (!project || project.isSystem) throw new Error('请先将会话关联到本地项目');
+      const authorized = project.folderPaths.some((dir) => {
+        if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) return false;
+        return inside(path.resolve(dir), file);
+      });
+      if (!authorized) throw new Error('成果文件不在项目授权目录内');
+      const notice = await performLocalMediaAction(file, 'copy_path', deps);
+      return { notice };
+    }
+    read(0, 1);
+    const notice = await performLocalMediaAction(file, args.op, deps);
+    return { notice };
   }
   if (args.action === 'adopt' || args.action === 'dismiss') {
     if (args.action === 'adopt') {

@@ -90,6 +90,8 @@ function mapSummaryRow(row: Record<string, unknown>): ConversationSummary {
   };
 }
 
+const failedReaders = new WeakSet<DatabaseSync>();
+
 function withReadOnlyDb<T>(
   dbPath: string,
   fallback: T,
@@ -101,6 +103,7 @@ function withReadOnlyDb<T>(
       recordIoMetric('summariesQueries');
       return fn(existingDb);
     } catch {
+      failedReaders.add(existingDb);
       return fallback;
     }
   }
@@ -123,7 +126,48 @@ function withReadOnlyDb<T>(
   }
 }
 
-// 按单轮刷新/巡检作用域共享一个只读句柄并在结束时立即关闭，兼顾页缓存复用与 WAL 及时回收
+// 每个 MCP 实例只保留一个只读连接，不跨轮次保留事务或游标。
+export function createSummariesReader() {
+  let db: DatabaseSync | null = null;
+  let identity = '';
+  let idle: NodeJS.Timeout | undefined;
+  let disposed = false;
+  function release() {
+    clearTimeout(idle);
+    try { db?.close(); } catch { /* 连接已失效 */ }
+    db = null;
+  }
+  function run<T>(dbPath: string, fn: (db: DatabaseSync | null) => T): T {
+    if (disposed) return withSummariesDb(dbPath, fn);
+    try {
+      // 正常写入会改变大小和时间，只在文件被替换或连接失效时重开。
+      const st = fs.statSync(dbPath, { bigint: true });
+      const key = `${dbPath}:${st.dev}:${st.ino}:${st.birthtimeNs}`;
+      if (!db?.isOpen || identity !== key) {
+        release();
+        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+        recordIoMetric('summariesDbOpens');
+        identity = key;
+      }
+    } catch {
+      release();
+      return fn(null);
+    }
+    clearTimeout(idle);
+    try {
+      const result = fn(db);
+      if (failedReaders.has(db)) release();
+      else idle = setTimeout(release, 120_000).unref();
+      return result;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+  return { run, close() { disposed = true; release(); } };
+}
+
+// 独立查询、非服务端调用仍按单轮作用域关闭。
 export function withSummariesDb<T>(
   dbPath: string,
   fn: (db: DatabaseSync | null) => T,

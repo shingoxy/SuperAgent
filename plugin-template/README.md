@@ -1,6 +1,15 @@
-# SuperAgent Deck 1.0.3 (`superagent-deck`)
+# SuperAgent Deck 1.1.0 (`superagent-deck`)
 
 面向单人同时推进 20+ Antigravity 项目的流光实时态势指挥台与跨项目调度插件。
+
+## 1.1.0 更新
+
+- **统一交付验收台（`DeliveryCenter`）**：收敛文字、图片、视频、文档与代码交付物至统一验收入口，拆分阅读、决策、工单与审核状态；支持长正文分段加载及图片/视频右键菜单（复制图片/文件/路径、系统打开、定位目录）。
+- **结构化轻量整理与计费保护**：默认开启自动轻量整理，支持在「模型与长期记忆」切换并持久化模型与手动重整理；内置单调水位线、小时配额保护与失败保旧；仅无项目（`outside-of-project`）归为自由对话。
+- **独立视觉先审与单件审核**：按设置对受管工单图片/视频执行视觉先审（FFmpeg 静态关键帧宫格，不替代连续运动核验）；预处理失败或无有效批次强制保持 `visual_unavailable`。`autoAuditProjectDirectTickets` 默认 `false`。
+- **严格验收门禁与隐私隔离**：`DeliveryCenter`、`ui_ticket_control` 与 `attention_resolve` 统一核验有效 Assignment、最新轮次、宿主显式 `CASCADE_RUN_STATUS_IDLE`、改绑旧工单隔离、正式媒体待审及并发退回漂移；自动视觉先审与文档预览限定于项目目录及 `authorizedMediaDirs` 并经只读快照与指纹核验。
+- **SQLite Schema `v10`**：新增 `deliverable_reviews`、`text_results` 决策字段与 `result_summaries.structured_json`，支持从 `v8/v9` 幂等升级（建议升级前按需备份 `superagent.db`）。
+- **可选外部团队记忆桥接（ZeroMemory Team Memory，默认关闭）**：支持本地回环 HTTP / MCP 只读召回、`/health` 实例校验、`projectMap` 映射、注入围栏、`auditor` 隔离与设置生效态锁定，默认关闭不影响单机使用。
 
 ## 1.0.3 更新
 

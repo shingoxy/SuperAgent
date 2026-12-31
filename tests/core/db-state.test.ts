@@ -296,7 +296,12 @@ describe('SQLite WAL ledger & state machine', () => {
       const row = inspectDb
         .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get() as { value: string };
-      expect(row.value).toBe('8');
+      expect(row.value).toBe('10');
+
+      const textCols = inspectDb.prepare('PRAGMA table_info(text_results)').all() as Array<{ name: string }>;
+      expect(textCols.map((c) => c.name)).toEqual(
+        expect.arrayContaining(['decision', 'decision_note', 'decided_at']),
+      );
 
       const asgCols = inspectDb.prepare('PRAGMA table_info(assignments)').all() as Array<{
         name: string;
@@ -829,7 +834,26 @@ describe('SQLite WAL ledger & state machine', () => {
 
     const store = openLedgerDb(dbPath);
     try {
-      expect(store.getMetaValue('schema_version')).toBe('8');
+      expect(store.getMetaValue('schema_version')).toBe('10');
+      const revCols = store.raw.prepare('PRAGMA table_info(deliverable_reviews)').all() as Array<{ name?: string }>;
+      expect(revCols.map((c) => c.name)).toContain('scene_type');
+      const insertedRevs = store.upsertDeliverableReviews([{
+        resultId: 'r1',
+        ticketId: 't_v7',
+        conversationId: 'c_v9',
+        targetKey: 'image:0:shot.png',
+        targetName: 'shot.png',
+        kind: 'image',
+        sceneType: 'character',
+        status: 'defect',
+        summary: '右手多指',
+        issues: [{ severity: 'high', location: '右手', detail: '可见 6 根手指', suggestion: '局部重绘' }],
+        model: 'flash',
+        auditorConversationId: 'aud_1',
+      }]);
+      expect(insertedRevs).toHaveLength(1);
+      expect(store.listDeliverableReviewsByResult('r1')[0]?.issues[0]?.detail).toBe('可见 6 根手指');
+      expect(store.listLatestDeliverableReviewsByConversations(['c_v9']).get('c_v9')?.[0]?.status).toBe('defect');
       expect(
         store.raw.prepare('SELECT COUNT(*) AS c FROM ticket_dispatches').get() as { c: number },
       ).toEqual({ c: 0 });

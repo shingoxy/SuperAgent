@@ -332,9 +332,86 @@ describe('evaluateAutoLlmAuditDecision policy, state & hourly quota gating', () 
       auditedAt: new Date(now).toISOString(),
     });
 
-    // risk_based 跳过低风险局部已验证改动，但放行核心/高风险
+    // 无项目聊天不自动触发重型严格审核
+    const freeChat = evaluateAutoLlmAuditDecision({
+      conv: { ...conv, projectId: 'outside-of-project' },
+      projectIsOutsideProject: true,
+      ticketId: null,
+      latestAudit: highAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      nowMs: now,
+    });
+    expect(freeChat.trigger).toBe(false);
+    expect(freeChat.skipReason).toBe('free_chat_manual_only');
+
+    // 项目内直接发起的「项目工单」默认仅做轻量整理+规则对拍；开启开关后才自动触发严审与视觉先审
+    const projectDirectDefault = evaluateAutoLlmAuditDecision({
+      conv,
+      ticketId: null,
+      latestAudit: highAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      nowMs: now,
+    });
+    expect(projectDirectDefault.trigger).toBe(false);
+    expect(projectDirectDefault.skipReason).toBe('project_direct_manual_only');
+
+    const projectDirectHigh = evaluateAutoLlmAuditDecision({
+      conv,
+      ticketId: null,
+      latestAudit: highAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      autoAuditProjectDirectTickets: true,
+      nowMs: now,
+    });
+    expect(projectDirectHigh.trigger).toBe(true);
+
+    const projectDirectVisual = evaluateAutoLlmAuditDecision({
+      conv,
+      ticketId: null,
+      hasVisualDeliverables: true,
+      autoVisualAuditForTickets: true,
+      autoAuditProjectDirectTickets: true,
+      latestAudit: docsAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      nowMs: now,
+    });
+    expect(projectDirectVisual.trigger).toBe(true);
+
+    const projectDirectLow = evaluateAutoLlmAuditDecision({
+      conv,
+      ticketId: null,
+      latestAudit: smallVerifiedAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      autoAuditProjectDirectTickets: true,
+      nowMs: now,
+    });
+    expect(projectDirectLow.trigger).toBe(false);
+    expect(projectDirectLow.skipReason).toBe('low_risk');
+
+    // 受管派发工单：risk_based 跳过低风险局部已验证改动，但放行核心/高风险或含视觉交付物
     const riskLow = evaluateAutoLlmAuditDecision({
       conv,
+      ticketId: 'tkt_1',
       latestAudit: smallVerifiedAudit,
       ackMs: 0,
       lastDispatchedMs: 0,
@@ -346,9 +423,25 @@ describe('evaluateAutoLlmAuditDecision policy, state & hourly quota gating', () 
     expect(riskLow.trigger).toBe(false);
     expect(riskLow.skipReason).toBe('low_risk');
 
+    const visualTicket = evaluateAutoLlmAuditDecision({
+      conv,
+      ticketId: 'tkt_1',
+      hasVisualDeliverables: true,
+      autoVisualAuditForTickets: true,
+      latestAudit: docsAudit,
+      ackMs: 0,
+      lastDispatchedMs: 0,
+      hasLsEndpoint: true,
+      memoryConsent: 'granted',
+      autoAuditPolicy: 'risk_based',
+      nowMs: now,
+    });
+    expect(visualTicket.trigger).toBe(true);
+
     // all_code_changes 对小源码改动也会触发，但纯文档仍免检
     const allCodeSmall = evaluateAutoLlmAuditDecision({
       conv,
+      ticketId: 'tkt_1',
       latestAudit: smallVerifiedAudit,
       ackMs: 0,
       lastDispatchedMs: 0,
@@ -361,6 +454,7 @@ describe('evaluateAutoLlmAuditDecision policy, state & hourly quota gating', () 
 
     const allCodeDocs = evaluateAutoLlmAuditDecision({
       conv,
+      ticketId: 'tkt_1',
       latestAudit: docsAudit,
       ackMs: 0,
       lastDispatchedMs: 0,
@@ -375,6 +469,7 @@ describe('evaluateAutoLlmAuditDecision policy, state & hourly quota gating', () 
     // 高风险在配额未满时触发，配额打满时熔断
     const highPass = evaluateAutoLlmAuditDecision({
       conv,
+      ticketId: 'tkt_1',
       latestAudit: highAudit,
       ackMs: 0,
       lastDispatchedMs: 0,
@@ -390,6 +485,7 @@ describe('evaluateAutoLlmAuditDecision policy, state & hourly quota gating', () 
 
     const highQuotaCut = evaluateAutoLlmAuditDecision({
       conv,
+      ticketId: 'tkt_1',
       latestAudit: highAudit,
       ackMs: 0,
       lastDispatchedMs: 0,

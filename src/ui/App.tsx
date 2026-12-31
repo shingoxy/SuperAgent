@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Atmosphere, Glyph, Spark } from './components/DeckArt';
 import { isOpenStage } from '../core/ticket-stage.js';
+import type { TeamMemoryDiagnosticStatus } from '../core/team-memory-types.js';
 import type {
   AuditVerdict,
   ChatReturnSyncState,
@@ -41,8 +42,9 @@ import {
 import { extractProjectWorkers, ProjectCard } from './components/ProjectCard';
 import { MemoryConsentBanner, SettingsModal } from './components/SettingsPanel';
 import { SuperAgentChatPane } from './components/SuperAgentChatPane';
+import { MediaContextMenu, type MediaMenuState } from './components/MediaContextMenu';
 import { MediaNotice, MediaReview } from './components/MediaReview';
-import { AttachmentNotice, ResultCenter, ResultNotice } from './components/ResultCenter';
+import { DeliveryCardSummary, DeliveryCenter, type DeliveryCenterTab } from './components/DeliveryCenter';
 import type { ResultRequest, TextResult } from '../core/types.js';
 import type { MediaRequest } from '../core/types.js';
 import {
@@ -194,6 +196,7 @@ export const App: React.FC<AppProps> = ({
   const [composerTargetId, setComposerTargetId] = useState('__superagent__');
   const [syncingMemory, setSyncingMemory] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [teamMemoryStatus, setTeamMemoryStatus] = useState<TeamMemoryDiagnosticStatus | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeThread, setActiveThread] = useState<ConversationThreadPayload | null>(null);
@@ -230,7 +233,7 @@ export const App: React.FC<AppProps> = ({
 
   const bridgeRef = useRef<DeckBridge | null>(null);
   const [mediaProject, setMediaProject] = useState<string | null>(null);
-  const [resultView, setResultView] = useState<{ item: TextResult | null; index?: number } | null>(null);
+  const [resultView, setResultView] = useState<{ item: TextResult | null; index?: number; tab?: DeliveryCenterTab; projectId?: string } | null>(null);
   const inbox = liveState?.textInbox;
   const resultCall = useCallback((input: ResultRequest) => {
     const bridge = bridgeRef.current;
@@ -239,6 +242,20 @@ export const App: React.FC<AppProps> = ({
   }, []);
   const [mediaSelection, setMediaSelection] = useState<string>();
   const [mediaTicket, setMediaTicket] = useState<string>();
+  const [shellMenu, setShellMenu] = useState<MediaMenuState | null>(null);
+  const [mediaToast, setMediaToast] = useState<string | null>(null);
+  const mediaToastTimerRef = useRef<number | null>(null);
+  const showMediaToast = useCallback((msg: string) => {
+    if (mediaToastTimerRef.current !== null) window.clearTimeout(mediaToastTimerRef.current);
+    setMediaToast(msg);
+    mediaToastTimerRef.current = window.setTimeout(() => {
+      mediaToastTimerRef.current = null;
+      setMediaToast(null);
+    }, 2800);
+  }, []);
+  useEffect(() => () => {
+    if (mediaToastTimerRef.current !== null) window.clearTimeout(mediaToastTimerRef.current);
+  }, []);
   // 用户偏好只由手动开关更改；宿主可能在后台预加载视图。
   const [projectThumbnails, setProjectThumbnails] = useState(true);
   const mediaCall = useCallback(async (input: MediaRequest) => {
@@ -418,6 +435,7 @@ export const App: React.FC<AppProps> = ({
     const onVisibilityChange = () => {
       const hiddenNow = Boolean(document.hidden);
       setIsHidden(hiddenNow);
+      if (hiddenNow) setShellMenu(null);
       if (!hiddenNow && !isPaused && surfaceRef.current !== 'inline' && capabilities.canCallTools) {
         void refreshLiveState();
       }
@@ -675,6 +693,7 @@ export const App: React.FC<AppProps> = ({
       setErrorMsg(null);
       try {
         const res: UiSettingsControlResult = await bridge.controlSettings(params);
+        if (res.teamMemoryStatus) setTeamMemoryStatus(res.teamMemoryStatus);
         // 保存成功后立即作废早先仍在途的旧轮询响应，防止陈旧 settings 覆盖新保存值
         liveStateSeqRef.current += 1;
         setLiveState((prev) =>
@@ -684,6 +703,8 @@ export const App: React.FC<AppProps> = ({
                 settings: res.settings,
                 memoryStats: res.stats ?? prev.memoryStats,
                 availableModels: res.availableModels ?? prev.availableModels,
+                ...(res.teamMemoryStatus ? { teamMemoryStatus: res.teamMemoryStatus } : {}),
+                ...(res.teamMemoryEffective ? { teamMemoryEffective: res.teamMemoryEffective } : {}),
               }
             : prev,
         );
@@ -719,6 +740,11 @@ export const App: React.FC<AppProps> = ({
             userClearedThreadRef.current = false;
             setActiveThreadId(res.settings.masterConversationId);
           }
+          const summaryBadge =
+            formatModelBadge(
+              res.settings.summaryModel,
+              res.availableModels ?? liveState?.availableModels,
+            ) ?? res.settings.summaryModel;
           const auditorBadge =
             formatModelBadge(
               res.settings.models.auditor,
@@ -727,7 +753,7 @@ export const App: React.FC<AppProps> = ({
           setNoticeMsg(
             res.migratedDb
               ? `✓ 已迁移记忆库并保存设置：${res.settings.activeDbPath}`
-              : `✓ 已保存配置（审核模型：${auditorBadge}${
+              : `✓ 已保存配置（整理模型：${summaryBadge} · 审核模型：${auditorBadge}${
                   res.settings.masterConversationId
                     ? ` · 主控 ${res.settings.masterConversationId.slice(0, 8)}`
                     : ''
@@ -1631,11 +1657,19 @@ export const App: React.FC<AppProps> = ({
         ))}
       </nav>
       <div className="tree-controls">
-        <button type="button" className="btn" onClick={() => setResultView({item:null})}>
-          成果中心{inbox?.unread ? ' · ' + inbox.unread : ''}
+        <button
+          type="button"
+          className={`btn${mediaCount > 0 ? ' topbar-alert-pill' : ''}`}
+          data-testid="open-delivery-center-btn"
+          onClick={() =>
+            setResultView({
+              item: null,
+              tab: !inbox?.unread && mediaCount > 0 ? 'media' : 'all',
+            })
+          }
+        >
+          交付验收台{((inbox?.unread ?? 0) + mediaCount) > 0 ? ` · ${(inbox?.unread ?? 0) + mediaCount}` : ''}
         </button>
-        {mediaCount > 0 && <button type="button" className="btn topbar-alert-pill"
-            onClick={() => setMediaProject('')}>成果待审 · {mediaCount}</button>}
         <button
           type="button"
           className="btn"
@@ -2034,15 +2068,26 @@ export const App: React.FC<AppProps> = ({
           <ProjectCard
             key={card.project.id}
             card={card}
-            mediaNotice={<>
-              <ResultNotice item={inbox?.latest.find(item=>item.projectId===card.project.id)}
-                open={()=>setResultView({item:inbox?.latest.find(item=>item.projectId===card.project.id) ?? null})}/>
-              <AttachmentNotice item={inbox?.illustrated?.find(item=>item.projectId===card.project.id)}
-                call={resultCall} show={projectThumbnails && !isHidden}
-                open={(item,index)=>setResultView({item,index})}/>
-              <MediaNotice pending={pendingMedia.filter((p) => p.projectId === card.project.id)}
-              thumbnailCall={projectThumbnails && !isHidden ? mediaCall : undefined}
-              open={(id) => { setMediaSelection(id); setMediaProject(card.project.id); }} /></>}
+            mediaNotice={
+              <DeliveryCardSummary
+                delivery={inbox?.latest.find((item) => item.projectId === card.project.id)}
+                illustrated={inbox?.illustrated?.find((item) => item.projectId === card.project.id)}
+                pendingMediaCount={pendingMedia
+                  .filter((p) => p.projectId === card.project.id)
+                  .reduce((n, p) => n + p.images + p.videos, 0)}
+                resultCall={resultCall}
+                showThumbnails={projectThumbnails && !isHidden}
+                onMenu={setShellMenu}
+                onOpenDelivery={(item, index) => {
+                  setShellMenu(null);
+                  setResultView({ item, index, tab: 'all' });
+                }}
+                onOpenMediaTab={() => {
+                  setShellMenu(null);
+                  setResultView({ item: null, tab: 'media', projectId: card.project.id });
+                }}
+              />
+            }
             mediaPending={pendingMedia.some(p => p.projectId === card.project.id)}
             surface={surface}
             capabilities={capabilities}
@@ -2129,18 +2174,55 @@ export const App: React.FC<AppProps> = ({
     <div className={rootClass}>
       {surface === 'global' && <Atmosphere />}
       {renderHeader()}
-      {resultView && <ResultCenter initial={resultView.item} call={resultCall}
-        thumbnails={projectThumbnails && !isHidden} toggleThumbnails={setProjectThumbnails} initialAttachment={resultView.index}
-        openFile={async path=>bridgeRef.current?.openWorkspaceFolder(path) ?? false}
-        preferred={liveState?.settings?.summaryModel || 'flash'} models={liveState?.availableModels ?? []}
-        refresh={refreshLiveState} close={()=>setResultView(null)}
-        media={projectId=>{setResultView(null);setMediaProject(projectId);}}
-        save={async(item,content)=>{
-          const bridge = bridgeRef.current;
-          if (!bridge) throw new Error('主控未连接');
-          await bridge.controlMemory({action:'save',projectId:item.projectId,kind:'user_note',title:item.title,content});
-          await refreshLiveState();
-        }}/>}
+      {resultView && (
+        <DeliveryCenter
+          initial={resultView.item}
+          initialTab={resultView.tab ?? 'all'}
+          initialMediaProjectId={resultView.projectId ?? ''}
+          initialAttachment={resultView.index}
+          mediaPendingCount={mediaCount}
+          resultCall={resultCall}
+          mediaCall={mediaCall}
+          thumbnails={projectThumbnails && !isHidden}
+          toggleThumbnails={setProjectThumbnails}
+          openFile={async (filePath) => bridgeRef.current?.openWorkspaceFolder(filePath) ?? false}
+          preferredSummaryModel={liveState?.settings?.summaryModel || 'flash'}
+          preferredAuditModel={liveState?.settings?.visualAuditModel || liveState?.settings?.models.auditor || 'pro'}
+          autoTextSummary={liveState?.settings?.autoTextSummary !== false}
+          models={liveState?.availableModels ?? []}
+          refresh={refreshLiveState}
+          close={() => setResultView(null)}
+          onSaveSettings={async (patch) => {
+            const bridge = bridgeRef.current;
+            if (!bridge) throw new Error('主控未连接');
+            const res = await bridge.controlSettings({ action: 'update', ...patch });
+            liveStateSeqRef.current += 1;
+            setLiveState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    settings: res.settings,
+                    memoryStats: res.stats ?? prev.memoryStats,
+                    availableModels: res.availableModels ?? prev.availableModels,
+                  }
+                : prev,
+            );
+            await refreshLiveState();
+          }}
+          saveMemory={async (item, content) => {
+            const bridge = bridgeRef.current;
+            if (!bridge) throw new Error('主控未连接');
+            await bridge.controlMemory({
+              action: 'save',
+              projectId: item.projectId,
+              kind: 'user_note',
+              title: item.title,
+              content,
+            });
+            await refreshLiveState();
+          }}
+        />
+      )}
       {mediaProject !== null && <MediaReview call={mediaCall} projectId={mediaProject}
         initialThumbnails={projectThumbnails} onThumbnailsChange={setProjectThumbnails}
         initialId={mediaSelection} ticketId={mediaTicket}
@@ -2181,17 +2263,43 @@ export const App: React.FC<AppProps> = ({
           <section className="deck-left-col" aria-label="SuperAgent 对话工作台">
             {renderNoticeAndConsent()}
             <SuperAgentChatPane
-              mediaNotice={<>
-                <ResultNotice item={inbox?.latest[0]} count={inbox?.unread} open={()=>setResultView({item:inbox?.latest[0] ?? null})}/>
-                <MediaNotice pending={pendingMedia} projectName={mediaLabel} open={() => setMediaProject('')} />
-              </>}
-              onOpenMedia={async (conversationId, messageId, index, name) => {
+              mediaNotice={
+                <DeliveryCardSummary
+                  delivery={inbox?.latest[0]}
+                  pendingMediaCount={mediaCount}
+                  resultCall={resultCall}
+                  showThumbnails={false}
+                  onOpenDelivery={(item) => setResultView({ item: item ?? inbox?.latest[0] ?? null, tab: 'all' })}
+                  onOpenMediaTab={() => setResultView({ item: null, tab: 'media' })}
+                />
+              }
+              onLoadFullMessage={async (conversationId, messageId, offset) => {
+                const bridge = bridgeRef.current;
+                if (!bridge?.readFullMessage) return null;
                 try {
-                  await mediaCall({ action: 'openChat', conversationId, messageId, index, name });
+                  const full = await bridge.readFullMessage({ conversationId, messageId, offset });
+                  return full
+                    ? {
+                        text: full.text,
+                        nextOffset: full.nextOffset,
+                        truncated: full.truncated,
+                        totalChars: full.totalChars,
+                      }
+                    : null;
+                } catch (err) {
+                  setNoticeMsg(err instanceof Error ? err.message : '无法加载完整消息');
+                  return null;
+                }
+              }}
+              onOpenMedia={async (conversationId, messageId, index, name, op) => {
+                try {
+                  const res = await mediaCall({ action: 'openChat', conversationId, messageId, index, name, ...(op ? { op } : {}) });
+                  return res.notice;
                 } catch (err) {
                   setNoticeMsg(err instanceof Error ? err.message : '无法打开本地文件');
                 }
               }}
+              onMediaMenu={setShellMenu}
               threads={liveState?.superAgentThreads ?? []}
               projects={liveState?.projects ?? []}
               activeThreadId={activeThreadId}
@@ -2378,6 +2486,8 @@ export const App: React.FC<AppProps> = ({
           settings={liveState.settings}
           memoryStats={liveState.memoryStats}
           bridgeStatus={liveState.bridgeStatus}
+          teamMemoryStatus={liveState.teamMemoryStatus ?? teamMemoryStatus}
+          teamMemoryEffective={liveState.teamMemoryEffective}
           availableModels={liveState.availableModels ?? []}
           busy={settingsBusy}
           onClose={() => setSettingsOpen(false)}
@@ -2386,6 +2496,17 @@ export const App: React.FC<AppProps> = ({
           onFlushBridge={handleFlushBridge}
           onBridgeControl={handleBridgeControl}
         />
+      )}
+      <MediaContextMenu
+        menu={shellMenu}
+        close={() => setShellMenu(null)}
+        onDone={showMediaToast}
+        onError={(msg) => setNoticeMsg(msg)}
+      />
+      {mediaToast && (
+        <div className="media-toast" role="status">
+          {mediaToast}
+        </div>
       )}
     </div>
   );

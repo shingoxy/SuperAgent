@@ -1304,11 +1304,16 @@ describe('background event bridge & persistent Outbox (watcher.ts)', () => {
       })).toBe(15_000);
       const now = Date.now();
       expect(liveStateTtlMs(store,baseLive,now,180)).toBe(50_000);
-      expect(liveStateTtlMs(store,baseLive,now,180,inbox)).toBe(12_000);
+      expect(liveStateTtlMs(store,baseLive,now,180,inbox)).toBe(20_000);
       const active = {...baseLive,kpis:{...baseLive.kpis,working:1}};
       const ttlMs = liveStateTtlMs(store,active,now,180);
-      expect(ttlMs).toBe(4000);
+      expect(ttlMs).toBe(12_000);
       const cache = createLiveStateCache();
+      cache.set({signature:'a',builtAtMs:now,ttlMs,textInboxNextExpiryMs:Infinity,postProcessed:true,
+        lsEndpoint:null,baseLive:active,textInbox:inbox,trackedTranscripts:[]});
+      expect(cache.get('a',now+6000,true)?.baseLive).toBe(active);
+      expect(cache.get('b',now+6000,true)).toBeNull();
+      expect(cache.get('a',now+12000,true)).toBeNull();
       cache.set({signature:'a',builtAtMs:now,ttlMs,textInboxNextExpiryMs:now+2600,postProcessed:true,
         lsEndpoint:null,baseLive:active,textInbox:inbox,trackedTranscripts:[]});
       expect(cache.get('a',now+2000,true)?.textInbox?.unread).toBe(1);

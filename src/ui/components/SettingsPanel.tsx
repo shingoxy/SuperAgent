@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  TeamMemoryDiagnosticStatus,
+  TeamMemoryProtocol,
+  TeamMemoryUserConfig,
+} from '../../core/team-memory-types.js';
+import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
   BridgeDeliveryRecord,
@@ -105,6 +110,8 @@ export interface SettingsModalProps {
   readonly settings: DeckUserSettings;
   readonly memoryStats?: MemoryStats | null;
   readonly bridgeStatus?: DeckBridgeStatus | null;
+  readonly teamMemoryStatus?: TeamMemoryDiagnosticStatus | null;
+  readonly teamMemoryEffective?: TeamMemoryUserConfig | null;
   readonly availableModels: readonly ModelOption[];
   readonly busy: boolean;
   readonly onClose: () => void;
@@ -163,11 +170,31 @@ function buildOptionsWithCurrent(
 }
 
 // 顶层设置抽屉：管理记忆库存储路径迁移、授权恢复，以及 SuperAgent / Worker / Auditor 三角色默认模型
+function formatProjectMap(map?: Readonly<Record<string, string>>): string {
+  return Object.entries(map ?? {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function parseProjectMap(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
   memoryStats,
   bridgeStatus,
+  teamMemoryStatus,
+  teamMemoryEffective,
   availableModels,
   busy,
   onClose,
@@ -193,8 +220,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [themeMode, setThemeMode] = useState<DeckThemeMode>(settings.themeMode ?? 'system');
   const [models, setModels] = useState<RoleModelSettings>(settings.models);
-  const [autoTextSummary, setAutoTextSummary] = useState(settings.autoTextSummary ?? false);
+  const [autoTextSummary, setAutoTextSummary] = useState(settings.autoTextSummary ?? true);
   const [summaryModel, setSummaryModel] = useState(settings.summaryModel ?? 'flash');
+  const [visualAuditModel, setVisualAuditModel] = useState(settings.visualAuditModel ?? '');
+  const [autoVisualAuditForTickets, setAutoVisualAuditForTickets] = useState(
+    settings.autoVisualAuditForTickets ?? true,
+  );
+  const [autoAuditProjectDirectTickets, setAutoAuditProjectDirectTickets] = useState(
+    settings.autoAuditProjectDirectTickets === true,
+  );
+  const [authorizedMediaDirsText, setAuthorizedMediaDirsText] = useState(
+    (settings.authorizedMediaDirs ?? []).join('\n'),
+  );
+  const tmInit = teamMemoryEffective ?? settings.teamMemory;
+  const [tmEnabled, setTmEnabled] = useState(tmInit?.enabled === true);
+  const [tmProtocol, setTmProtocol] = useState<TeamMemoryProtocol>(tmInit?.protocol ?? 'http');
+  const [tmPort, setTmPort] = useState(tmInit?.port ?? 18761);
+  const [tmInstanceId, setTmInstanceId] = useState(tmInit?.instanceId ?? '');
+  const [tmRequireMap, setTmRequireMap] = useState(tmInit?.requireExplicitProjectMap !== false);
+  const [tmProjectMapText, setTmProjectMapText] = useState(formatProjectMap(tmInit?.projectMap));
+  const [tmDirty, setTmDirty] = useState(false);
   const [liveBridgeStatus, setLiveBridgeStatus] = useState<DeckBridgeStatus | null>(
     bridgeStatus ?? null,
   );
@@ -228,13 +273,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           setWatcherEnabled(res.bridgeStatus.enabled);
         }
       } catch (err) {
+        if (params.action === 'set_enabled') {
+          setWatcherEnabled(settings.watcherEnabled !== false);
+        }
         setBridgeErr(err instanceof Error ? err.message : String(err));
       } finally {
         setBridgeBusy(false);
         setRetryingId(null);
       }
     },
-    [onBridgeControl],
+    [onBridgeControl, settings.watcherEnabled],
   );
 
   // 仅在弹窗从关闭切为打开时同步一次配置，防止后台 2s 轮询覆盖用户未保存的模型与桥接策略选择
@@ -251,8 +299,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setAuditorCleanupPolicy(settings.auditorCleanupPolicy ?? 'archive_then_delete');
       setThemeMode(settings.themeMode ?? 'system');
       setModels(settings.models);
-      setAutoTextSummary(settings.autoTextSummary ?? false);
+      setAutoTextSummary(settings.autoTextSummary ?? true);
       setSummaryModel(settings.summaryModel ?? 'flash');
+      setVisualAuditModel(settings.visualAuditModel ?? '');
+      setAutoVisualAuditForTickets(settings.autoVisualAuditForTickets ?? true);
+      setAutoAuditProjectDirectTickets(settings.autoAuditProjectDirectTickets === true);
+      setAuthorizedMediaDirsText((settings.authorizedMediaDirs ?? []).join('\n'));
+      const tm = teamMemoryEffective ?? settings.teamMemory;
+      setTmEnabled(tm?.enabled === true);
+      setTmProtocol(tm?.protocol ?? 'http');
+      setTmPort(tm?.port ?? 18761);
+      setTmInstanceId(tm?.instanceId ?? '');
+      setTmRequireMap(tm?.requireExplicitProjectMap !== false);
+      setTmProjectMapText(formatProjectMap(tm?.projectMap));
+      setTmDirty(false);
       setLiveBridgeStatus(bridgeStatus ?? null);
       setPolicyDirty(false);
       policyDirtyRef.current = false;
@@ -262,7 +322,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
     }
     wasOpenRef.current = open;
-  }, [bridgeStatus, onBridgeControl, open, runBridgeAction, settings]);
+  }, [bridgeStatus, onBridgeControl, open, runBridgeAction, settings, teamMemoryEffective]);
+
+  // 首次点开弹窗后若轮询才补齐受控环境生效配置，在未手动改动时同步展示，避免覆盖未保存草稿
+  useEffect(() => {
+    if (open && !tmDirty && teamMemoryEffective) {
+      setTmEnabled(teamMemoryEffective.enabled === true);
+      setTmProtocol(teamMemoryEffective.protocol ?? 'http');
+      setTmPort(teamMemoryEffective.port ?? 18761);
+      setTmInstanceId(teamMemoryEffective.instanceId ?? '');
+      setTmRequireMap(teamMemoryEffective.requireExplicitProjectMap !== false);
+      setTmProjectMapText(formatProjectMap(teamMemoryEffective.projectMap));
+    }
+  }, [open, tmDirty, teamMemoryEffective]);
 
   useEffect(() => {
     if (open && bridgeStatus) {
@@ -275,6 +347,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const superOptions = buildOptionsWithCurrent(availableModels, models.superagent);
   const workerOptions = buildOptionsWithCurrent(availableModels, models.worker);
   const auditorOptions = buildOptionsWithCurrent(availableModels, models.auditor);
+  const auditorLabel =
+    availableModels.find((m) => m.id === models.auditor)?.label ?? models.auditor;
+  const parsedMediaDirs = authorizedMediaDirsText
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const hasUnsavedChanges =
+    models.superagent !== settings.models.superagent ||
+    models.worker !== settings.models.worker ||
+    models.auditor !== settings.models.auditor ||
+    summaryModel !== (settings.summaryModel ?? 'flash') ||
+    autoTextSummary !== (settings.autoTextSummary ?? true) ||
+    (visualAuditModel.trim() || null) !== (settings.visualAuditModel ?? null) ||
+    autoVisualAuditForTickets !== (settings.autoVisualAuditForTickets ?? true) ||
+    autoAuditProjectDirectTickets !== (settings.autoAuditProjectDirectTickets === true) ||
+    parsedMediaDirs.join('\n') !== (settings.authorizedMediaDirs ?? []).join('\n') ||
+    autoAuditPolicy !== (settings.autoAuditPolicy ?? (settings.autoLlmAudit === false ? 'off' : 'risk_based')) ||
+    maxAutoAuditsPerHour !== (settings.maxAutoAuditsPerHour ?? 8) ||
+    maxAutoReviseRounds !== (settings.maxAutoReviseRounds ?? 2) ||
+    auditorCleanupPolicy !== (settings.auditorCleanupPolicy ?? 'archive_then_delete') ||
+    (masterConvId.trim() || null) !== (settings.masterConversationId ?? null) ||
+    storageDir.trim() !== (settings.memoryStorageDir ?? '') ||
+    themeMode !== (settings.themeMode ?? 'system') ||
+    tmDirty;
+
+  const endpointLocked = teamMemoryStatus?.endpointLocked === true;
+  const teamMemoryPatch: TeamMemoryUserConfig = {
+    enabled: tmEnabled,
+    protocol: tmProtocol,
+    ...(endpointLocked
+      ? {}
+      : {
+          port: Math.max(1, Math.min(65535, Math.round(Number(tmPort) || 18761))),
+          ...(tmInstanceId.trim() ? { instanceId: tmInstanceId.trim() } : {}),
+        }),
+    requireExplicitProjectMap: tmRequireMap,
+    projectMap: parseProjectMap(tmProjectMapText),
+  };
+
+  const savePayload = {
+    memoryStorageDir: storageDir.trim(),
+    masterConversationId: masterConvId.trim() || null,
+    autoLlmAudit: autoAuditPolicy !== 'off',
+    autoAuditPolicy,
+    maxAutoAuditsPerHour,
+    maxAutoReviseRounds,
+    watcherEnabled,
+    auditorCleanupPolicy,
+    themeMode,
+    models,
+    summaryModel,
+    autoTextSummary,
+    visualAuditModel: visualAuditModel.trim() || null,
+    autoVisualAuditForTickets,
+    autoAuditProjectDirectTickets,
+    authorizedMediaDirs: parsedMediaDirs,
+    ...(tmDirty ? { teamMemory: teamMemoryPatch } : {}),
+  };
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -284,7 +414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         aria-label="模型与记忆设置"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="card-head" style={{ paddingBottom: 10, borderBottom: '1px solid var(--rule)' }}>
+        <div className="card-head settings-drawer-head">
           <div>
             <div className="card-meta" style={{ fontWeight: 700 }}>
               SuperAgent Deck 运行配置
@@ -298,6 +428,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
+        <div className="settings-drawer-body">
         <section className="drawer-section" style={{ marginTop: 12 }}>
           <strong style={{ fontSize: 13 }}>主控、执行、审核与总结模型</strong>
           <div className="settings-field" style={{ marginTop: 8 }}>
@@ -369,15 +500,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </select>
             <div className="settings-field" style={{ marginTop: 6 }}>
-              <label htmlFor="model-select-summary">文字成果 · 二次总结模型</label>
+              <label htmlFor="model-select-summary">轻量整理模型（交付总结 / 结论提炼）</label>
               <select className="tree-select" id="model-select-summary" value={summaryModel} disabled={busy}
                 onChange={e => setSummaryModel(e.target.value)}>
                 {buildOptionsWithCurrent(availableModels, summaryModel).map(opt =>
                   <option key={opt.id} value={opt.id}>{formatModelOptionLabel(opt)}</option>)}
               </select>
               <label><input type="checkbox" checked={autoTextSummary} disabled={busy}
-                onChange={e => setAutoTextSummary(e.target.checked)} /> 自动总结新文字成果</label>
-              <small>默认关闭。开启后会将新成果正文交给所选模型，消耗 Token。历史成果可在阅读时手动比较不同模型。</small>
+                onChange={e => setAutoTextSummary(e.target.checked)} /> 自动整理新完成的交付结论与聊天</label>
+              <small>默认开启，仅对开启后的新交付生效（不会倒扫历史旧报告）。可随时在交付验收台手动切换模型重新整理。</small>
+            </div>
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="model-select-visual-audit">视觉先审模型（图片/视频瑕疵检查）</label>
+              <select className="tree-select" id="model-select-visual-audit" value={visualAuditModel} disabled={busy}
+                onChange={e => setVisualAuditModel(e.target.value)}>
+                <option value="">跟随独立审核模型 ({auditorLabel})</option>
+                {buildOptionsWithCurrent(availableModels, visualAuditModel || models.auditor).map(opt =>
+                  <option key={opt.id} value={opt.id}>{formatModelOptionLabel(opt)}</option>)}
+              </select>
+              <label><input type="checkbox" checked={autoVisualAuditForTickets} disabled={busy}
+                onChange={e => setAutoVisualAuditForTickets(e.target.checked)} /> 派发工单含图片/视频时自动触发视觉先审</label>
+              <label><input type="checkbox" data-testid="settings-direct-ticket-audit-checkbox" checked={autoAuditProjectDirectTickets} disabled={busy}
+                onChange={e => setAutoAuditProjectDirectTickets(e.target.checked)} /> 项目内直接发起的「项目工单」也自动触发严格审核/视觉先审（默认关闭以省 Token）</label>
+              <small>人物/写实画面重点查多手多脚与畸变，常规配图重点查逻辑、字体和排版。</small>
+            </div>
+            <div className="settings-field" style={{ marginTop: 6 }}>
+              <label htmlFor="settings-authorized-media-dirs">项目外授权媒体/文档白名单目录（每行一个绝对路径，如 OneDrive 交付目录）</label>
+              <textarea
+                id="settings-authorized-media-dirs"
+                className="composer-input"
+                data-testid="settings-authorized-media-dirs"
+                rows={2}
+                placeholder="例如：D:\OneDrive\Private\Outputs"
+                value={authorizedMediaDirsText}
+                disabled={busy}
+                onChange={(e) => setAuthorizedMediaDirsText(e.target.value)}
+              />
+              <small>未加入白名单的项目外路径禁止自动发给视觉模型或内置文档预览（仍支持人工打开/复制）。</small>
             </div>
             <div className="settings-field" style={{ marginTop: 6 }}>
               <label htmlFor="settings-audit-policy">自动独立二审触发策略（省 Token 门禁）</label>
@@ -720,8 +879,108 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => setStorageDir(e.target.value)}
             />
           </div>
+        </section>
 
-          <div className="card-actions" style={{ marginTop: 10 }}>
+        <section className="drawer-section" style={{ marginTop: 10 }} data-testid="settings-team-memory">
+          <strong style={{ fontSize: 13 }}>Team Memory (antigravity · 只读)</strong>
+          {teamMemoryStatus && (
+            <div className="card-meta" style={{ marginTop: 4 }} data-testid="settings-team-memory-status">
+              <span className={`stamp ${teamMemoryStatus.state === 'ready' ? 'st-green' : 'st-amber'}`}>
+                {teamMemoryStatus.state}
+              </span>{' '}
+              {teamMemoryStatus.protocol}:{teamMemoryStatus.port}
+              {teamMemoryStatus.principal ? ` · ${teamMemoryStatus.principal}` : ''} · {teamMemoryStatus.message}
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 6 }}>
+            <label className="composer-check">
+              <input
+                type="checkbox"
+                data-testid="tm-enabled"
+                checked={tmEnabled}
+                disabled={busy}
+                onChange={(e) => { setTmEnabled(e.target.checked); setTmDirty(true); }}
+              />
+              启用
+            </label>
+            <label className="composer-check">
+              <input
+                type="checkbox"
+                data-testid="tm-require-map"
+                checked={tmRequireMap}
+                disabled={busy}
+                onChange={(e) => { setTmRequireMap(e.target.checked); setTmDirty(true); }}
+              />
+              强制项目映射
+            </label>
+          </div>
+          <div className="bridge-policy-grid" style={{ marginTop: 6 }}>
+            <label className="settings-field">
+              <span>协议</span>
+              <select
+                className="composer-select"
+                data-testid="tm-protocol"
+                value={tmProtocol}
+                disabled={busy}
+                onChange={(e) => { setTmProtocol(e.target.value as TeamMemoryProtocol); setTmDirty(true); }}
+              >
+                <option value="http">http</option>
+                <option value="mcp">mcp</option>
+              </select>
+            </label>
+            <label className="settings-field">
+              <span>端口{endpointLocked ? ' (受控锁定)' : ''}</span>
+              <input
+                type="number"
+                className="composer-input"
+                data-testid="tm-port"
+                min={1}
+                max={65535}
+                value={tmPort}
+                disabled={busy || endpointLocked}
+                onChange={(e) => { setTmPort(Number(e.target.value) || 18761); setTmDirty(true); }}
+              />
+            </label>
+          </div>
+          <div className="settings-field" style={{ marginTop: 6 }}>
+            <label htmlFor="tm-instance-id">instanceId{endpointLocked ? ' (受控锁定)' : ''}</label>
+            <input
+              id="tm-instance-id"
+              type="text"
+              className="composer-input mono"
+              data-testid="tm-instance-id"
+              value={tmInstanceId}
+              disabled={busy || endpointLocked}
+              onChange={(e) => { setTmInstanceId(e.target.value); setTmDirty(true); }}
+            />
+          </div>
+          <div className="settings-field" style={{ marginTop: 6 }}>
+            <label htmlFor="tm-project-map">projectMap (每行 deckId=teamId)</label>
+            <textarea
+              id="tm-project-map"
+              rows={2}
+              className="composer-input mono"
+              data-testid="tm-project-map"
+              value={tmProjectMapText}
+              disabled={busy}
+              onChange={(e) => { setTmProjectMapText(e.target.value); setTmDirty(true); }}
+            />
+          </div>
+          <div className="card-meta" style={{ marginTop: 4 }}>
+            令牌仅从 SUPERAGENT_TEAM_MEMORY_READ_TOKEN / READ_TOKEN_FILE 注入，不写入 settings.json。
+          </div>
+        </section>
+        </div>
+
+        <footer className="settings-drawer-footer" data-testid="settings-drawer-footer">
+          <small
+            className="card-meta"
+            style={hasUnsavedChanges ? { color: 'var(--c-amber)', fontWeight: 600 } : undefined}
+            data-testid="settings-dirty-hint"
+          >
+            {hasUnsavedChanges ? '有未保存的配置更改' : '当前配置已保存'}
+          </small>
+          <div className="card-actions" style={{ marginTop: 0 }}>
             <button
               type="button"
               className="btn btn-primary"
@@ -730,16 +989,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() =>
                 void onSave({
                   action: 'update',
-                  memoryStorageDir: storageDir.trim(),
-                  masterConversationId: masterConvId.trim() || null,
-                  autoLlmAudit: autoAuditPolicy !== 'off',
-                  autoAuditPolicy,
-                  maxAutoAuditsPerHour,
-                  maxAutoReviseRounds,
-                  watcherEnabled,
-                  auditorCleanupPolicy,
-                  themeMode,
-                  models, summaryModel, autoTextSummary,
+                  ...savePayload,
                 })
               }
             >
@@ -754,16 +1004,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() =>
                   void onSave({
                     action: 'grant_memory_consent',
-                    memoryStorageDir: storageDir.trim(),
-                    masterConversationId: masterConvId.trim() || null,
-                    autoLlmAudit: autoAuditPolicy !== 'off',
-                    autoAuditPolicy,
-                    maxAutoAuditsPerHour,
-                    maxAutoReviseRounds,
-                    watcherEnabled,
-                    auditorCleanupPolicy,
-                    themeMode,
-                    models, summaryModel, autoTextSummary,
+                    ...savePayload,
                     includeCodex: true,
                   })
                 }
@@ -772,7 +1013,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             )}
           </div>
-        </section>
+        </footer>
       </aside>
     </div>
   );

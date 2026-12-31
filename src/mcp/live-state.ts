@@ -69,7 +69,10 @@ function readTurn(store: LedgerStore, projectId: string, conv: ConversationSumma
   if (!audit || audit.conversationId !== conv.conversationId || audit.ticketId ||
       (audit.verdict !== 'pass_offline' && audit.verdict !== 'info_only') ||
       audit.deepStatus === 'queued' || audit.deepStatus === 'running') return false;
-  const report = currentReport(store, projectId, conv);
+  const report = currentReport(store, projectId, conv) as
+    | { step: number; read_at: string | null; needs_action: number; decision?: string | null }
+    | undefined;
+  if (report?.decision === 'approved') return true;
   return Boolean(report?.read_at && !report.needs_action &&
     (audit.evidence.lastStepIndex === conv.stepCount - 1 || audit.evidence.lastStepIndex === report.step) &&
     !store.raw.prepare("SELECT 1 FROM media_reviews WHERE conversation_id=? AND state='pending' LIMIT 1").get(conv.conversationId));
@@ -736,6 +739,17 @@ function buildLiveStateWithDb(
     }
 
     const primaryConversation = projActive[0] ?? projRecent[0] ?? null;
+    // 工单打开时优先定位 activeAssignment 绑定的会话，防止同项目另一无关会话的 L1 审核覆盖工单卡片。
+    const openTicketAssignments = openTicket ? store.listAssignmentsByTicket(openTicket.id) : [];
+    const preferredTicketAsg = openTicket?.activeAssignmentId
+      ? (openTicketAssignments.find((a) => a.id === openTicket.activeAssignmentId) ?? openTicketAssignments[0])
+      : openTicketAssignments[0];
+    const openTicketConv = preferredTicketAsg
+      ? (projActive.find((c) => c.conversationId === preferredTicketAsg.conversationId) ??
+          projRecent.find((c) => c.conversationId === preferredTicketAsg.conversationId) ??
+          convSummaryById.get(preferredTicketAsg.conversationId) ??
+          null)
+      : null;
     const finishedCandidate =
       !project.isSystem && !project.isOutsideProject
         ? (projRecent.find(
@@ -750,7 +764,7 @@ function buildLiveStateWithDb(
                 store.listAuditsByConversation(c.conversationId, 1)[0] ?? null)),
           ) ?? null)
         : null;
-    const targetDigestConv = finishedCandidate ?? primaryConversation;
+    const targetDigestConv = openTicketConv ?? finishedCandidate ?? primaryConversation;
     const primarySnapshot = snapshots[0] ?? null;
     const ackMs = targetDigestConv
       ? Number(store.getMetaValue(`ack_conv:${targetDigestConv.conversationId}`) ?? 0) || 0
@@ -793,16 +807,22 @@ function buildLiveStateWithDb(
         pendingExternal: latestReport!.pendingExternal,
       }).audit;
     } else if (
-      !openTicket &&
       !project.isSystem &&
       !project.isOutsideProject &&
+      targetDigestConv &&
+      (!openTicket || openTicket.stage === 'person/review') &&
       shouldAutoAuditFinishedConversation(targetDigestConv, latestAudit, ackMs, nowMs)
     ) {
+      const assignedTicketId =
+        openTicket &&
+        store.getAssignmentByConversation(targetDigestConv.conversationId)?.ticketId === openTicket.id
+          ? openTicket.id
+          : null;
       latestAudit = runAutoEvidenceAudit(store, paths, {
-        ticketId: null,
+        ticketId: assignedTicketId,
         projectId: project.id,
-        conversationId: targetDigestConv!.conversationId,
-        trigger: 'conv_turn_finished',
+        conversationId: targetDigestConv.conversationId,
+        trigger: assignedTicketId ? 'stop_hook_ready' : 'conv_turn_finished',
       }).audit;
     }
 
@@ -841,8 +861,9 @@ function buildLiveStateWithDb(
             recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: targetDigestConv.lastModifiedTime,
             acknowledged: ackMs >= targetDigestConv.lastModifiedMs ||
-              (!openTicket && !pendingAttention && !parsed.needsUserAction &&
-                readTurn(store, project.id, targetDigestConv, latestAudit)),
+              (!openTicket && !pendingAttention &&
+                ((currentReport(store, project.id, targetDigestConv) as { decision?: string | null } | undefined)?.decision === 'approved' ||
+                  (!parsed.needsUserAction && readTurn(store, project.id, targetDigestConv, latestAudit)))),
           };
         }
       }
@@ -1161,7 +1182,9 @@ export function buildTicketDetail(
             recoveredErrorCount: parsed.recoveredErrorCount,
             finishedAt: convSummary?.lastModifiedTime ?? new Date(nowMs).toISOString(),
             acknowledged: Boolean(convSummary && (ackMs >= convSummary.lastModifiedMs ||
-              (!ticket && !parsed.needsUserAction && readTurn(store, finalProjectId ?? '', convSummary, audits[0] ?? null)))),
+              (!ticket &&
+                ((currentReport(store, finalProjectId ?? '', convSummary) as { decision?: string | null } | undefined)?.decision === 'approved' ||
+                  (!parsed.needsUserAction && readTurn(store, finalProjectId ?? '', convSummary, audits[0] ?? null)))))),
           };
         })()
       : null;

@@ -1,3 +1,9 @@
+import type {
+  TeamMemoryDiagnosticStatus,
+  TeamMemoryProjectPanelState,
+  TeamMemoryUserConfig,
+} from './team-memory-types.js';
+
 // SuperAgent Deck 核心领域类型定义（第一期 M1-M5 共享契约）
 
 export type TicketStage =
@@ -156,6 +162,10 @@ export interface DeckUserSettings {
   readonly autoTextSummary?: boolean;
   readonly summaryModel?: string;
   readonly summaryEnabledAt?: string | null;
+  readonly visualAuditModel?: string | null;
+  readonly autoVisualAuditForTickets?: boolean;
+  readonly autoAuditProjectDirectTickets?: boolean;
+  readonly authorizedMediaDirs?: readonly string[];
   readonly memoryConsent: MemoryConsentStatus;
   readonly memoryConsentAt: string | null;
   readonly memoryStorageDir: string | null;
@@ -170,6 +180,7 @@ export interface DeckUserSettings {
   readonly maxAutoReviseRounds?: number;
   readonly themeMode?: DeckThemeMode;
   readonly models: RoleModelSettings;
+  readonly teamMemory?: TeamMemoryUserConfig;
 }
 
 export interface TurnDigest {
@@ -662,6 +673,8 @@ export interface ConversationProjectTag {
 
 export interface ConversationMessageItem {
   readonly localMedia?: readonly { name: string; file?: string; kind: '视频' | '图片' }[];
+  readonly truncated?: boolean;
+  readonly totalChars?: number;
   readonly id: string;
   readonly role: 'user' | 'assistant' | 'dispatch';
   readonly text: string;
@@ -710,11 +723,14 @@ export interface MediaItem {
   readonly precheck: BridgeDeliveryStatus | null;
 }
 
+export type LocalMediaAction = 'open' | 'reveal' | 'copy_path' | 'copy_file' | 'copy_image';
+
 export type MediaRequest =
   | { action: 'list'; offset?: number; pendingOnly?: boolean; projectId?: string; ticketId?: string }
   | { action: 'discover' }
   | { action: 'read'; id: string; offset: number }
-  | { action: 'openChat'; conversationId: string; messageId: string; index: number; name: string }
+  | { action: 'openChat'; conversationId: string; messageId: string; index: number; name: string; op?: LocalMediaAction }
+  | { action: 'local'; id: string; op: LocalMediaAction }
   | { action: 'thumbnail' | 'frames' | 'open' | 'precheck' | 'adopt' | 'dismiss'; id: string }
   | { action: 'approve' | 'revise'; id: string; note: string; seconds?: number };
 
@@ -725,6 +741,102 @@ export interface MediaResponse {
   readonly data?: string;
   readonly delivery?: BridgeDeliveryStatus;
   readonly discovered?: number;
+  readonly notice?: string;
+}
+
+export type DeliverableKind = 'image' | 'video' | 'document' | 'code' | 'artifact';
+export type CompletionStatus = 'completed' | 'completed_with_pending' | 'partial' | 'needs_decision' | 'failed';
+export type VisualSceneType = 'character' | 'graphic' | 'document';
+export type DeliverableReviewStatus = 'pass' | 'warning' | 'defect' | 'visual_unavailable' | 'unreviewed';
+export type TextResultDecision = 'approved' | 'rejected' | 'replied';
+
+export interface StructuredResultDigest {
+  readonly completionStatus: CompletionStatus;
+  readonly headline: string;
+  readonly completed: readonly string[];
+  readonly pending: readonly string[];
+  readonly nextDecision?: string | null;
+  readonly decisionOptions?: readonly string[];
+  readonly model?: string;
+  readonly source: 'llm' | 'worker_report' | 'heuristic';
+  readonly updatedAt?: string;
+}
+
+export interface DeliverableReviewIssue {
+  readonly severity: 'high' | 'medium' | 'low';
+  readonly location?: string;
+  readonly detail: string;
+  readonly suggestion?: string;
+}
+
+export interface DeliverableReviewRecord {
+  readonly id: string;
+  readonly resultId: string | null;
+  readonly ticketId: string | null;
+  readonly conversationId: string;
+  readonly targetKey: string;
+  readonly targetName: string;
+  readonly kind: DeliverableKind;
+  readonly sceneType: VisualSceneType;
+  readonly status: DeliverableReviewStatus;
+  readonly summary: string;
+  readonly issues: readonly DeliverableReviewIssue[];
+  readonly model: string | null;
+  readonly auditorConversationId: string | null;
+  readonly auditedAt: string;
+}
+
+export interface DeliverableItem {
+  readonly key: string;
+  readonly kind: DeliverableKind;
+  readonly name: string;
+  readonly path?: string;
+  readonly attachmentIndex?: number;
+  readonly mediaReviewId?: string;
+  readonly mime?: string;
+  readonly bytes?: number;
+  readonly review?: DeliverableReviewRecord | null;
+}
+
+export interface TextResultAuditSummary {
+  readonly id: string;
+  readonly verdict: AuditVerdict;
+  readonly recommendation?: AuditRecommendation | null;
+  readonly auditTier?: AuditTier;
+  readonly deepStatus?: DeepAuditStatus;
+  readonly notes: string;
+  readonly requirementSummary?: string | null;
+  readonly auditedAt: string;
+  readonly findings?: readonly AuditFinding[];
+}
+
+export interface DocPreviewPayload {
+  readonly name: string;
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly bytes: number;
+}
+
+export interface DeliveryDossierPayload {
+  readonly item: TextResult;
+  readonly deliverables: readonly DeliverableItem[];
+  readonly currentAudit: AuditRecord | null;
+  readonly auditHistory: readonly AuditRecord[];
+  readonly audits: readonly AuditRecord[];
+  readonly deliverableReviews: readonly DeliverableReviewRecord[];
+  readonly summaries: readonly ResultSummary[];
+  readonly mediaItems: readonly MediaItem[];
+  readonly pendingAttention?: AttentionRecord | null;
+  readonly isLatestTicketDelivery?: boolean;
+  readonly pendingMediaCount?: number;
+  readonly evidenceSummary?: {
+    readonly fileExists: boolean;
+    readonly modifiedFiles: readonly string[];
+    readonly commandsTotal: number;
+    readonly commandsFailed: number;
+    readonly claimRisks: readonly string[];
+    readonly suggestedVerdict: AuditVerdict;
+  } | null;
 }
 
 export interface TextResult {
@@ -735,6 +847,7 @@ export interface TextResult {
   projectName: string;
   conversationId: string;
   ticketId: string | null;
+  ticketStage?: TicketStage | null;
   step: number;
   title: string;
   excerpt: string;
@@ -742,23 +855,40 @@ export interface TextResult {
   finishedAt: string;
   readAt: string | null;
   needsAction: boolean;
+  decision?: TextResultDecision | null;
+  decisionNote?: string | null;
+  decidedAt?: string | null;
+  completionStatus?: CompletionStatus;
+  digest?: StructuredResultDigest | null;
+  deliverables?: readonly DeliverableItem[];
+  latestAudit?: TextResultAuditSummary | null;
+  deliverableReviews?: readonly DeliverableReviewRecord[];
 }
 export interface ResultSummary {
   model: string;
   status: 'running' | 'ready' | 'failed';
   text: string;
   createdAt: string;
+  structured?: StructuredResultDigest | null;
 }
 export interface ResultRequest {
-  action: 'list' | 'read' | 'mark' | 'summarize' | 'follow' | 'thumbnail' | 'attachment';
+  action: 'list' | 'read' | 'mark' | 'summarize' | 'follow' | 'thumbnail' | 'attachment' | 'local' | 'dossier' | 'read_doc' | 'audit' | 'decide';
   index?: number;
+  docIndex?: number;
   fingerprint?: string;
   id?: string;
   projectId?: string;
   unread?: boolean;
+  pendingDecision?: boolean;
+  onlyTickets?: boolean;
   offset?: number;
   model?: string;
+  auditModel?: string;
+  visualOnly?: boolean;
+  decision?: 'approve' | 'reject';
+  note?: string;
   message?: string;
+  op?: LocalMediaAction;
 }
 export interface ResultResponse {
   data?: string;
@@ -769,6 +899,8 @@ export interface ResultResponse {
   body?: string;
   summaries?: ResultSummary[];
   notice?: string;
+  dossier?: DeliveryDossierPayload;
+  docPreview?: DocPreviewPayload;
 }
 export interface DeckLiveState {
   readonly textInbox?: { unread: number; latest: TextResult[]; illustrated?: TextResult[] };
@@ -792,6 +924,8 @@ export interface DeckLiveState {
   readonly superAgentBrief: SuperAgentBrief;
   readonly memoryStats?: MemoryStats;
   readonly settings?: DeckUserSettings;
+  readonly teamMemoryStatus?: TeamMemoryDiagnosticStatus;
+  readonly teamMemoryEffective?: TeamMemoryUserConfig;
   readonly availableModels?: readonly ModelOption[];
   readonly bridgeStatus?: DeckBridgeStatus;
   readonly attentionQueue: readonly AttentionRecord[];
@@ -868,4 +1002,5 @@ export interface TicketDetailPayload {
   readonly turnDigest?: TurnDigest | null;
   readonly memories?: readonly ProjectMemoryRecord[];
   readonly catalogSessions?: readonly SessionCatalogRecord[];
+  readonly teamMemory?: TeamMemoryProjectPanelState;
 }

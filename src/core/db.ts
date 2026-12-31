@@ -23,6 +23,10 @@ import type {
   BridgeDirection,
   BridgeTriggerType,
   DeepAuditStatus,
+  DeliverableKind,
+  DeliverableReviewIssue,
+  DeliverableReviewRecord,
+  DeliverableReviewStatus,
   LiveActionSnapshot,
   MemoryKind,
   MemorySourceType,
@@ -37,6 +41,7 @@ import type {
   TicketRecord,
   TicketStage,
   TranscriptCursorRecord,
+  VisualSceneType,
   WatcherLease,
 } from './types.js';
 
@@ -108,6 +113,7 @@ CREATE TABLE IF NOT EXISTS text_results (
   conversation_id TEXT NOT NULL, ticket_id TEXT, step INTEGER NOT NULL,
   title TEXT NOT NULL, excerpt TEXT NOT NULL, body TEXT NOT NULL,
   finished_at TEXT NOT NULL, read_at TEXT, needs_action INTEGER NOT NULL,
+  decision TEXT, decision_note TEXT, decided_at TEXT,
   UNIQUE(conversation_id, step)
 );
 CREATE INDEX IF NOT EXISTS idx_text_unread ON text_results(read_at, finished_at DESC);
@@ -116,11 +122,30 @@ CREATE INDEX IF NOT EXISTS idx_text_unread_project ON text_results(read_at, proj
 CREATE TABLE IF NOT EXISTS result_summaries (
   result_id TEXT NOT NULL REFERENCES text_results(id) ON DELETE CASCADE,
   model TEXT NOT NULL, status TEXT NOT NULL, conversation_id TEXT,
-  body TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '', structured_json TEXT, created_at TEXT NOT NULL,
   PRIMARY KEY(result_id, model)
 );
 CREATE INDEX IF NOT EXISTS idx_result_summaries_conv ON result_summaries(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_result_summaries_status ON result_summaries(status);
+CREATE TABLE IF NOT EXISTS deliverable_reviews (
+  id TEXT PRIMARY KEY,
+  result_id TEXT,
+  ticket_id TEXT,
+  conversation_id TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  target_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  scene_type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  issues_json TEXT NOT NULL DEFAULT '[]',
+  model TEXT,
+  auditor_conversation_id TEXT,
+  audited_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliv_rev_result ON deliverable_reviews(result_id, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliv_rev_conv ON deliverable_reviews(conversation_id, audited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliv_rev_ticket ON deliverable_reviews(ticket_id, audited_at DESC);
 CREATE TABLE IF NOT EXISTS media_reviews (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -638,6 +663,7 @@ export interface LedgerStore {
   deleteTicket(ticketId: string): boolean;
   createAssignment(input: CreateAssignmentInput): AssignmentRecord;
   upsertAssignmentForConversation(input: CreateAssignmentInput): AssignmentRecord;
+  getAssignmentById(assignmentId: string): AssignmentRecord | null;
   getAssignmentByConversation(conversationId: string): AssignmentRecord | null;
   listAssignmentsByTicket(ticketId: string): AssignmentRecord[];
   updateAssignmentStatus(
@@ -670,6 +696,7 @@ export interface LedgerStore {
       readonly riskReasons?: readonly string[];
     },
   ): AuditRecord | null;
+  completeAuditRun(auditId: string, auditorConversationId?: string | null): number;
   completeRunningAuditsForConversation(
     conversationId: string,
     auditorConversationId?: string | null,
@@ -679,6 +706,15 @@ export interface LedgerStore {
   countAutoDeepAuditDispatchesSince(sinceIso: string): number;
   listAuditsByTicket(ticketId: string, limit?: number): AuditRecord[];
   listAuditsByConversation(conversationId: string, limit?: number): AuditRecord[];
+  upsertDeliverableReviews(
+    reviews: readonly Omit<DeliverableReviewRecord, 'id' | 'auditedAt'>[],
+    auditedAt?: string,
+  ): readonly DeliverableReviewRecord[];
+  listDeliverableReviewsByConversation(conversationId: string, limit?: number): readonly DeliverableReviewRecord[];
+  listDeliverableReviewsByResult(resultId: string): readonly DeliverableReviewRecord[];
+  listLatestDeliverableReviewsByConversations(
+    conversationIds: readonly string[],
+  ): ReadonlyMap<string, readonly DeliverableReviewRecord[]>;
   insertActivityEvent(
     conversationId: string,
     projectId: string | null,
@@ -747,7 +783,7 @@ export interface LedgerStore {
   hasWaitingTicketDispatches(): boolean;
 }
 
-const CURRENT_SCHEMA_VERSION = '8';
+const CURRENT_SCHEMA_VERSION = '10';
 
 // 幂等补齐已有数据库缺失列，保障旧版 superagent.db 平滑升级
 function ensureColumn(db: DatabaseSync, table: string, column: string, sqlDef: string): void {
@@ -811,6 +847,10 @@ export function openLedgerDb(
       ensureColumn(db, 'audits', 'risk_score', 'INTEGER NOT NULL DEFAULT 0');
       ensureColumn(db, 'audits', 'risk_reasons_json', "TEXT NOT NULL DEFAULT '[]'");
       ensureColumn(db, 'audits', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'result_summaries', 'structured_json', 'TEXT');
+      ensureColumn(db, 'text_results', 'decision', 'TEXT');
+      ensureColumn(db, 'text_results', 'decision_note', 'TEXT');
+      ensureColumn(db, 'text_results', 'decided_at', 'TEXT');
       // 升级前已有的受管工单没有模式记录，按写入保守接管，绝不重发旧工单（仅 v7 以下历史库执行）。
       if (prevVersion < 7) {
         db.exec(`INSERT OR IGNORE INTO ticket_dispatches(ticket_id, access_mode, dispatch_state)
@@ -853,6 +893,13 @@ export function openLedgerDb(
       .prepare(ticketSelect + ' WHERE t.id = ?')
       .get(ticketId) as Record<string, unknown> | undefined;
     return row ? mapTicketRow(row) : null;
+  };
+
+  const getAssignmentById = (assignmentId: string): AssignmentRecord | null => {
+    const row = db
+      .prepare('SELECT * FROM assignments WHERE id = ?')
+      .get(assignmentId) as Record<string, unknown> | undefined;
+    return row ? mapAssignmentRow(row) : null;
   };
 
   const getAssignmentByConversation = (conversationId: string): AssignmentRecord | null => {
@@ -1019,6 +1066,7 @@ export function openLedgerDb(
         db.prepare('DELETE FROM attentions WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM reports WHERE ticket_id = ?').run(ticketId);
         db.prepare('DELETE FROM assignments WHERE ticket_id = ?').run(ticketId);
+        db.prepare('DELETE FROM schema_meta WHERE key = ?').run('rebound_ticket_convs:' + ticketId);
         const res = db.prepare('DELETE FROM tickets WHERE id = ?').run(ticketId);
         db.exec('COMMIT');
         return Number(res.changes ?? 0) > 0;
@@ -1070,6 +1118,27 @@ export function openLedgerDb(
         if (existing.ticketId !== input.ticketId) {
           db.prepare('UPDATE tickets SET active_assignment_id=NULL WHERE id=? AND active_assignment_id=?').run(existing.ticketId, existing.id);
           db.prepare('UPDATE assignments SET started_at=? WHERE id=?').run(now, existing.id);
+          // 持久化旧工单改绑历史（不改 Schema 版本），避免后续仅传旧 ticketId 时误判为从未绑定的历史工单。
+          const reboundKey = 'rebound_ticket_convs:' + existing.ticketId;
+          const prevRow = db.prepare('SELECT value FROM schema_meta WHERE key = ?').get(reboundKey) as
+            | { value?: string }
+            | undefined;
+          let reboundList: string[] = [];
+          if (prevRow?.value) {
+            try {
+              const parsed = JSON.parse(prevRow.value);
+              if (Array.isArray(parsed)) reboundList = parsed.filter((x): x is string => typeof x === 'string');
+            } catch {
+              reboundList = [];
+            }
+          }
+          if (!reboundList.includes(input.conversationId)) {
+            reboundList.push(input.conversationId);
+          }
+          db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(
+            reboundKey,
+            JSON.stringify(reboundList),
+          );
         }
         if (input.startStepIndex !== undefined) {
           db.prepare(
@@ -1101,6 +1170,8 @@ export function openLedgerDb(
         return getAssignmentByConversation(input.conversationId)!;
       });
     },
+
+    getAssignmentById,
 
     getAssignmentByConversation,
 
@@ -1319,19 +1390,42 @@ export function openLedgerDb(
       return this.getAudit(auditId);
     },
 
-    completeRunningAuditsForConversation(
-      conversationId: string,
-      auditorConversationId?: string | null,
-    ): number {
+    completeAuditRun(auditId: string, auditorConversationId?: string | null): number {
       const res = db
         .prepare(
           `UPDATE audits
            SET deep_status = 'completed',
                auditor_conversation_id = COALESCE(auditor_conversation_id, ?)
-           WHERE conversation_id = ?
+           WHERE id = ?
              AND deep_status IN ('queued', 'running')`,
         )
-        .run(auditorConversationId ?? null, conversationId);
+        .run(auditorConversationId ?? null, auditId);
+      return Number(res.changes ?? 0);
+    },
+
+    completeRunningAuditsForConversation(
+      conversationId: string,
+      auditorConversationId?: string | null,
+    ): number {
+      const res = auditorConversationId
+        ? db
+            .prepare(
+              `UPDATE audits
+               SET deep_status = 'completed',
+                   auditor_conversation_id = COALESCE(auditor_conversation_id, ?)
+               WHERE conversation_id = ?
+                 AND auditor_conversation_id = ?
+                 AND deep_status IN ('queued', 'running')`,
+            )
+            .run(auditorConversationId, conversationId, auditorConversationId)
+        : db
+            .prepare(
+              `UPDATE audits
+               SET deep_status = 'completed'
+               WHERE conversation_id = ?
+                 AND deep_status IN ('queued', 'running')`,
+            )
+            .run(conversationId);
       return Number(res.changes ?? 0);
     },
 
@@ -1377,6 +1471,148 @@ export function openLedgerDb(
         if (parsed.autoDeepDispatch === true) count += 1;
       }
       return count;
+    },
+
+    upsertDeliverableReviews(
+      reviews: readonly Omit<DeliverableReviewRecord, 'id' | 'auditedAt'>[],
+      auditedAt?: string,
+    ): readonly DeliverableReviewRecord[] {
+      if (reviews.length === 0) return [];
+      const ts = auditedAt ?? new Date().toISOString();
+      const inserted: DeliverableReviewRecord[] = [];
+      const stmt = db.prepare(
+        `INSERT INTO deliverable_reviews
+         (id, result_id, ticket_id, conversation_id, target_key, target_name, kind, scene_type, status, summary, issues_json, model, auditor_conversation_id, audited_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const delByConvKey = db.prepare(
+        `DELETE FROM deliverable_reviews WHERE conversation_id = ? AND target_key = ? AND COALESCE(result_id, '') = COALESCE(?, '')`,
+      );
+      writeAtomic(() => {
+        for (const r of reviews) {
+          const id = createId('drv');
+          const issues = r.issues ?? [];
+          delByConvKey.run(r.conversationId, r.targetKey, r.resultId ?? null);
+          stmt.run(
+            id,
+            r.resultId ?? null,
+            r.ticketId ?? null,
+            r.conversationId,
+            r.targetKey,
+            r.targetName,
+            r.kind,
+            r.sceneType,
+            r.status,
+            r.summary,
+            JSON.stringify(issues),
+            r.model ?? null,
+            r.auditorConversationId ?? null,
+            ts,
+          );
+          inserted.push({
+            id,
+            resultId: r.resultId ?? null,
+            ticketId: r.ticketId ?? null,
+            conversationId: r.conversationId,
+            targetKey: r.targetKey,
+            targetName: r.targetName,
+            kind: r.kind,
+            sceneType: r.sceneType,
+            status: r.status,
+            summary: r.summary,
+            issues,
+            model: r.model ?? null,
+            auditorConversationId: r.auditorConversationId ?? null,
+            auditedAt: ts,
+          });
+        }
+      });
+      return inserted;
+    },
+
+    listDeliverableReviewsByConversation(conversationId: string, limit = 50): readonly DeliverableReviewRecord[] {
+      const rows = db
+        .prepare(
+          `SELECT * FROM deliverable_reviews WHERE conversation_id = ? ORDER BY audited_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(conversationId, Math.max(1, Math.min(limit, 200))) as Record<string, unknown>[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        resultId: row.result_id ? String(row.result_id) : null,
+        ticketId: row.ticket_id ? String(row.ticket_id) : null,
+        conversationId: String(row.conversation_id),
+        targetKey: String(row.target_key),
+        targetName: String(row.target_name),
+        kind: String(row.kind) as DeliverableKind,
+        sceneType: String(row.scene_type) as VisualSceneType,
+        status: String(row.status) as DeliverableReviewStatus,
+        summary: String(row.summary),
+        issues: safeParseJson<DeliverableReviewIssue[]>(String(row.issues_json ?? '[]'), []),
+        model: row.model ? String(row.model) : null,
+        auditorConversationId: row.auditor_conversation_id ? String(row.auditor_conversation_id) : null,
+        auditedAt: String(row.audited_at),
+      }));
+    },
+
+    listDeliverableReviewsByResult(resultId: string): readonly DeliverableReviewRecord[] {
+      const rows = db
+        .prepare(
+          `SELECT * FROM deliverable_reviews WHERE result_id = ? ORDER BY audited_at DESC, rowid DESC`,
+        )
+        .all(resultId) as Record<string, unknown>[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        resultId: row.result_id ? String(row.result_id) : null,
+        ticketId: row.ticket_id ? String(row.ticket_id) : null,
+        conversationId: String(row.conversation_id),
+        targetKey: String(row.target_key),
+        targetName: String(row.target_name),
+        kind: String(row.kind) as DeliverableKind,
+        sceneType: String(row.scene_type) as VisualSceneType,
+        status: String(row.status) as DeliverableReviewStatus,
+        summary: String(row.summary),
+        issues: safeParseJson<DeliverableReviewIssue[]>(String(row.issues_json ?? '[]'), []),
+        model: row.model ? String(row.model) : null,
+        auditorConversationId: row.auditor_conversation_id ? String(row.auditor_conversation_id) : null,
+        auditedAt: String(row.audited_at),
+      }));
+    },
+
+    listLatestDeliverableReviewsByConversations(
+      conversationIds: readonly string[],
+    ): ReadonlyMap<string, readonly DeliverableReviewRecord[]> {
+      const map = new Map<string, DeliverableReviewRecord[]>();
+      const unique = [...new Set(conversationIds.filter(Boolean))];
+      if (unique.length === 0) return map;
+      const placeholders = unique.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT * FROM deliverable_reviews WHERE conversation_id IN (${placeholders}) ORDER BY audited_at DESC, rowid DESC`,
+        )
+        .all(...unique) as Record<string, unknown>[];
+      for (const row of rows) {
+        const cid = String(row.conversation_id);
+        const rec: DeliverableReviewRecord = {
+          id: String(row.id),
+          resultId: row.result_id ? String(row.result_id) : null,
+          ticketId: row.ticket_id ? String(row.ticket_id) : null,
+          conversationId: cid,
+          targetKey: String(row.target_key),
+          targetName: String(row.target_name),
+          kind: String(row.kind) as DeliverableKind,
+          sceneType: String(row.scene_type) as VisualSceneType,
+          status: String(row.status) as DeliverableReviewStatus,
+          summary: String(row.summary),
+          issues: safeParseJson<DeliverableReviewIssue[]>(String(row.issues_json ?? '[]'), []),
+          model: row.model ? String(row.model) : null,
+          auditorConversationId: row.auditor_conversation_id ? String(row.auditor_conversation_id) : null,
+          auditedAt: String(row.audited_at),
+        };
+        const arr = map.get(cid);
+        if (arr) arr.push(rec);
+        else map.set(cid, [rec]);
+      }
+      return map;
     },
 
     listAuditsByTicket(ticketId: string, limit = 20): AuditRecord[] {

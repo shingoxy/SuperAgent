@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   activeParentIds,
+  createSummariesReader,
   getConversationSummary,
   listConversationSummaries,
   sanitizeFtsQuery,
@@ -15,6 +16,35 @@ import { getIoMetricsSnapshot, resetIoMetrics } from '../../src/core/io-metrics.
 import { resolvePaths } from '../../src/core/paths.js';
 
 const tempDirs: string[] = [];
+
+it('跨轮复用只读连接，能看到 WAL 提交，连接失效或切换文件后重开', () => {
+  const file = createMockSummariesDb();
+  const writer = new DatabaseSync(file);
+  const reader = createSummariesReader();
+  try {
+    writer.exec('PRAGMA journal_mode=WAL');
+    const first = reader.run(file, db => db!);
+    expect(() => first.exec('DELETE FROM conversation_summaries')).toThrow(/readonly/i);
+    writer.exec("UPDATE conversation_summaries SET title='fresh'");
+    reader.run(file, db => {
+      expect(db).toBe(first);
+      expect(db!.prepare('SELECT title FROM conversation_summaries LIMIT 1').get()).toEqual({title:'fresh'});
+    });
+    first.close();
+    const second = reader.run(file, db => db!);
+    expect(second !== first && second.isOpen).toBe(true);
+    expect(reader.run(file + '.missing', db => db)).toBeNull();
+    expect(second.isOpen).toBe(false);
+    const third = reader.run(file, db => db!);
+    const other = reader.run(createMockSummariesDb(), db => db!);
+    expect(third.isOpen).toBe(false);
+    reader.close();
+    expect(other.isOpen).toBe(false);
+  } finally {
+    reader.close();
+    writer.close();
+  }
+});
 
 function createMockSummariesDb(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-read-test-'));

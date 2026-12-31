@@ -46,6 +46,7 @@ const MAX_DELIVERY_ATTEMPTS = 12;
 const CATALOG_SYNC_INTERVAL_MS = 60_000;
 
 export interface WatcherRuntimeContext {
+  readonly readSummaries?: typeof withSummariesDb;
   readonly store: LedgerStore;
   readonly paths: ResolvedPaths;
   readonly instanceId: string;
@@ -1206,6 +1207,7 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
   });
 
   const sharedLive = ctx.getSharedLiveState?.(nowMs, settings, lsEndpoint) ?? null;
+  const readSummaries = ctx.readSummaries ?? withSummariesDb;
   let live: DeckLiveState;
 
   if (sharedLive) {
@@ -1216,7 +1218,8 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
       nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
     ) {
       try {
-        syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs);
+        readSummaries(ctx.paths.summariesDbPath, db =>
+          syncRecentSessionCatalog(ctx.store, ctx.paths, nowMs, db));
         ctx.onCatalogSynced?.(nowMs);
       } catch {
         // 增量索引失败不影响事件桥主流程
@@ -1227,7 +1230,7 @@ export async function runWatcherTick(ctx: WatcherRuntimeContext): Promise<Watche
     });
     if (maybeUpdated) live = maybeUpdated;
   } else {
-    live = withSummariesDb(ctx.paths.summariesDbPath, (summariesDb) => {
+    live = readSummaries(ctx.paths.summariesDbPath, (summariesDb) => {
       if (
         settings.memoryConsent === 'granted' &&
         nowMs - (ctx.lastCatalogSyncMs ?? 0) >= CATALOG_SYNC_INTERVAL_MS
@@ -1329,6 +1332,7 @@ export function createWatcherLoop(opts: {
   readonly getActiveAuditProjectIds?: () => ReadonlySet<string>;
   readonly onLiveState?: WatcherRuntimeContext['onLiveState'];
   readonly getSharedLiveState?: WatcherRuntimeContext['getSharedLiveState'];
+  readonly readSummaries?: typeof withSummariesDb;
   readonly onWriteQueuePending?: WatcherRuntimeContext['onWriteQueuePending'];
   readonly onDeliveriesChanged?: WatcherRuntimeContext['onDeliveriesChanged'];
   readonly pollIntervalMs?: number;
@@ -1371,6 +1375,7 @@ export function createWatcherLoop(opts: {
         activeAuditProjectIds: opts.getActiveAuditProjectIds?.() ?? opts.activeAuditProjectIds,
         onLiveState: opts.onLiveState,
         getSharedLiveState: opts.getSharedLiveState,
+        readSummaries: opts.readSummaries,
         onWriteQueuePending: opts.onWriteQueuePending,
         onDeliveriesChanged: opts.onDeliveriesChanged,
         lastCatalogSyncMs,

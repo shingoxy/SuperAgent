@@ -1473,6 +1473,65 @@ export function readConversationThreadMessages(
   };
 }
 
+// 流式分块按消息 ID（a-<stepIndex> 或 u-<stepIndex>）读取原文切片，避免整文件 readFileSync 与 64k 二次静默截断。
+export function readFullThreadMessage(
+  filePath: string,
+  messageId: string,
+  opts: number | { readonly offset?: number; readonly maxChars?: number } = 64_000,
+): {
+  readonly id: string;
+  readonly text: string;
+  readonly offset: number;
+  readonly nextOffset: number;
+  readonly truncated: boolean;
+  readonly totalChars: number;
+} | null {
+  const match = /^([au])-(\d+)$/.exec(messageId.trim());
+  if (!match || !fs.existsSync(filePath)) return null;
+  const maxChars = Math.max(1024, Math.min(256_000, typeof opts === 'number' ? opts : (opts.maxChars ?? 64_000)));
+  const offset = typeof opts === 'number' ? 0 : Math.max(0, Math.floor(opts.offset ?? 0));
+  const expectedType = match[1] === 'u' ? 'USER_INPUT' : 'PLANNER_RESPONSE';
+  const targetStep = Number(match[2]);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    let carry: Buffer = Buffer.alloc(0);
+    while (true) {
+      const readBytes = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (readBytes <= 0) break;
+      const combined = carry.length > 0 ? Buffer.concat([carry, chunkBuf.subarray(0, readBytes)]) : chunkBuf.subarray(0, readBytes);
+      let start = 0;
+      while (true) {
+        const nl = combined.indexOf(10, start);
+        if (nl < 0) {
+          carry = Buffer.from(combined.subarray(start));
+          break;
+        }
+        const line = combined.toString('utf8', start, nl);
+        start = nl + 1;
+        const step = parseTranscriptLine(line);
+        if (!step || step.stepIndex !== targetStep || step.type !== expectedType) continue;
+        const raw = step.type === 'USER_INPUT' ? stripThreadPromptWrappers(step.content ?? '') : (step.content ?? '');
+        const text = raw.trim();
+        const safeOffset = Math.min(offset, text.length);
+        const slice = text.slice(safeOffset, safeOffset + maxChars);
+        const nextOffset = safeOffset + slice.length;
+        return {
+          id: messageId,
+          text: slice,
+          offset: safeOffset,
+          nextOffset,
+          truncated: nextOffset < text.length,
+          totalChars: text.length,
+        };
+      }
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // 为切换「新篇章」抽取上一 SuperAgent 对话末尾 1-2 轮精简交接摘要
 export function extractChapterHandoffSummary(filePath: string): string {
   const parsed = readConversationThreadMessages(filePath, { maxMessages: 8 });

@@ -1,10 +1,19 @@
-# SuperAgent Deck 1.0.3 (`superagent-deck`)
+# SuperAgent Deck 1.1.0 (`superagent-deck`)
 
 一个运行在 **Antigravity** 内部的多项目统一指挥官与嵌入式流光实时态势工作台（**MCP Server + MCP App UI + 定制 Agent + 轻量 Hook**）。
 
 本项目借鉴 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) 的设计哲学——**注意力最小化、Router/Worker 职责解耦、独立工单状态机、结构化上报与人工决策门**，专为单人同时统筹 **20+ 本地项目** 与并行高频会话而构建，集成了跨项目派单、独立证据二审、防忙丢 Outbox 事件桥与跨项目长期记忆。
 
 ---
+
+## 1.1.0 更新
+
+- **统一交付验收台（`DeliveryCenter`）**：收敛文字、图片、视频、文档与代码交付物至统一验收入口，拆分阅读状态、交付决定、工单状态与审核状态；支持长正文按需分段加载及图片/视频右键菜单（复制图片/文件/路径、系统打开、定位目录）。
+- **结构化轻量整理与计费保护**：默认开启自动轻量整理，支持在「模型与长期记忆」中切换并持久化整理模型与手动重整理；内置单调水位线防历史倒扫、小时配额保护及重整理失败时保留上一可用版本；明确「归属具体项目的会话均视为工单，仅无项目（`outside-of-project`）归为自由对话」。
+- **独立视觉先审与单件交付物审核**：受管工单含图片/视频时支持按设置触发视觉先审（图片压缩与 FFmpeg 关键帧宫格抽帧，仅覆盖静态关键帧静态核验，无法替代连续运动质量检查）；预处理失败或无有效审核批次时强制保持 `visual_unavailable`，严禁无看图伪造 `pass`。普通项目会话默认仅轻量整理与规则对拍（`autoAuditProjectDirectTickets` 默认 `false`，可在设置中按需开启）。
+- **严格验收门禁与隐私隔离**：交付验收台、`ui_ticket_control` 与 `attention_resolve` 统一核验有效活动 Assignment、同会话最新轮次、宿主显式 `CASCADE_RUN_STATUS_IDLE`、已改绑旧工单隔离、正式媒体待审拦截、退回理由必填与发送前后并发漂移保护；自动视觉先审与文档预览严格限定在项目目录及用户显式配置的 `authorizedMediaDirs`，经由受控只读快照与文件指纹核验执行。
+- **SQLite 账本升级至 Schema `v10`**：新增 `deliverable_reviews` 表、`text_results` 验收决策字段及 `result_summaries.structured_json`，支持从 `v8/v9` 幂等平滑升级并保留原有数据（建议升级前按需备份 `superagent.db`）。
+- **可选外部团队记忆桥接（ZeroMemory Team Memory，默认关闭）**：支持通过本地回环 HTTP / MCP 只读召回团队记忆，启用 `/health` 实例校验、`projectMap` 显式项目映射、`<untrusted_team_memory_data>` 注入围栏、独立审核员（`auditor`）隔离与设置面板受控生效态锁定；默认关闭，不影响离线单机使用。
 
 ## 1.0.3 更新
 
@@ -37,11 +46,13 @@
 - 重启后后台巡检继续处理队列。目标会话忙或宿主离线时延后派发。目标改绑、附件变化或派发中断且送达结果不明时，工单转为受阻，请核对原会话后处理，不会自动重复发送。
 - 保护范围是同一 Deck 账本内按项目 ID 派发的 Worker 工单。直接聊天、手工启动的任务及不同项目指向同一目录的情况不在保护范围内。未使用 Git Worktree。
 
-## 文字成果中心
+## 统一交付验收台（1.1.0）
 
-项目普通会话和已派单会话完成后，左侧主控与右侧项目卡会显示最新未读摘录。打开「成果中心」可按项目回看每轮完整答复、追问原会话、复制全文或保存选中的结论。标记已阅不改变工单验收状态。
+项目普通会话和已派单会话完成后，左侧主控与右侧项目卡会显示最新未读摘录。打开「交付验收台」（原「成果中心」）可统一查看文字结论、图片/视频/文档交付物、视觉审验状态与客观证据，并直接执行验收通过、退回修改（必填理由）、追问原会话、复制全文或保存记忆。标记已阅不改变工单验收状态。
 
-本地摘录不调用模型。二次总结默认关闭，可在「模型与记忆」中单独选择总结模型，或在「模型对比」中手动比较不同模型与原文。详见[文字成果中心与费用说明](./docs/TEXT_RESULTS.md)。
+![SuperAgent Deck 1.1.0 统一交付验收台，展示结构化轻量整理、交付物视觉审验与拍板决策栏](./docs/assets/delivery-center.png)
+
+本地摘录不调用模型。自动轻量整理默认开启（带单调水位线与小时配额保护，可在「模型与长期记忆」中随时关闭、切换模型或手动重整理），并支持在「模型对比」中手动比较不同模型与原文。详见[文字成果中心与费用说明](./docs/TEXT_RESULTS.md)。
 
 报告中明确引用的本机图片和视频可以直接在成果中心只读预览，包括浏览器沙箱、临时目录及其他本地盘符。无需为每个项目配置预览目录。预览不授予源文件修改权限，正式成果登记和审核仍限于项目授权目录。
 
@@ -53,13 +64,13 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 - **控制预览**。主控对话只显示文字。项目卡和审核列表展示静态缩略图，视频不自动播放。点击「隐藏缩略图」可同时隐藏两处缩略图。使用「在 Deck 中预览」加载原件，或选择「用系统打开」。
 - **逐版反馈**。可以并排比较两个版本，在视频上标记时间点，把修改意见发回原 Worker。「通过此版本」只批准当前选中的成果。
 
-![成果审核窗口，左侧列出三个片头版本和一张参考图，右侧是当前版本的预览与审核操作](./docs/assets/media-review.png)
+![独立成果审核窗口，左侧列出三版合成片头待审图，右侧展示全幅预览、预审建议与通过/退回操作栏](./docs/assets/media-review.png)
 
 普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
 
 ## 界面预览（三套主题 · 脱敏示例）
 
-> 截图使用当前构建的 `dist/deck.html`、模拟会话与合成素材。三套主题展示同一个旅行短片项目，左侧是派活对话，右侧是待审的三个片头版本和一张构图参考图。
+> 截图使用 `1.1.0` 构建的 `dist/deck.html`、100% 虚构模拟会话与合成素材（旅拍短片、开源图表组件库、极地航拍剪辑），零真实路径或私人图片。
 
 ### Space · 深空夜间（暗色宿主默认）
 
@@ -113,7 +124,7 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 | :--- | :--- |
 | **交互与表现层** | `agents/superagent.md`（`mainAgent`）、`agents/auditor.md`（只读 `subagent`）、`skills/superagent/SKILL.md`（`/superagent`）与单文件 MCP App UI `ui://superagent-deck/deck.html` |
 | **MCP 工具面** | 总计 **22 个注册工具 + 1 个 UI 资源**：<br>· **11 个模型可见工具**（`visibility: ["model", "app"]`）：`open_deck`、`deck_overview`、`project_inspect`、`ticket_dispatch`、`ticket_audit_evidence`、`attention_resolve`、`worker_report`、`worker_ask_attention`、`memory_recall`、`memory_save`、`memory_sync`<br>· **11 个仅前端可用工具**（`visibility: ["app"]`）：`ui_get_live_state`、`ui_get_ticket_detail`、`ui_ticket_control`、`ui_send_message`、`ui_memory_control`、`ui_settings_control`、`ui_bridge_control`、`ui_get_conversation_thread`、`ui_route_preview`、`ui_media_review`、`ui_text_results` |
-| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v8`**，零 C++ 原生依赖）：<br>**14 张基础表**（`schema_meta`、`tickets`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`、`text_results`、`result_summaries`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
+| **持久化账本** | Node.js 原生内置 `node:sqlite`（WAL 模式，Schema **`v10`**，零 C++ 原生依赖）：<br>**16 张基础表**（`schema_meta`、`tickets`、`ticket_dispatches`、`assignments`、`reports`、`attentions`、`audits`、`activity_events`、`transcript_cursors`、`project_memories`、`session_catalog`、`bridge_deliveries`、`media_reviews`、`text_results`、`result_summaries`、`deliverable_reviews`）+ **1 张 FTS5 虚表**（`project_memories_fts`） |
 | **生命周期 Hook** | `dist/hook-lifecycle.mjs`（仅挂载 `SessionStart` 与 `Stop`，异步写状态并 fail-open 退出） |
 
 ### 三目录严格分离约定

@@ -9,6 +9,11 @@ import {
   type ResolvedLsEndpoint,
 } from '../core/ls-discovery.js';
 import { buildMemoryContextBlock } from '../core/memory-context.js';
+import type { TeamMemoryService } from '../core/team-memory.js';
+import {
+  TEAM_MEMORY_TRUST,
+  type TeamMemoryReferences,
+} from '../core/team-memory-types.js';
 import { getTranscriptPath } from '../core/paths.js';
 import { createOutsideProject, loadProjects } from '../core/projects.js';
 import { isOpenStage } from '../core/state-machine.js';
@@ -460,6 +465,7 @@ export async function dispatchTicket(
     readonly fetchImpl?: typeof fetch;
     readonly defaultModels?: RoleModelSettings;
     readonly attachmentsDir?: string;
+    readonly teamMemory?: TeamMemoryService | null;
   } = {},
 ): Promise<TicketDispatchResult> {
   const env = opts.env ?? process.env;
@@ -782,15 +788,33 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
       ticket.id,
     ]),
   ];
-  const memoryBlock = buildMemoryContextBlock(store, {
-    query: `${title}\n${prompt}`,
-    projectId: project.id,
-    budgetChars: 1200,
-  });
-  const promptWithMemory = memoryBlock ? `${prompt}\n\n${memoryBlock}` : prompt;
-  const fullPrompt = isSuperAgentRole
-    ? buildSuperAgentDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin)
-    : buildWorkerDispatchPrompt(title, promptWithMemory, ticket.id, heartbeatIntervalMin, ticket.accessMode);
+  const teamOutcome =
+    opts.teamMemory && opts.teamMemory.config.enabled
+      ? await opts.teamMemory.reader.recallForDeckProject(project.id, projects, {
+          query: title.trim(),
+          prompt: prompt.trim(),
+          budget: 600,
+          limit: 8,
+        })
+      : null;
+  const teamReferences: TeamMemoryReferences | null =
+    teamOutcome?.ok && teamOutcome.items.length > 0
+      ? { trust: TEAM_MEMORY_TRUST, items: teamOutcome.items }
+      : null;
+  const buildTeamPanelPrompt = (refs: TeamMemoryReferences | null, targetProjectId = project.id): string => {
+    const memBlock = buildMemoryContextBlock(store, {
+      query: `${title}\n${prompt}`,
+      projectId: targetProjectId,
+      budgetChars: refs ? 1800 : 1200,
+      teamReferences: refs,
+    });
+    const combined = memBlock ? `${prompt}\n\n${memBlock}` : prompt;
+    return isSuperAgentRole
+      ? buildSuperAgentDispatchPrompt(title, combined, ticket.id, heartbeatIntervalMin)
+      : buildWorkerDispatchPrompt(title, combined, ticket.id, heartbeatIntervalMin, ticket.accessMode);
+  };
+  let activeTeamRefs: TeamMemoryReferences | null = teamReferences;
+  let fullPrompt = buildTeamPanelPrompt(activeTeamRefs);
 
   // 分支 B：指定目标已有会话 ID（直接注入指令到该对话并激活工单）
   if (targetConvId) {
@@ -809,6 +833,29 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
     }
     const startStepIndex =
       tailBeforeReuse.lastStepIndex >= 0 ? tailBeforeReuse.lastStepIndex + 1 : 0;
+
+    // 真实投递前实时复核引用的空间/ID/version/有效期/授权，避免切项目或撤销漏入
+    if (activeTeamRefs && opts.teamMemory?.config.enabled) {
+      const check = await opts.teamMemory.reader.verifyReferences(
+        reconciled.project.id,
+        projects,
+        activeTeamRefs.items.map((x) => ({
+          memorySpaceId: x.memorySpaceId,
+          projectId: x.projectId,
+          memoryId: x.memoryId,
+          version: x.version,
+        })),
+      );
+      if (!check.ok || reconciled.project.id !== project.id) {
+        activeTeamRefs =
+          check.validItems.length > 0
+            ? { trust: TEAM_MEMORY_TRUST, items: check.validItems }
+            : null;
+        fullPrompt = buildTeamPanelPrompt(activeTeamRefs, reconciled.project.id);
+      }
+    } else if (reconciled.project.id !== project.id) {
+      fullPrompt = buildTeamPanelPrompt(null, reconciled.project.id);
+    }
 
     const previousTicket = store.getAssignmentByConversation(targetConvId)?.ticketId;
     const { ls, outcome } = await runWithLsEndpoint(paths, env, fetchFn, (endpoint) =>
@@ -873,6 +920,26 @@ async function sendTicket(store: LedgerStore, paths: ResolvedPaths, ticket: Tick
     tags,
     model: selectedModel,
   };
+  // 真正调用 CreateConversation 前再次复核团队引用空间/版本/有效期/授权，防止召回与派发间撤销漏入
+  if (activeTeamRefs && opts.teamMemory?.config.enabled) {
+    const check = await opts.teamMemory.reader.verifyReferences(
+      project.id,
+      projects,
+      activeTeamRefs.items.map((x) => ({
+        memorySpaceId: x.memorySpaceId,
+        projectId: x.projectId,
+        memoryId: x.memoryId,
+        version: x.version,
+      })),
+    );
+    if (!check.ok) {
+      activeTeamRefs =
+        check.validItems.length > 0
+          ? { trust: TEAM_MEMORY_TRUST, items: check.validItems }
+          : null;
+      fullPrompt = buildTeamPanelPrompt(activeTeamRefs);
+    }
+  }
   const requestBody: Record<string, unknown> = {
     ...createBodyBase,
     prompt: [{ text: appendAttachmentRefs(fullPrompt, persisted) }],
@@ -1037,11 +1104,15 @@ export interface BuildAuditorReviewPromptInput {
   readonly projectId: string;
   readonly conversationId: string;
   readonly ticketId?: string | null;
+  readonly auditRunId?: string;
+  readonly resultId?: string | null;
   readonly chosenModel?: string;
   readonly firstPassAuditNotes?: string;
   readonly firstPassVerdict?: string;
   readonly evidence?: AuditEvidence | null;
   readonly userInstruction?: string;
+  readonly visualAuditSection?: string;
+  readonly visualOnly?: boolean;
 }
 
 // 构造独立只读二审 Agent 的标准审查提示词，确保一次核验并调用 ticket_audit_evidence 回传裁决
@@ -1087,16 +1158,23 @@ export function buildAuditorReviewPrompt(input: BuildAuditorReviewPromptInput): 
     `- 近 4 条命令：\n${cmdLines}`,
     `- 硬风险提示：${risks}`,
     ...(input.userInstruction ? [``, `## 附加复核说明`, input.userInstruction] : []),
+    ...(input.visualAuditSection ? [input.visualAuditSection] : []),
     ``,
-    `## 审核检查点（逐项简明核对）`,
-    `1. **需求对齐**：变更文件与末轮答复是否完整覆盖用户要求？有无漏做/答非所问？`,
-    `2. **验证真实性**：修改源码后是否跑了对应构建/测试？最后关键命令 exit 是否为 0？有无口头宣称完成但缺验证记录？`,
-    `3. **区分层级**：把「已离线验证事实」与「真机/硬件/人工目视待验项」严格分开；若确有未修硬报错或漏项，标出具体问题。`,
+    input.visualOnly ? `## 审核检查点（仅视觉先审模式）` : `## 审核检查点（逐项简明核对）`,
+    ...(input.visualOnly
+      ? [`1. 请聚焦随附图片与视频关键帧宫格图，按双场景要求给出每项 \`deliverableReviews\` 结论与问题位置。`]
+      : [
+          `1. **需求对齐**：变更文件与末轮答复是否完整覆盖用户要求？有无漏做/答非所问？`,
+          `2. **验证真实性**：修改源码后是否跑了对应构建/测试？最后关键命令 exit 是否为 0？有无口头宣称完成但缺验证记录？`,
+          `3. **区分层级**：把「已离线验证事实」与「真机/硬件/人工目视待验项」严格分开；若确有未修硬报错或漏项，标出具体问题。`,
+        ]),
     ``,
     `## 必须执行的闭环动作（重要）`,
     `核对完成后，请调用一次 \`ticket_audit_evidence\` 提交你的独立二审裁决并自动回传主控（切勿重复调用）：`,
     `- \`conversationId\`: "${input.conversationId}"`,
     ...(input.ticketId ? [`- \`ticketId\`: "${input.ticketId}"`] : []),
+    ...(input.auditRunId ? [`- \`auditRunId\`: "${input.auditRunId}"（必须原样回传，视觉审核结论缺批次身份将被服务端拒绝）`] : []),
+    ...(input.resultId ? [`- \`resultId\`: "${input.resultId}"（必须原样回传）`] : []),
     `- \`verdict\`: 从 "pass_offline" | "pass_with_pending" | "incomplete" | "contradiction" | "failed" 中选一项`,
     `- \`recommendation\`: 从 "approve" | "revise" | "needs_human" 中选一项`,
     `- \`requirementSummary\`: 1-2 句概括需求完成度与是否一致`,
@@ -1183,6 +1261,7 @@ export function buildSuperAgentFollowUpContext(
   projects: readonly ProjectInfo[],
   message: string,
   contextProject?: ProjectInfo | null,
+  teamReferences?: TeamMemoryReferences | null,
 ): string {
   const MAX_CONTEXT_CHARS = 1350;
   const projectById = new Map<string, ProjectInfo>();
@@ -1300,7 +1379,8 @@ export function buildSuperAgentFollowUpContext(
   const memBlock = buildMemoryContextBlock(store, {
     query: message,
     projectId: memProjectId,
-    budgetChars: 580,
+    budgetChars: teamReferences ? 1100 : 580,
+    teamReferences,
   });
 
   const sections: string[] = [];
@@ -1343,6 +1423,7 @@ export async function sendSuperAgentMessage(
     readonly masterConversationId?: string | null;
     readonly skipFollowUpContext?: boolean;
     readonly canSendFollowUp?: () => boolean;
+    readonly teamMemory?: TeamMemoryService | null;
   } = {},
 ): Promise<SendSuperAgentMessageResult> {
   const env = opts.env ?? process.env;
@@ -1534,8 +1615,44 @@ export async function sendSuperAgentMessage(
     const rawFollowUpText = contextProject
       ? `[背景项目：${contextProject.name}]\n${message}`
       : message;
+    let followUpTeamRefs: TeamMemoryReferences | null = null;
+    if (isMasterTarget && contextProject && opts.teamMemory?.config.enabled) {
+      const teamOutcome = await opts.teamMemory.reader.recallForDeckProject(
+        contextProject.id,
+        projects,
+        { query: message.trim(), prompt: message.trim(), budget: 500, limit: 6 },
+      );
+      if (teamOutcome.ok && teamOutcome.items.length > 0) {
+        followUpTeamRefs = { trust: TEAM_MEMORY_TRUST, items: teamOutcome.items };
+      }
+    }
+    if (followUpTeamRefs && contextProject && opts.teamMemory?.config.enabled) {
+      const check = await opts.teamMemory.reader.verifyReferences(
+        contextProject.id,
+        projects,
+        followUpTeamRefs.items.map((x) => ({
+          memorySpaceId: x.memorySpaceId,
+          projectId: x.projectId,
+          memoryId: x.memoryId,
+          version: x.version,
+        })),
+      );
+      if (!check.ok) {
+        followUpTeamRefs =
+          check.validItems.length > 0
+            ? { trust: TEAM_MEMORY_TRUST, items: check.validItems }
+            : null;
+      }
+    }
     const followUpContext = isMasterTarget
-      ? buildSuperAgentFollowUpContext(store, paths, projects, message, contextProject)
+      ? buildSuperAgentFollowUpContext(
+          store,
+          paths,
+          projects,
+          message,
+          contextProject,
+          followUpTeamRefs,
+        )
       : '';
     const followUpText = followUpContext
       ? `${followUpContext}\n\n---\n${rawFollowUpText}`
@@ -1594,12 +1711,42 @@ export async function sendSuperAgentMessage(
     input.model?.trim() ||
     (isAuditorRole ? opts.defaultModels?.auditor : opts.defaultModels?.superagent) ||
     'pro';
+  let firstTurnTeamRefs: TeamMemoryReferences | null = null;
+  if (!isAuditorRole && contextProject && opts.teamMemory?.config.enabled) {
+    const teamOutcome = await opts.teamMemory.reader.recallForDeckProject(
+      contextProject.id,
+      projects,
+      { query: message.trim(), prompt: message.trim(), budget: 1200, limit: 10 },
+    );
+    if (teamOutcome.ok && teamOutcome.items.length > 0) {
+      firstTurnTeamRefs = { trust: TEAM_MEMORY_TRUST, items: teamOutcome.items };
+    }
+  }
+  if (firstTurnTeamRefs && contextProject && opts.teamMemory?.config.enabled) {
+    const check = await opts.teamMemory.reader.verifyReferences(
+      contextProject.id,
+      projects,
+      firstTurnTeamRefs.items.map((x) => ({
+        memorySpaceId: x.memorySpaceId,
+        projectId: x.projectId,
+        memoryId: x.memoryId,
+        version: x.version,
+      })),
+    );
+    if (!check.ok) {
+      firstTurnTeamRefs =
+        check.validItems.length > 0
+          ? { trust: TEAM_MEMORY_TRUST, items: check.validItems }
+          : null;
+    }
+  }
   const memoryContextBlock = isAuditorRole
     ? ''
     : buildMemoryContextBlock(store, {
         query: message,
         projectId: contextProject?.id,
-        budgetChars: 2400,
+        budgetChars: firstTurnTeamRefs ? 3200 : 2400,
+        teamReferences: firstTurnTeamRefs,
       });
   const prevConvId = input.previousConversationId?.trim();
   const handoffSummary =

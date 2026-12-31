@@ -712,6 +712,44 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
           )}
         </section>
 
+        {detail.teamMemory?.enabled && (
+          <section className="drawer-section" style={{ marginTop: 10 }} data-testid="drawer-team-memory">
+            <div className="card-head">
+              <strong style={{ fontSize: 12.5 }}>
+                Team Memory · {detail.teamMemory.memorySpaceId}/{detail.teamMemory.projectId ?? '未映射'}
+              </strong>
+              <span className="stamp st-muted">
+                {detail.teamMemory.trust} · {detail.teamMemory.diagnostic.protocol}
+              </span>
+            </div>
+            {(!detail.teamMemory.ok || detail.teamMemory.degraded) && (
+              <div className="risk-box" style={{ marginTop: 6 }} data-testid="drawer-team-memory-degraded">
+                降级 [{detail.teamMemory.diagnostic.state}
+                {detail.teamMemory.error?.status ? ` HTTP ${detail.teamMemory.error.status}` : ''}]：
+                {detail.teamMemory.error?.message ?? detail.teamMemory.diagnostic.message}
+              </div>
+            )}
+            {detail.teamMemory.items.length > 0 && (
+              <div className="memory-list">
+                {detail.teamMemory.items.map((item) => (
+                  <div key={`${item.memoryId}-${item.version}`} className="memory-item">
+                    <div className="memory-badges">
+                      <span className="stamp st-blue">{item.projectId ?? 'global'}</span>
+                      <span className="stamp">T{item.tier}·{item.source}</span>
+                      <span className="stamp">{item.status}·v{item.version}</span>
+                      <span className={`stamp ${item.humanConfirmed ? 'st-green' : 'st-amber'}`}>
+                        {item.humanConfirmed ? '已人审' : `未人审${item.validTo ? `·到期 ${item.validTo}` : ''}`}
+                      </span>
+                    </div>
+                    <div className="card-meta mono">{item.memoryId}</div>
+                    <div className="card-meta" style={{ whiteSpace: 'pre-wrap' }}>{item.content}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         {(attentions.length > 0 || events.length > 0) && (
           <div className="drawer-section" style={{ marginTop: 10 }}>
             {attentions.length > 0 && (

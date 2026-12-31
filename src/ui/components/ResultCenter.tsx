@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { ModelOption, ResultRequest, ResultResponse, ResultSummary, TextResult } from '../../core/types.js';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { LocalMediaAction, ModelOption, ResultRequest, ResultResponse, ResultSummary, TextResult } from '../../core/types.js';
 import './results.css';
+import { MediaContextMenu, type MediaMenuState } from './MediaContextMenu';
 import { Preview, Thumbnail } from './MediaReview';
 import type { MediaRequest } from '../../core/types.js';
 
@@ -21,8 +22,9 @@ function mediaCount(files: string[]) {
   return [images && images + ' 张图片', videos && videos + ' 个视频'].filter(Boolean).join(' · ');
 }
 
-function AttachmentTile({ id, index, name, call, open, show }: {
+export function AttachmentTile({ id, index, name, call, open, show, onMenu }: {
   id: string; index: number; name: string; call: Call; open: () => void; show: boolean;
+  onMenu?: (menu: MediaMenuState) => void;
 }) {
   const [unverified, setUnverified] = useState(false);
   const load = React.useCallback(async () => {
@@ -30,15 +32,29 @@ function AttachmentTile({ id, index, name, call, open, show }: {
     setUnverified(!!unverified);
     return {data};
   }, [call,id,index]);
-  return <button type="button" title={name} aria-label={(isVideo(name) ? '查看视频 ' : '查看图片 ') + (index + 1) + ' · ' + name} onClick={open}>
+  return <button type="button" title={name} aria-label={(isVideo(name) ? '查看视频 ' : '查看图片 ') + (index + 1) + ' · ' + name}
+    onClick={open}
+    onContextMenu={e => {
+      if (!onMenu) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onMenu({
+        x: e.clientX,
+        y: e.clientY,
+        isImage: !isVideo(name),
+        title: name,
+        run: async op => (await call({ action: 'local', id, index, op })).notice,
+      });
+    }}>
     {show && <Thumbnail item={{id:id + '-' + index, mime:isVideo(name) ? 'video/' : 'image/'}} call={load}/>}
     {show && unverified && <small title="当前文件可能与原报告不同">原版本未验证</small>}
     <span>{index+1} · {name}</span>
   </button>;
 }
 
-export function AttachmentNotice({ item, call, show, open }: {
+export function AttachmentNotice({ item, call, show, open, onMenu }: {
   item?: TextResult; call: Call; show: boolean; open: (item: TextResult, index?: number) => void;
+  onMenu?: (menu: MediaMenuState) => void;
 }) {
   if (!item?.attachments?.length) return null;
   const files = item.attachments;
@@ -46,21 +62,32 @@ export function AttachmentNotice({ item, call, show, open }: {
     <button type="button" onClick={()=>open(item)}>{mediaCount(files)}　{date(item.finishedAt)} ›</button>
     {show && <div className="media-strip">
       {files.slice(0,6).map((name,i)=><AttachmentTile key={item.id+i} id={item.id} index={i}
-        name={name} call={call} show open={()=>open(item,i)}/>)}
+        name={name} call={call} show onMenu={onMenu} open={()=>open(item,i)}/>)}
       {files.length>6 && <button type="button" className="media-more" onClick={()=>open(item)}>+{files.length-6}</button>}
     </div>}
   </section>;
 }
 
-function AttachmentViewer({ item, index, select, call, close }: {
+export function AttachmentViewer({ item, index, select, call, close }: {
   item: TextResult; index: number; select: (index:number)=>void; call: Call; close: ()=>void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const [meta,setMeta] = useState<ResultResponse['attachment']>();
+  const [notice,setNotice] = useState('');
   const [error,setError] = useState('');
+  const [menu,setMenu] = useState<MediaMenuState | null>(null);
   const files = item.attachments!;
   const [attempt, setAttempt] = useState(0);
+  useEffect(()=>{
+    setNotice('');
+    setMenu(null);
+  },[item.id, index]);
+  useEffect(()=>{
+    const hide = () => { if (document.hidden) setMenu(null); };
+    document.addEventListener('visibilitychange', hide);
+    return ()=>document.removeEventListener('visibilitychange', hide);
+  },[]);
   useEffect(()=>{
     const el=dialog.current!;
     el.showModal();
@@ -76,6 +103,16 @@ function AttachmentViewer({ item, index, select, call, close }: {
     const {data} = await call({action:'attachment',id:item.id,index,offset:args.offset,fingerprint:meta.fingerprint});
     return {data};
   },[call,item.id,index,meta]);
+  const runLocal = useCallback(async (op: LocalMediaAction) => {
+    setNotice('');
+    setError('');
+    try {
+      const r = await call({ action: 'local', id: item.id, index, op });
+      setNotice(r.notice || '已完成');
+    } catch (e) {
+      setError(message(e));
+    }
+  }, [call, item.id, index]);
   return <dialog ref={dialog} className="media-dialog attachment-viewer" aria-label="报告媒体" onCancel={close}
     onKeyDown={e=>{
       if (e.target instanceof HTMLVideoElement) return;
@@ -85,13 +122,16 @@ function AttachmentViewer({ item, index, select, call, close }: {
     <div className="review-row"><strong>报告媒体　{index+1} / {files.length}</strong>
       <button disabled={!index} onClick={()=>select(index-1)}>上一项</button>
       <button disabled={index===files.length-1} onClick={()=>select(index+1)}>下一项</button>
-      <button onClick={()=>{setMeta(undefined);setError('');setAttempt(n=>n+1);}}>重新加载</button>
+      <button onClick={()=>{setMeta(undefined);setError('');setNotice('');setAttempt(n=>n+1);}}>重新加载</button>
       <button className="media-close" onClick={close}>返回报告</button>
     </div>
     {meta?.unverified && <p role="status">正在预览当前文件，原版本未验证。请勿将此预览作为原始交付凭据。</p>}
+    {notice && <p role="status">{notice}</p>}
     {error ? <p role="alert">{error}</p> : meta ?
-      <Preview item={{id:item.id,title:files[index]!,bytes:meta.bytes,mime:meta.mime}} call={load} video={video}/>
+      <Preview item={{id:item.id,title:files[index]!,bytes:meta.bytes,mime:meta.mime}} call={load} video={video}
+        onMenu={setMenu} onLocalAction={runLocal}/>
       : <p>正在读取媒体…</p>}
+    <MediaContextMenu menu={menu} close={()=>setMenu(null)} />
   </dialog>;
 }
 
@@ -118,7 +158,7 @@ function CodeBlock({ code }: { code: string }) {
   }}>{label}</button>{code}</pre>;
 }
 
-function Report({ text }: { text: string }) {
+export function Report({ text }: { text: string }) {
   const lines = text.split(/\r?\n/);
   const out: React.ReactNode[] = [];
   const cells = (s: string) => s.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
@@ -156,10 +196,11 @@ function localFiles(body: string) {
   return [...files];
 }
 
-function Reader({ item, call, models, preferred, refresh, save, media, openFile, thumbnails, toggleThumbnails, initialAttachment }: Pictures & {
+function Reader({ item, call, models, preferred, refresh, save, media, openFile, thumbnails, toggleThumbnails, initialAttachment, onMenu }: Pictures & {
   item: TextResult; call: Call; models: readonly ModelOption[]; preferred: string;
   refresh: () => Promise<void>; save: (item: TextResult, text: string) => Promise<void>; media: () => void;
   openFile: (file: string) => Promise<boolean>;
+  onMenu?: (menu: MediaMenuState) => void;
 }) {
   const [body, setBody] = useState('');
   const [thumbnailAttempt, retryThumbnails] = React.useReducer(n => n + 1, 0);
@@ -182,6 +223,18 @@ function Reader({ item, call, models, preferred, refresh, save, media, openFile,
   const picked = summaries.find(s=>s.model === model);
   const content = useRef<HTMLDivElement>(null);
   const files = React.useMemo(() => localFiles(body), [body]);
+  const tileMenu = React.useMemo(() => onMenu ? (m: MediaMenuState) => onMenu({
+    ...m,
+    run: async (op) => {
+      setError(''); setNote('');
+      try {
+        const msg = await m.run(op);
+        setNote(typeof msg === 'string' && msg ? msg : '已完成');
+      } catch (e) {
+        setError(message(e));
+      }
+    },
+  }) : undefined, [onMenu]);
 
   useEffect(() => {
     let active = true;
@@ -236,7 +289,8 @@ function Reader({ item, call, models, preferred, refresh, save, media, openFile,
         </div>
         {item.legacyMedia && <small>旧报告未记录文件指纹，仅能核对修改时间，无法保证与当时版本一致。</small>}
         <div className="attachment-grid">{item.attachments.map((name,i)=>
-          <AttachmentTile key={thumbnailAttempt + '-' + i} id={item.id} name={name} index={i} show={thumbnails} call={call} open={()=>setAttachmentIndex(i)}/>
+          <AttachmentTile key={thumbnailAttempt + '-' + i} id={item.id} name={name} index={i} show={thumbnails} call={call}
+            onMenu={tileMenu} open={()=>setAttachmentIndex(i)}/>
         )}</div>
         {attachmentIndex != null && item.attachments[attachmentIndex] && <AttachmentViewer key={attachmentIndex} item={item} index={attachmentIndex}
           select={setAttachmentIndex} call={call} close={()=>setAttachmentIndex(undefined)}/>}
@@ -309,6 +363,7 @@ export function ResultCenter({ call, models, preferred, save, initial, close, me
   const [unread,setUnread]=useState(false);
   const [project,setProject]=useState(initial?.projectId ?? '');
   const [error,setError]=useState('');
+  const [menu,setMenu]=useState<MediaMenuState | null>(null);
   async function list(only:boolean, append=false, keep=selected, projectId=project) {
     const request=++seq.current;
     try {
@@ -321,7 +376,9 @@ export function ResultCenter({ call, models, preferred, save, initial, close, me
   }
   React.useLayoutEffect(()=>{
     const el=ref.current!;el.showModal();void list(false);
-    return ()=>{seq.current++;el.close();};
+    const hide = () => { if (document.hidden) setMenu(null); };
+    document.addEventListener('visibilitychange', hide);
+    return ()=>{seq.current++;document.removeEventListener('visibilitychange', hide);el.close();};
   },[]);
   return <dialog ref={ref} className="media-dialog text-center" aria-label="成果中心" onCancel={close}>
     <div className="review-row"><h2>成果中心</h2>
@@ -342,7 +399,9 @@ export function ResultCenter({ call, models, preferred, save, initial, close, me
       {!items.length && !error && <p>{unread?'没有未读成果':'暂无文字成果'}</p>}</nav>
       {selected && <Reader key={selected.id} item={selected} call={call} models={models} preferred={preferred} save={save} openFile={openFile}
         {...pictures} initialAttachment={selected.id===initial?.id ? pictures.initialAttachment : undefined}
+        onMenu={setMenu}
         media={()=>media(selected.projectId)} refresh={async()=>{await refresh();await list(unread);}} />}
     </div>
+    <MediaContextMenu menu={menu} close={()=>setMenu(null)} />
   </dialog>;
 }

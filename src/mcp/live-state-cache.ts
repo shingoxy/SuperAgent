@@ -6,8 +6,9 @@ import { getProjectsSignature } from '../core/projects.js';
 import { getSettingsFilePath } from '../core/settings.js';
 import type { DeckLiveState, ResolvedPaths } from '../core/types.js';
 
-const LIVE_CACHE_ACTIVE_TTL_MS = 4000;
-const LIVE_CACHE_PENDING_TTL_MS = 12000;
+// 覆盖至少一次默认巡检（活跃 6 秒、待处理 15 秒），每轮仍校验签名与到期时间。
+const LIVE_CACHE_ACTIVE_TTL_MS = 12000;
+const LIVE_CACHE_PENDING_TTL_MS = 20000;
 const LIVE_CACHE_IDLE_TTL_MS = 50000;
 const MAX_TRACKED_TRANSCRIPTS = 48;
 
@@ -37,7 +38,7 @@ export interface LiveStateCache {
 function statFileSig(filePath: string): string {
   try {
     const st = fs.statSync(filePath);
-    return `${st.size}:${st.mtimeMs}`;
+    return `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.size}:${st.mtimeMs}`;
   } catch {
     return 'missing';
   }

@@ -7,15 +7,30 @@ import type {
   ConversationThreadPayload,
   ConversationThreadSummary,
   DispatchLinkKind,
+  LocalMediaAction,
   ProjectDeckCard,
   ProjectStatus,
   TicketControlAction,
 } from '../../core/types.js';
+import type { MediaMenuState } from './MediaContextMenu';
 import { formatLocalClockTime } from '../time';
 import type { DirectChatTarget } from './TaskComposer';
 
+export interface FullMessageChunk {
+  readonly text: string;
+  readonly nextOffset: number;
+  readonly truncated: boolean;
+  readonly totalChars: number;
+}
+
 export interface SuperAgentChatPaneProps {
-  readonly onOpenMedia?: (conversationId: string, messageId: string, index: number, name: string) => Promise<void>;
+  readonly onOpenMedia?: (conversationId: string, messageId: string, index: number, name: string, op?: LocalMediaAction) => Promise<string | void>;
+  readonly onMediaMenu?: (menu: MediaMenuState) => void;
+  readonly onLoadFullMessage?: (
+    conversationId: string,
+    messageId: string,
+    offset?: number,
+  ) => Promise<string | FullMessageChunk | null>;
   readonly mediaNotice?: React.ReactNode;
   readonly threads: readonly ConversationThreadSummary[];
   readonly projects: readonly ProjectDeckCard[];
@@ -141,6 +156,8 @@ function renderMarkdownLite(raw: string): React.ReactNode {
 // 左侧纯化后的「你 ↔ SuperAgent 主控」统一对话工作台：折叠中间工具步、轻量 Markdown 与篇章记忆接力
 export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   onOpenMedia,
+  onMediaMenu,
+  onLoadFullMessage,
   threads,
   mediaNotice,
   projects,
@@ -178,6 +195,8 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
   const stickToBottomByScopeRef = useRef<Map<string, boolean>>(new Map());
   const prevScopeRef = useRef<string>('__master__');
   const [expandedMsgs, setExpandedMsgs] = useState<Readonly<Record<string, boolean>>>({});
+  const [fullTexts, setFullTexts] = useState<Readonly<Record<string, FullMessageChunk>>>({});
+  const [loadingFullId, setLoadingFullId] = useState<string | null>(null);
   const [showDecisions, setShowDecisions] = useState(false);
   const decisionCount = (primaryAttention ? 1 : 0) + decisionCards.length;
   const scopeKey = directChatTarget ? `worker:${directChatTarget.conversationId}` : '__master__';
@@ -631,13 +650,17 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
             }
 
             const isUser = msg.role === 'user';
-            const lineCount = msg.text.split(/\r?\n/).length;
-            const needsCollapse = !isUser && (msg.text.length > 360 || lineCount > 7);
-            const isExpanded = Boolean(expandedMsgs[msg.id]);
+            const fullKey = activeThread ? `${activeThread.conversationId}:${msg.id}` : msg.id;
+            const loadedChunk = fullTexts[fullKey];
+            const effectiveText = loadedChunk?.text ?? msg.text;
+            const lineCount = effectiveText.split(/\r?\n/).length;
+            const needsCollapse = !isUser && (effectiveText.length > 360 || lineCount > 7);
+            const isExpanded = Boolean(expandedMsgs[msg.id]) || Boolean(loadedChunk);
             const displayText =
               needsCollapse && !isExpanded
-                ? `${msg.text.split(/\r?\n/).slice(0, 6).join('\n').slice(0, 320)}...`
-                : msg.text;
+                ? `${effectiveText.split(/\r?\n/).slice(0, 6).join('\n').slice(0, 320)}...`
+                : effectiveText;
+            const stillTruncated = loadedChunk ? loadedChunk.truncated : Boolean(msg.truncated);
 
             return (
               <div
@@ -680,12 +703,74 @@ export const SuperAgentChatPane: React.FC<SuperAgentChatPaneProps> = ({
                 </div>
                 {!isUser && activeThread && onOpenMedia && msg.localMedia?.map((link, index) => (
                   <button type="button" className="media-open" key={index}
-                    onClick={() => void onOpenMedia(activeThread.conversationId, msg.id, index, link.name)}>
+                    onClick={() => void onOpenMedia(activeThread.conversationId, msg.id, index, link.name)}
+                    onContextMenu={(e) => {
+                      if (!onMediaMenu) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onMediaMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        isImage: link.kind === '图片',
+                        title: link.name,
+                        run: (op) => onOpenMedia(activeThread.conversationId, msg.id, index, link.name, op),
+                      });
+                    }}>
                     打开{link.kind} · {link.name} ↗
                   </button>
                 ))}
 
-                {needsCollapse && (
+                {stillTruncated && (
+                  <div className="card-meta" data-testid="chat-truncated-banner" style={{ marginTop: 6 }}>
+                    {loadedChunk
+                      ? `已加载 ${loadedChunk.text.length} / ${loadedChunk.totalChars} 字`
+                      : `内容过长（共 ${msg.totalChars ?? effectiveText.length} 字，当前仅展示前 2400 字）`}
+                    {onLoadFullMessage && activeThread && (
+                      <>
+                        {' '}
+                        <button
+                          type="button"
+                          className="btn-link-inline"
+                          data-testid="chat-load-full-btn"
+                          disabled={loadingFullId === fullKey}
+                          onClick={() => {
+                            setLoadingFullId(fullKey);
+                            const offset = loadedChunk ? loadedChunk.nextOffset : 0;
+                            void onLoadFullMessage(activeThread.conversationId, msg.id, offset)
+                              .then((res) => {
+                                if (!res) return;
+                                const chunk: FullMessageChunk =
+                                  typeof res === 'string'
+                                    ? { text: res, nextOffset: res.length, truncated: false, totalChars: res.length }
+                                    : res;
+                                setFullTexts((prev) => {
+                                  const next: Record<string, FullMessageChunk> = { ...prev };
+                                  const prevChunk = next[fullKey];
+                                  next[fullKey] = prevChunk && offset > 0
+                                    ? {
+                                        text: prevChunk.text + chunk.text,
+                                        nextOffset: chunk.nextOffset,
+                                        truncated: chunk.truncated,
+                                        totalChars: chunk.totalChars,
+                                      }
+                                    : chunk;
+                                  const keys = Object.keys(next);
+                                  if (keys.length > 16) delete next[keys[0]!];
+                                  return next;
+                                });
+                                setExpandedMsgs((prev) => ({ ...prev, [msg.id]: true }));
+                              })
+                              .finally(() => setLoadingFullId(null));
+                          }}
+                        >
+                          {loadingFullId === fullKey ? '加载中…' : loadedChunk ? '继续加载剩余内容' : '加载完整内容'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {needsCollapse && !stillTruncated && (
                   <button
                     type="button"
                     className="btn-link-inline"

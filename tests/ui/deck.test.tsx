@@ -2980,11 +2980,16 @@ describe('SuperAgent Deck UI', () => {
     ) as HTMLInputElement;
     expect(policySelect.value).toBe('risk_based');
     expect(maxInput.value).toBe('8');
+    expect(container.querySelector('[data-testid="settings-drawer-footer"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="settings-dirty-hint"]')?.textContent).toContain('当前配置已保存');
 
+    const summarySelect = container.querySelector('#model-select-summary') as HTMLSelectElement;
     await act(async () => {
+      setNativeValue(summarySelect, 'flash_lite');
       setNativeValue(policySelect, 'all_code_changes');
       setNativeValue(maxInput, '15');
     });
+    expect(container.querySelector('[data-testid="settings-dirty-hint"]')?.textContent).toContain('有未保存的配置更改');
 
     const saveBtn = container.querySelector('[data-testid="settings-save-btn"]') as HTMLButtonElement;
     await act(async () => {
@@ -2993,6 +2998,7 @@ describe('SuperAgent Deck UI', () => {
     expect(mock.controlSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'update',
+        summaryModel: 'flash_lite',
         autoAuditPolicy: 'all_code_changes',
         maxAutoAuditsPerHour: 15,
         autoLlmAudit: true,

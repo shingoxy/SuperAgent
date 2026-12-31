@@ -36,6 +36,9 @@ export interface AutoLlmAuditTriggerInput {
   readonly maxAutoAuditsPerHour?: number;
   readonly autoAuditsLastHour?: number;
   readonly ticketId?: string | null;
+  readonly hasVisualDeliverables?: boolean;
+  readonly autoVisualAuditForTickets?: boolean;
+  readonly autoAuditProjectDirectTickets?: boolean;
   readonly nowMs: number;
   readonly recentWindowMs?: number;
 }
@@ -45,6 +48,8 @@ export interface AutoLlmAuditDecision {
   readonly skipReason?:
     | 'disabled'
     | 'policy_off'
+    | 'free_chat_manual_only'
+    | 'project_direct_manual_only'
     | 'not_ready'
     | 'already_audited'
     | 'low_risk'
@@ -123,7 +128,7 @@ export function evaluateAutoLlmAuditDecision(
     !conv.projectId ||
     conv.projectId === 'outside-of-project'
   ) {
-    return { trigger: false, skipReason: 'not_ready', risk: null };
+    return { trigger: false, skipReason: 'free_chat_manual_only', risk: null };
   }
   if (input.masterConversationId && conv.conversationId === input.masterConversationId) {
     return { trigger: false, skipReason: 'not_ready', risk: null };
@@ -159,17 +164,26 @@ export function evaluateAutoLlmAuditDecision(
     return { trigger: false, skipReason: 'not_ready', risk: null };
   }
 
-  const risk = evaluateAuditRisk(audit.evidence, { ticketId: input.ticketId ?? null });
+  // 项目内直接发起的「项目工单」默认仅做轻量整理+规则对拍；开启独立开关后才自动触发重型严格审核与视觉先审。
+  if (!input.ticketId && !input.autoAuditProjectDirectTickets) {
+    return { trigger: false, skipReason: 'project_direct_manual_only', risk: null };
+  }
+
+  // 所有派发工单（或已显式开启自动严审的项目工单）统一按风险分级与视觉先审策略评估。
+  const risk = evaluateAuditRisk(audit.evidence, { ticketId: input.ticketId });
+  const shouldVisualAudit = Boolean(
+    input.hasVisualDeliverables && input.autoVisualAuditForTickets !== false,
+  );
 
   if (effectivePolicy === 'all_code_changes') {
     const hasAnyCodeChange = (audit.evidence.modifiedFiles ?? []).some((f) => {
       const cat = classifyModifiedFile(f);
       return cat !== 'doc_or_asset';
     });
-    if (!hasAnyCodeChange && risk.riskLevel !== 'high') {
+    if (!hasAnyCodeChange && !shouldVisualAudit && risk.riskLevel !== 'high') {
       return { trigger: false, skipReason: 'low_risk', risk };
     }
-  } else if (!risk.shouldAutoDeepAudit) {
+  } else if (!risk.shouldAutoDeepAudit && !shouldVisualAudit) {
     return { trigger: false, skipReason: 'low_risk', risk };
   }
 
@@ -325,8 +339,8 @@ export function recoverStaleDeepAudits(
         (Date.parse(other.auditedAt) || 0) >= audMs,
     );
     if (newerCompleted) {
-      completedCount += store.completeRunningAuditsForConversation(
-        aud.conversationId,
+      completedCount += store.completeAuditRun(
+        aud.id,
         newerCompleted.auditorConversationId ?? aud.auditorConversationId,
       );
       continue;

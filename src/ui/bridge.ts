@@ -5,6 +5,10 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import type {
+  TeamMemoryDiagnosticStatus,
+  TeamMemoryUserConfig,
+} from '../core/team-memory-types.js';
+import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
   BridgeDeliveryRecord,
@@ -117,6 +121,10 @@ export interface UiSettingsControlInput {
   readonly autoLlmAudit?: boolean;
   readonly autoTextSummary?: boolean;
   readonly summaryModel?: string;
+  readonly visualAuditModel?: string | null;
+  readonly autoVisualAuditForTickets?: boolean;
+  readonly autoAuditProjectDirectTickets?: boolean;
+  readonly authorizedMediaDirs?: readonly string[];
   readonly autoAuditPolicy?: AutoAuditPolicy;
   readonly maxAutoAuditsPerHour?: number;
   readonly maxAutoReviseRounds?: number;
@@ -124,6 +132,7 @@ export interface UiSettingsControlInput {
   readonly auditorCleanupPolicy?: AuditorCleanupPolicy;
   readonly themeMode?: DeckThemeMode;
   readonly models?: Partial<RoleModelSettings>;
+  readonly teamMemory?: TeamMemoryUserConfig;
   readonly includeCodex?: boolean;
 }
 
@@ -133,6 +142,8 @@ export interface UiSettingsControlResult {
   readonly migratedDb?: boolean;
   readonly syncReport?: MemorySyncReport | null;
   readonly stats?: MemoryStats;
+  readonly teamMemoryStatus?: TeamMemoryDiagnosticStatus;
+  readonly teamMemoryEffective?: TeamMemoryUserConfig;
 }
 
 export interface UiRoutePreviewInput {
@@ -190,6 +201,18 @@ export interface DeckBridge {
     readonly conversationId: string;
     readonly maxMessages?: number;
   }): Promise<ConversationThreadPayload>;
+  readFullMessage?(params: {
+    readonly conversationId: string;
+    readonly messageId: string;
+    readonly offset?: number;
+  }): Promise<{
+    readonly id: string;
+    readonly text: string;
+    readonly offset: number;
+    readonly nextOffset: number;
+    readonly truncated: boolean;
+    readonly totalChars: number;
+  } | null>;
   controlTicket(params: {
     readonly action: TicketControlAction;
     readonly expectedFinishedAt?: string;
@@ -198,6 +221,8 @@ export interface DeckBridge {
     readonly conversationId?: string;
     readonly attentionId?: string;
     readonly note?: string;
+    readonly model?: string;
+    readonly visualOnly?: boolean;
   }): Promise<Record<string, unknown>>;
   dispatchTicket(params: UiDispatchTicketInput): Promise<UiDispatchTicketResult>;
   sendSuperAgentMessage(params: UiSendChatInput): Promise<UiSendChatResult>;
@@ -401,7 +426,7 @@ export function applyThemeContext(
 }
 
 export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge {
-  const app = new App({ name: 'SuperAgent Deck', version: '1.0.3' }, {});
+  const app = new App({ name: 'SuperAgent Deck', version: '1.1.0' }, {});
   let connected = false;
   let inFlightLiveState: Promise<DeckLiveState> | null = null;
   let removeSystemThemeListener: (() => void) | null = null;
@@ -519,6 +544,30 @@ export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge 
         throw new Error('ui_get_conversation_thread 返回异常');
       }
       return res.structuredContent as unknown as ConversationThreadPayload;
+    },
+
+    async readFullMessage(params) {
+      const res = await app.callServerTool({
+        name: 'ui_get_conversation_thread',
+        arguments: {
+          conversationId: params.conversationId,
+          fullMessageId: params.messageId,
+          ...(typeof params.offset === 'number' && params.offset > 0 ? { fullMessageOffset: params.offset } : {}),
+        },
+      });
+      if (res.isError || !res.structuredContent) {
+        throw new Error('无法加载完整消息');
+      }
+      return (res.structuredContent as {
+        fullMessage?: {
+          id: string;
+          text: string;
+          offset: number;
+          nextOffset: number;
+          truncated: boolean;
+          totalChars: number;
+        };
+      }).fullMessage ?? null;
     },
 
     async controlTicket(params): Promise<Record<string, unknown>> {

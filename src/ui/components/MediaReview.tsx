@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { DeckLiveState, MediaItem, MediaRequest, MediaResponse } from '../../core/types.js';
+import type { DeckLiveState, LocalMediaAction, MediaItem, MediaRequest, MediaResponse } from '../../core/types.js';
+import { MediaContextMenu, type MediaMenuState } from './MediaContextMenu';
 import './media.css';
 
 type Call = (input: MediaRequest) => Promise<MediaResponse>;
@@ -8,8 +9,9 @@ const labels = { pending: '待你审核', approved: '已通过', revise: '已退
 const delivery = { pending: '排队中', sent: '已送达', failed: '失败，请到事件桥重试', skipped: '已取消', suppressed: '被策略拦截' };
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
-export function MediaNotice({ pending, open, projectName, thumbnailCall }: {
+export function MediaNotice({ pending, open, projectName, thumbnailCall, onMenu }: {
   pending: Pending; open: (id?: string) => void; projectName?: string; thumbnailCall?: Call;
+  onMenu?: (menu: MediaMenuState) => void;
 }) {
   const images = pending.reduce((n, p) => n + p.images, 0);
   const videos = pending.reduce((n, p) => n + p.videos, 0);
@@ -25,7 +27,19 @@ export function MediaNotice({ pending, open, projectName, thumbnailCall }: {
         <div className="media-strip">
           {covers.map((item, index) => (
             <button key={item.id} type="button" aria-label={`查看第 ${index + 1} 项${item.mime.startsWith('video/') ? '视频' : '图片'}`}
-              onClick={() => open(item.id)}>
+              onClick={() => open(item.id)}
+              onContextMenu={(e) => {
+                if (!onMenu) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  isImage: !item.mime.startsWith('video/'),
+                  title: `第 ${index + 1} 项待审媒体`,
+                  run: async (op) => (await thumbnailCall({ action: 'local', id: item.id, op })).notice,
+                });
+              }}>
               <Thumbnail call={thumbnailCall} item={item} />
             </button>
           ))}
@@ -82,9 +96,11 @@ export function Thumbnail({ item, call }: { item: Pick<MediaItem, 'id' | 'mime'>
 }
 
 // 分块只在主动点击预览后发起。切换、关闭、卸载时停止后续读取，回收临时 URL。
-export function Preview({ item, call, video, peer, loaded }: {
+export function Preview({ item, call, video, peer, loaded, onMenu, onLocalAction }: {
   item: Pick<MediaItem, 'id' | 'mime' | 'title' | 'bytes'> & { version?: number }; call: Call; video: React.RefObject<HTMLVideoElement | null>;
   peer?: React.RefObject<HTMLVideoElement | null>; loaded?: (id: string) => void;
+  onMenu?: (menu: MediaMenuState) => void;
+  onLocalAction?: (op: LocalMediaAction) => Promise<string | void>;
 }) {
   const [src, setSrc] = useState('');
   const [progress, setProgress] = useState(0);
@@ -151,7 +167,19 @@ export function Preview({ item, call, video, peer, loaded }: {
   return (
     <section className="review-frame">
       <strong>{item.title}{item.version != null && ' · V' + item.version}</strong>
-      <div className="review-screen">
+      <div className="review-screen"
+        onContextMenu={(e) => {
+          if (!onMenu || !onLocalAction) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onMenu({
+            x: e.clientX,
+            y: e.clientY,
+            isImage: !isVideo,
+            title: item.title,
+            run: onLocalAction,
+          });
+        }}>
         {error ? <span role="alert">{error}</span> : !src ? <span>载入 {progress}%</span> : isVideo ? (
           <video ref={video} src={src} playsInline controls muted={!loaded}
             onError={fail}
@@ -182,6 +210,11 @@ export function Preview({ item, call, video, peer, loaded }: {
       </div>
       <div className="review-row">
         <small>{metadata} · {(item.bytes / 1048576).toFixed(2)} MiB</small>
+        {onLocalAction && <>
+          {!isVideo && <button type="button" onClick={() => void onLocalAction('copy_image')}>复制图片</button>}
+          <button type="button" onClick={() => void onLocalAction('copy_file')}>{isVideo ? '复制视频文件' : '复制文件'}</button>
+          <button type="button" onClick={() => void onLocalAction('copy_path')}>复制路径</button>
+        </>}
         {!isVideo && <button type="button" onClick={() => setZoom(zoom === 1 ? 2 : 1)}>{zoom === 1 ? '放大 2×' : '适应窗口'}</button>}
         {isVideo && loaded && <>
           <button type="button" onClick={() => { const v = video.current; if (v) v.playbackRate = v.playbackRate === 1 ? 0.5 : 1; }}>半速 / 正常</button>
@@ -195,9 +228,10 @@ export function Preview({ item, call, video, peer, loaded }: {
   );
 }
 
-export function MediaReview({ call, projectId, ticketId, close, refresh, initialThumbnails = true, onThumbnailsChange, initialId }: {
+export function MediaReview({ call, projectId, ticketId, close, refresh, initialThumbnails = true, onThumbnailsChange, initialId, embedded = false }: {
   initialId?: string;
   ticketId?: string;
+  embedded?: boolean;
   call: Call; projectId: string; close: () => void; refresh: () => Promise<void>;
   initialThumbnails?: boolean; onThumbnailsChange?: (show: boolean) => void;
 }) {
@@ -220,11 +254,13 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
   const [seconds, setSeconds] = useState<number>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [menu, setMenu] = useState<MediaMenuState | null>(null);
   const current = items.find((m) => m.id === selected);
   const other = items.find((m) => m.id === compare);
   const seq = useRef(0);
 
   function choose(id: string) {
+    setMenu(null);
     setConfirmId('');
     setPreview(false);
     setSelected(id);
@@ -259,19 +295,24 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
     }
   }
   useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
+    const el = dialog.current;
+    if (!embedded && el && 'showModal' in el) el.showModal();
     void list(true, false, '', initialId);
     const hideMedia = () => {
       setHidden(document.hidden);
       if (document.hidden) {
+        setMenu(null);
         setConfirmId('');
         setPreview(false);
         setCompare('');
       }
     };
     document.addEventListener('visibilitychange', hideMedia);
-    return () => { seq.current++; document.removeEventListener('visibilitychange', hideMedia); el.close(); };
+    return () => {
+      seq.current++;
+      document.removeEventListener('visibilitychange', hideMedia);
+      if (!embedded && el && 'close' in el) el.close();
+    };
   }, []);
 
   async function act(input: MediaRequest) {
@@ -298,8 +339,25 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
       setBusy(false);
     }
   }
-  return (
-    <dialog className="media-dialog" ref={dialog} aria-label="成果审核" onCancel={close}>
+
+  async function runLocal(id: string, op: LocalMediaAction): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      const result = await call({ action: 'local', id, op });
+      setNotice(result.notice || '已完成');
+      if (op === 'open') setReady(id);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const content = (
+    <>
       <div className="review-row">
         <h2>{ticketId ? '工单成果审核' : '成果审核'}</h2>
         <button disabled={busy} aria-pressed={pendingOnly} onClick={() => void list(true)}>待我审核</button>
@@ -323,7 +381,18 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
         <div className="review-library">
           {items.map((m) => (
             <button className="review-entry" key={m.id} aria-pressed={selected === m.id} disabled={busy}
-              onClick={() => { if (selected !== m.id) choose(m.id); }}>
+              onClick={() => { if (selected !== m.id) choose(m.id); }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  isImage: !m.mime.startsWith('video/'),
+                  title: m.title,
+                  run: (op) => runLocal(m.id, op),
+                });
+              }}>
               {thumbnails && <Thumbnail item={m} call={call} />}
               <span>{m.projectName} · V{m.version}<br /><strong>{m.title}</strong><br />
                 <small>{m.mime.startsWith('video/') ? '视频' : '图片'} · {labels[m.state]}</small>
@@ -361,8 +430,10 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
               </div>
             </div>
             {preview && <div className="review-pair">
-              <Preview key={current.id} item={current} call={call} video={video} peer={peer} loaded={setReady} />
-              {other && <Preview key={'peer-' + other.id} item={other} call={call} video={peer} />}
+              <Preview key={current.id} item={current} call={call} video={video} peer={peer} loaded={setReady}
+                onMenu={setMenu} onLocalAction={(op) => runLocal(current.id, op)} />
+              {other && <Preview key={'peer-' + other.id} item={other} call={call} video={peer}
+                onMenu={setMenu} onLocalAction={(op) => runLocal(other.id, op)} />}
             </div>}
             {preview && other && <div className="review-row">
               <small>第二项仅作对照，视频跟随第一项播放。操作仅针对 {current.title} · V{current.version}。</small>
@@ -406,6 +477,16 @@ export function MediaReview({ call, projectId, ticketId, close, refresh, initial
               {current.note} {current.delivery && ' · 意见' + delivery[current.delivery]}</p>}
           </div>}
       </div>
+      <MediaContextMenu menu={menu} busy={busy} close={() => setMenu(null)} />
+    </>
+  );
+
+  if (embedded) {
+    return <div className="delivery-media-inner">{content}</div>;
+  }
+  return (
+    <dialog className="media-dialog" ref={dialog} aria-label="成果审核" onCancel={close}>
+      {content}
     </dialog>
   );
 }

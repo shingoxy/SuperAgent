@@ -223,6 +223,16 @@ describe('SuperAgent MCP Server', () => {
       expect((await control(second.ticket.id,'resume')).isError).toBe(true);
       expect((await control(first.ticket.id,'review')).isError).not.toBe(true);
       expect(calls).toHaveLength(3);
+      {
+        const sdb = new DatabaseSync(fx.summariesDbPath);
+        sdb.prepare(
+          `INSERT INTO conversation_summaries (
+            conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+            status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+          ) VALUES (?, ?, '', 2, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+        ).run(first.conversationId!, 'first', new Date().toISOString(), new Date().toISOString());
+        sdb.close();
+      }
       await control(first.ticket.id,'approve');
       await vi.waitFor(()=>expect(srv.store.getTicket(second.ticket.id)?.stage).toBe('working/active'));
       expect((await control(first.ticket.id,'requeue')).isError).toBe(true);
@@ -838,6 +848,11 @@ describe('SuperAgent MCP Server', () => {
         .filter((ev) => ev.eventType === 'audit');
       expect(auditEvents.some((ev) => ev.payload.notes === 'UI触发对拍')).toBe(true);
 
+      {
+        const sdb = new DatabaseSync(fx.summariesDbPath);
+        sdb.prepare("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-rpc-1'").run();
+        sdb.close();
+      }
       await client.callTool({
         name: 'ui_ticket_control',
         arguments: { action: 'approve', ticketId: rpcSc.ticket.id },
@@ -1025,6 +1040,11 @@ describe('SuperAgent MCP Server', () => {
       expect(cascadeRequests[0]?.body.cascadeId).toBe('conv-rpc-1');
       expect(cascadeRequests[0]?.body.blocking).toBe(false);
 
+      {
+        const sdb = new DatabaseSync(fx.summariesDbPath);
+        sdb.prepare("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-rpc-1'").run();
+        sdb.close();
+      }
       await client.callTool({name:'ui_ticket_control', arguments:{ticketId:targetSc.ticket.id, action:'approve'}});
       // 4) bindTicketId + deliverPrompt=true 自动修正 outside-of-project 归属、复用 assignment 并推送消息
       const queuedTicket = srv.store.createTicket({
@@ -2991,6 +3011,19 @@ describe('SuperAgent MCP Server', () => {
         sumDb2.close();
       }
 
+      const codeTicket = srv.store.createTicket({
+        projectId: 'proj-1',
+        projectName: 'DemoProject',
+        title: '核心逻辑修复',
+        goal: '修复空指针并跑测试',
+      });
+      srv.store.updateTicketStage(codeTicket.id, 'person/review');
+      srv.store.createAssignment({
+        ticketId: codeTicket.id,
+        conversationId: codeConvId,
+        projectId: 'proj-1',
+        status: 'idle',
+      });
       const codeTxDir = path.join(fx.brainDir, codeConvId, '.system_generated', 'logs');
       fs.mkdirSync(codeTxDir, { recursive: true });
       fs.writeFileSync(
@@ -3478,6 +3511,19 @@ describe('SuperAgent MCP Server', () => {
       ['conv-w-ctrl', 'RUN_STATE_IDLE'],
       ['conv-unmanaged-done', 'RUN_STATE_IDLE'],
     ]);
+    {
+      const nowIso = new Date().toISOString();
+      const sdb = new DatabaseSync(fx.summariesDbPath);
+      const ins = sdb.prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, ?, '', 2, ?, '[]', ?, 'proj-1', '', ?, 0, ?)`,
+      );
+      ins.run('conv-w-idle', 'idle worker', nowIso, 'CASCADE_RUN_STATUS_IDLE', 0, nowIso);
+      ins.run('conv-w-busy', 'busy worker', nowIso, 'CASCADE_RUN_STATUS_RUNNING', 1, nowIso);
+      sdb.close();
+    }
     const sentMessages: Array<{ readonly cascadeId: string; readonly text: string }> = [];
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -3575,6 +3621,11 @@ describe('SuperAgent MCP Server', () => {
       expect(res2Sc.workerDelivery?.delivered).toBe(false);
 
       runStates.set('conv-w-busy', 'RUN_STATE_IDLE');
+      {
+        const sdb = new DatabaseSync(fx.summariesDbPath);
+        sdb.prepare("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-w-busy'").run();
+        sdb.close();
+      }
       const flushWorker = await client.callTool({
         name: 'ui_bridge_control',
         arguments: { action: 'flush' },
@@ -3753,6 +3804,9 @@ describe('SuperAgent MCP Server', () => {
         );
       };
 
+      const tSmall = srv1.store.createTicket({ projectId: 'proj-1', projectName: 'DemoProject', title: '小改动', goal: 'tiny' });
+      srv1.store.updateTicketStage(tSmall.id, 'person/review');
+      srv1.store.createAssignment({ ticketId: tSmall.id, conversationId: 'conv-s2-small', projectId: 'proj-1', status: 'idle' });
       writeTx('conv-s2-small', smallIso, ['src/features/tiny.ts']);
       await client1.callTool({ name: 'ui_get_live_state', arguments: {} });
       await new Promise((r) => setTimeout(r, 25));
@@ -3783,6 +3837,9 @@ describe('SuperAgent MCP Server', () => {
       } finally {
         sumDb2.close();
       }
+      const tHigh = srv1.store.createTicket({ projectId: 'proj-1', projectName: 'DemoProject', title: '高风险改动', goal: 'db' });
+      srv1.store.updateTicketStage(tHigh.id, 'person/review');
+      srv1.store.createAssignment({ ticketId: tHigh.id, conversationId: 'conv-s2-quota-cut', projectId: 'proj-1', status: 'idle' });
       writeTx('conv-s2-quota-cut', highIso, ['src/core/db.ts']);
       await client1.callTool({ name: 'ui_get_live_state', arguments: {} });
       await new Promise((r) => setTimeout(r, 25));
@@ -4861,6 +4918,1487 @@ describe('SuperAgent MCP Server', () => {
       };
       expect(sc.ioMetrics?.counters?.liveStateBuilds).toBe(3);
       expect(sc.ioMetrics?.counters?.liveStateCacheHits).toBe(2);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('validates local action ops on ui_text_results and ui_media_review without invalidating cache', async () => {
+    const fx = createTestFixtureEnv();
+    const file = path.join(fx.root, 'deleted.mp4');
+    fs.writeFileSync(file, Buffer.from('0000001866747970', 'hex'));
+    const resultId = 'b'.repeat(64);
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    srv.store.raw.prepare(`INSERT INTO text_results
+      (id,project_id,project_name,conversation_id,step,title,excerpt,body,finished_at,needs_action)
+      VALUES(?,'proj-1','Demo','conv-1',1,'结果','摘要',?,?,0)`)
+      .run(resultId, '视频：file:///' + file.replace(/\\/g, '/'), new Date().toISOString());
+    srv.store.setMetaValue('report_files:' + resultId, JSON.stringify([{
+      fingerprint: 'c'.repeat(64),
+      bytes: 999,
+      modifiedMs: Date.now(),
+    }]));
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'local-ops', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const missingOp = await client.callTool({ name: 'ui_text_results', arguments: { action: 'local', id: resultId, index: 0 } });
+      expect(missingOp.isError).toBe(true);
+      const changed = await client.callTool({ name: 'ui_text_results', arguments: { action: 'local', id: resultId, index: 0, op: 'copy_file' } });
+      expect(changed.isError).toBe(true);
+      expect((changed.content as Array<{ text?: string }>)?.[0]?.text).toContain('原报告附件已变化');
+      const missingMediaOp = await client.callTool({
+        name: 'ui_media_review',
+        arguments: { action: 'local', id: '00000000-0000-4000-8000-000000000001' },
+      });
+      expect(missingMediaOp.isError).toBe(true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('supports dossier, doc preview, deliverableReviews writeback, and non-truncated fullMessageId loading', async () => {
+    const fx = createTestFixtureEnv();
+    fs.writeFileSync(path.join(fx.projectsDir, 'proj-1.json'), JSON.stringify({
+      id: 'proj-1',
+      name: 'Demo',
+      projectResources: { resources: [{ folderUri: fx.root }] },
+    }));
+    const docFile = path.join(fx.root, 'report.md');
+    fs.writeFileSync(docFile, '# 交付说明\n全部完成。', 'utf8');
+    const longBody = '详'.repeat(2800) + `\n文档：file:///${docFile.replace(/\\/g, '/')}`;
+    const resultId = 'd'.repeat(64);
+    const convId = 'conv-full-msg';
+    const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date().toISOString(),
+        content: longBody,
+      }) + '\n',
+    );
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const ticket = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: '交付', goal: 'doc' });
+    srv.store.createAssignment({ ticketId: ticket.id, conversationId: convId, projectId: 'proj-1', status: 'idle' });
+    srv.store.raw.prepare(`INSERT INTO text_results
+      (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action)
+      VALUES(?,'proj-1','Demo',?,?,1,'交付','摘要',?,?,0)`).run(resultId, convId, ticket.id, longBody, new Date().toISOString());
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'dossier', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const threadRes = await client.callTool({ name: 'ui_get_conversation_thread', arguments: { conversationId: convId } });
+      const msg = (threadRes.structuredContent as { messages: Array<{ truncated?: boolean; totalChars?: number; text: string }> }).messages[0]!;
+      expect(msg.truncated).toBe(true);
+      expect(msg.totalChars).toBeGreaterThan(2400);
+      expect(msg.text.length).toBe(2400);
+
+      const fullRes = await client.callTool({ name: 'ui_get_conversation_thread', arguments: { conversationId: convId, fullMessageId: 'a-1' } });
+      const fullMsg = (fullRes.structuredContent as { fullMessage?: { text: string } }).fullMessage;
+      expect(fullMsg?.text).toBe(longBody);
+
+      await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId,
+          ticketId: ticket.id,
+          verdict: 'pass_with_pending',
+          recommendation: 'revise',
+          resultId,
+          deliverableReviews: [{
+            targetKey: 'image:0:hero.png',
+            targetName: 'hero.png',
+            kind: 'image',
+            sceneType: 'character',
+            status: 'defect',
+            summary: '左手多指',
+            issues: [{ severity: 'high', location: '左手', detail: '6根手指' }],
+          }],
+          notifyMaster: false,
+        },
+      });
+
+      const dossierRes = await client.callTool({ name: 'ui_text_results', arguments: { action: 'dossier', id: resultId } });
+      const dossier = (dossierRes.structuredContent as {
+        dossier?: {
+          deliverables: Array<{ kind: string; name: string }>;
+          deliverableReviews: Array<{ status: string; targetName: string }>;
+        };
+      }).dossier;
+      expect(dossier?.deliverables.some((d) => d.kind === 'document' && d.name === 'report.md')).toBe(true);
+      expect(dossier?.deliverableReviews[0]).toMatchObject({ status: 'defect', targetName: 'hero.png' });
+
+      const docRes = await client.callTool({ name: 'ui_text_results', arguments: { action: 'read_doc', id: resultId, docIndex: 0 } });
+      expect((docRes.structuredContent as { docPreview?: { text: string } }).docPreview?.text).toContain('全部完成');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('supports ui_text_results decide approve (no wake) and reject (requires note, sends feedback)', async () => {
+    const fx = createTestFixtureEnv();
+    const summariesDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const insertConv = summariesDb.prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, ?, '', 2, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+      );
+      const nowStr = new Date().toISOString();
+      insertConv.run('conv-free', '自由对话', nowStr, nowStr);
+      insertConv.run('conv-tkt', '受管工单对话', nowStr, nowStr);
+    } finally {
+      summariesDb.close();
+    }
+
+    const sendCalls: Array<{ url: string; body: string }> = [];
+    const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
+      const urlStr = String(url ?? '');
+      if (urlStr.includes('SendUserCascadeMessage')) {
+        sendCalls.push({ url: urlStr, body: String(init?.body ?? '') });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const freeId = 'c'.repeat(64);
+    const tktResultId = 'd'.repeat(64);
+    const ticket = srv.store.createTicket({
+      projectId: 'proj-1',
+      projectName: 'Demo',
+      title: '验收拍板测试',
+      goal: 'verify decide',
+    });
+    srv.store.updateTicketStage(ticket.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: 'conv-tkt' });
+
+    srv.store.raw.prepare(`INSERT INTO text_results
+      (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action)
+      VALUES(?,'proj-1','Demo','conv-free',NULL,1,'自由方案','摘要','请选 A 还是 B？',?,1)`)
+      .run(freeId, new Date().toISOString());
+    srv.store.raw.prepare(`INSERT INTO text_results
+      (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action)
+      VALUES(?,'proj-1','Demo','conv-tkt',?,1,'工单交付','摘要','已完成待验收',?,1)`)
+      .run(tktResultId, ticket.id, new Date().toISOString());
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'decide-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      // 自由对话 approve：仅标已通过/已阅/needs_action=0，绝不发送消息唤醒原会话
+      const freeApprove = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: freeId, decision: 'approve' },
+      });
+      expect(freeApprove.isError).toBeUndefined();
+      expect(sendCalls).toHaveLength(0);
+      const freeRow = srv.store.raw.prepare('SELECT decision, read_at, needs_action FROM text_results WHERE id=?').get(freeId) as {
+        decision: string; read_at: string | null; needs_action: number;
+      };
+      expect(freeRow.decision).toBe('approved');
+      expect(freeRow.read_at).toBeTruthy();
+      expect(freeRow.needs_action).toBe(0);
+
+      // reject 缺理由必须报错且不发消息
+      const missingReason = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: freeId, decision: 'reject', note: '   ' },
+      });
+      expect(missingReason.isError).toBe(true);
+      expect((missingReason.content as Array<{ text?: string }>)?.[0]?.text).toContain('评语和理由');
+      expect(sendCalls).toHaveLength(0);
+
+      // 自由对话 reject 带理由：发送退回消息并写入 rejected 与理由
+      const freeReject = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: freeId, decision: 'reject', note: '请改用双面 FPC 方案 B' },
+      });
+      expect(freeReject.isError).toBeUndefined();
+      expect(sendCalls).toHaveLength(1);
+      expect(sendCalls[0]?.body ?? '').toContain('请改用双面 FPC 方案 B');
+      const freeAfterReject = srv.store.raw.prepare('SELECT decision, decision_note FROM text_results WHERE id=?').get(freeId) as {
+        decision: string; decision_note: string;
+      };
+      expect(freeAfterReject).toMatchObject({ decision: 'rejected', decision_note: '请改用双面 FPC 方案 B' });
+
+      // 受管工单 reject：发回原 Worker 并将工单回到 working/active
+      sendCalls.length = 0;
+      const tktReject = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: tktResultId, decision: 'reject', note: '补充真机测试截图' },
+      });
+      expect(tktReject.isError).toBeUndefined();
+      expect(sendCalls).toHaveLength(1);
+      expect(sendCalls[0]?.body ?? '').toContain('补充真机测试截图');
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('working/active');
+
+      // 受管工单 approve：置 completed 且不唤醒原 Worker
+      sendCalls.length = 0;
+      const tktApprove = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: tktResultId, decision: 'approve' },
+      });
+      expect(tktApprove.isError).toBeUndefined();
+      expect(sendCalls).toHaveLength(0);
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('completed');
+
+      // H3: 已完成工单禁止直接退回唤醒 Worker
+      sendCalls.length = 0;
+      const rejectClosed = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: tktResultId, decision: 'reject', note: '完成后尝试直接退回' },
+      });
+      expect(rejectClosed.isError).toBe(true);
+      expect((rejectClosed.content as Array<{ text?: string }>)?.[0]?.text).toContain('终态');
+      expect(sendCalls).toHaveLength(0);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('blocks media-pending & historical approvals (H1/H2), locks visual_unavailable & dedupes audits (H5), and streams >64k message slices (M7)', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-h125';
+    const summariesDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const nowStr = new Date().toISOString();
+      summariesDb.prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, 'H125', '', 6, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+      ).run(convId, nowStr, nowStr);
+    } finally {
+      summariesDb.close();
+    }
+    const huge = '甲'.repeat(70_000);
+    const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(txDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(txDir, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date().toISOString(), content: huge }) + '\n',
+    );
+
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const ticket = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'H125工单', goal: 'guard' });
+    srv.store.updateTicketStage(ticket.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convId });
+    const att = srv.store.createAttention({ ticketId: ticket.id, conversationId: convId, question: '待确认', options: [] });
+    const step1Id = '1'.repeat(64);
+    const step3Id = '3'.repeat(64);
+    const nowIso = new Date().toISOString();
+    const ins = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    ins.run(step1Id, 'proj-1', 'Demo', convId, ticket.id, 1, '第1轮', '摘要1', '正文1', nowIso, 1);
+    ins.run(step3Id, 'proj-1', 'Demo', convId, ticket.id, 3, '第3轮', '摘要3', '正文3', nowIso, 1);
+
+    // 写入一条 pending 正式媒体审核
+    srv.store.raw.prepare(
+      `INSERT INTO media_reviews (id,ticket_id,conversation_id,project_id,file_path,fingerprint,title,mime,bytes,version,state,created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run('00000000-0000-4000-8000-000000000099', ticket.id, convId, 'proj-1', path.join(fx.root, 'a.png'), 'f'.repeat(64), 'a.png', 'image/png', 10, 1, 'pending', nowIso);
+
+    // 预置 visual_unavailable 记录
+    srv.store.upsertDeliverableReviews([{
+      resultId: step3Id,
+      ticketId: ticket.id,
+      conversationId: convId,
+      targetKey: 'image:0:hero.png',
+      targetName: 'hero.png',
+      kind: 'image',
+      sceneType: 'character',
+      status: 'visual_unavailable',
+      summary: '未授权路径',
+      issues: [],
+      model: 'flash',
+      auditorConversationId: null,
+    }]);
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'h125-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      // H1: 有待审正式媒体时交付验收台不得直接批准结束工单，attention 保持 pending
+      const blockedByMedia = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: step3Id, decision: 'approve' },
+      });
+      expect(blockedByMedia.isError).toBe(true);
+      expect((blockedByMedia.content as Array<{ text?: string }>)?.[0]?.text).toContain('待审图片和视频');
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('person/review');
+      expect(srv.store.getAttention(att.id)?.status).toBe('pending');
+
+      // 移除待审媒体后验证 H2: 历史报告（step 1）不得关闭工单或误批 step 3
+      srv.store.raw.prepare("UPDATE media_reviews SET state='approved' WHERE ticket_id=?").run(ticket.id);
+      const histApprove = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: step1Id, decision: 'approve' },
+      });
+      expect(histApprove.isError).toBe(true);
+      expect((histApprove.content as Array<{ text?: string }>)?.[0]?.text).toContain('历史轮次');
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('person/review');
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(step3Id) as { decision: string | null }).decision).toBeNull();
+
+      // H5: 禁止将 visual_unavailable 伪造覆写为 pass，且无 auditorConversationId 的重复提交必须去重
+      const auditArgs = {
+        conversationId: convId,
+        ticketId: ticket.id,
+        verdict: 'pass_offline',
+        recommendation: 'approve',
+        resultId: step3Id,
+        notes: '尝试覆写',
+        deliverableReviews: [{
+          targetKey: 'image:0:hero.png',
+          targetName: 'hero.png',
+          kind: 'image',
+          sceneType: 'character',
+          status: 'pass',
+          summary: '假称已看图',
+          issues: [],
+        }],
+        notifyMaster: false,
+      };
+      await client.callTool({ name: 'ticket_audit_evidence', arguments: auditArgs });
+      const reviews = srv.store.listDeliverableReviewsByResult(step3Id);
+      expect(reviews.find((r) => r.targetKey === 'image:0:hero.png')?.status).toBe('visual_unavailable');
+
+      const auditsAfterFirst = srv.store.listAuditsByConversation(convId, 10).length;
+      const dupRes = await client.callTool({ name: 'ticket_audit_evidence', arguments: auditArgs });
+      expect((dupRes.structuredContent as { deduplicated?: boolean }).deduplicated).toBe(true);
+      expect(srv.store.listAuditsByConversation(convId, 10).length).toBe(auditsAfterFirst);
+
+      // M7: 70,000 字长消息流式分片读取不发生二次静默截断
+      const p1 = (await client.callTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { conversationId: convId, fullMessageId: 'a-5', fullMessageOffset: 0 },
+      })).structuredContent as { fullMessage: { text: string; nextOffset: number; truncated: boolean; totalChars: number } };
+      expect(p1.fullMessage.truncated).toBe(true);
+      expect(p1.fullMessage.totalChars).toBe(70_000);
+      expect(p1.fullMessage.text.length).toBe(64_000);
+
+      const p2 = (await client.callTool({
+        name: 'ui_get_conversation_thread',
+        arguments: { conversationId: convId, fullMessageId: 'a-5', fullMessageOffset: p1.fullMessage.nextOffset },
+      })).structuredContent as { fullMessage: { text: string; nextOffset: number; truncated: boolean; totalChars: number } };
+      expect(p2.fullMessage.truncated).toBe(false);
+      expect(p1.fullMessage.text + p2.fullMessage.text).toBe(huge);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('R1: blocks approving older assignment step 3 when activeAssignment is B step 1 and avoids cross-assignment ack', async () => {
+    const fx = createTestFixtureEnv();
+    const convA = 'conv-r1-a';
+    const convB = 'conv-r1-b';
+    const nowStr = new Date().toISOString();
+    const summariesDb = new DatabaseSync(fx.summariesDbPath);
+    try {
+      const ins = summariesDb.prepare(
+        `INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+          status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+        ) VALUES (?, ?, '', ?, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+      );
+      ins.run(convA, '旧会话A', 4, nowStr, nowStr);
+      ins.run(convB, '当前会话B', 2, nowStr, nowStr);
+    } finally {
+      summariesDb.close();
+    }
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const ticket = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'R1工单', goal: 'r1' });
+    srv.store.updateTicketStage(ticket.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convA });
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convB });
+    const att = srv.store.createAttention({ ticketId: ticket.id, conversationId: convB, question: '请确认B', options: [] });
+    const a1 = 'a'.repeat(63) + '1';
+    const a3 = 'a'.repeat(63) + '3';
+    const b1 = 'b'.repeat(63) + '1';
+    const insRes = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    insRes.run(a1, 'proj-1', 'Demo', convA, ticket.id, 1, 'A1', 's', 'body', nowStr, 1);
+    insRes.run(a3, 'proj-1', 'Demo', convA, ticket.id, 3, 'A3', 's', 'body', nowStr, 1);
+    insRes.run(b1, 'proj-1', 'Demo', convB, ticket.id, 1, 'B1', 's', 'body', nowStr, 1);
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'r1-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const dA = ((await client.callTool({ name: 'ui_text_results', arguments: { action: 'dossier', id: a3 } })).structuredContent as { dossier: { isLatestTicketDelivery: boolean } }).dossier;
+      const dB = ((await client.callTool({ name: 'ui_text_results', arguments: { action: 'dossier', id: b1 } })).structuredContent as { dossier: { isLatestTicketDelivery: boolean } }).dossier;
+      expect(dA.isLatestTicketDelivery).toBe(false);
+      expect(dB.isLatestTicketDelivery).toBe(true);
+
+      const rej = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: a3, decision: 'approve' } });
+      expect(rej.isError).toBe(true);
+      expect((rej.content as Array<{ text?: string }>)?.[0]?.text).toContain('历史执行会话');
+
+      const rowB = srv.store.raw.prepare('SELECT read_at, needs_action FROM text_results WHERE id=?').get(b1) as { read_at: string | null; needs_action: number };
+      expect(rowB.read_at).toBeNull();
+      expect(rowB.needs_action).toBe(1);
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('person/review');
+      expect(srv.store.getAttention(att.id)?.status).toBe('pending');
+      expect(srv.store.getMetaValue('ack_conv:' + convA)).toBeNull();
+      expect(srv.store.getMetaValue('ack_conv:' + convB)).toBeNull();
+
+      // 批准当前有效会话 B Step 1 时不得批量确认旧会话 A 或清空 A 的未读报告
+      const okB = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: b1, decision: 'approve' } });
+      expect(okB.isError).toBeUndefined();
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('completed');
+      expect(srv.store.getMetaValue('ack_conv:' + convA)).toBeNull();
+      const rowA3 = srv.store.raw.prepare('SELECT read_at FROM text_results WHERE id=?').get(a3) as { read_at: string | null };
+      expect(rowA3.read_at).toBeNull();
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('R2: aborts reject when step 5 arrives during GetConversation and blocks resend on uncertain delivery', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-r2';
+    const baseMs = Date.now() - 10_000;
+    const baseIso = new Date(baseMs).toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, 'R2', '', 4, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    ).run(convId, baseIso, baseIso);
+    sdb.close();
+
+    let sendCalls = 0;
+    let simulateStep5 = true;
+    let simulate500 = false;
+    const step3Id = 'c'.repeat(63) + '3';
+    const step5Id = 'c'.repeat(63) + '5';
+    let srvRef!: ReturnType<typeof createSuperAgentServer>;
+    let ticketId = '';
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url ?? '');
+      if (u.includes('GetConversation')) {
+        if (simulateStep5) {
+          simulateStep5 = false;
+          const laterIso = new Date(baseMs + 5000).toISOString();
+          const wdb = new DatabaseSync(fx.summariesDbPath);
+          wdb.prepare('UPDATE conversation_summaries SET step_count=6, last_modified_time=? WHERE conversation_id=?').run(laterIso, convId);
+          wdb.close();
+          srvRef.store.raw.prepare(
+            'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+          ).run(step5Id, 'proj-1', 'Demo', convId, ticketId, 5, 'Step5', 's', 'b', laterIso, 1);
+        }
+        return new Response(JSON.stringify({ conversation: { status: 'CASCADE_RUN_STATUS_IDLE' } }), { status: 200 });
+      }
+      if (u.includes('SendUserCascadeMessage')) {
+        sendCalls += 1;
+        if (simulate500) return new Response('err', { status: 500 });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    srvRef = srv;
+    const ticket = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'R2工单', goal: 'r2' });
+    ticketId = ticket.id;
+    srv.store.updateTicketStage(ticket.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convId });
+    srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    ).run(step3Id, 'proj-1', 'Demo', convId, ticket.id, 3, 'Step3', 's', 'b', baseIso, 1);
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'r2-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const raced = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: step3Id, decision: 'reject', note: '退回第3步' },
+      });
+      expect(raced.isError).toBe(true);
+      expect(sendCalls).toBe(0);
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(step3Id) as { decision: string | null }).decision).toBeNull();
+      expect(srv.store.getTicket(ticket.id)?.stage).toBe('person/review');
+
+      // 模拟送达状态未知（500）：不标 rejected 且重复调用不重发
+      simulate500 = true;
+      const unc1 = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: step5Id, decision: 'reject', note: '退回第5步' },
+      });
+      expect(unc1.isError).toBe(true);
+      expect((unc1.content as Array<{ text?: string }>)?.[0]?.text).toContain('未知');
+      expect(sendCalls).toBe(1);
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(step5Id) as { decision: string | null }).decision).toBeNull();
+
+      const unc2 = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'decide', id: step5Id, decision: 'reject', note: '退回第5步' },
+      });
+      expect(unc2.isError).toBe(true);
+      expect(sendCalls).toBe(1);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('R3: enforces audit run identity, blocks batchless visual pass, rejects cross-report/stale/failed runs, and dedupes atomically', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-r3';
+    const nowStr = new Date().toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, 'R3', '', 4, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    ).run(convId, nowStr, nowStr);
+    sdb.close();
+
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const ticket = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'R3工单', goal: 'r3' });
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convId });
+    const resA = '1'.repeat(63) + 'a';
+    const resB = '2'.repeat(63) + 'b';
+    const insRes = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    insRes.run(resA, 'proj-1', 'Demo', convId, ticket.id, 1, '报告A', 's', 'b', nowStr, 0);
+    insRes.run(resB, 'proj-1', 'Demo', convId, ticket.id, 3, '报告B', 's', 'b', nowStr, 0);
+
+    const makeStub = (id: string, deepStatus: 'running' | 'failed') =>
+      srv.store.insertAudit({
+        id,
+        ticketId: ticket.id,
+        conversationId: convId,
+        verdict: 'incomplete',
+        notes: id,
+        auditTier: 'manual_rule',
+        deepStatus,
+        evidence: {
+          conversationId: convId, fileExists: false, totalSteps: 0, lastStepIndex: 1,
+          commands: [], modifiedFiles: [], errors: [], truncatedStepsCount: 0,
+          lastUserInput: '', lastAssistantReply: '', claimRisks: [], suggestedVerdict: 'incomplete',
+        },
+      });
+    const seedRun = (runId: string, stubId: string, runSeq: number, resultId: string, preparedTargets: Array<{ key: string; name: string; kind: 'image'; fingerprint: null }>) => {
+      srv.store.setMetaValue('audit_run_id:' + runId, JSON.stringify({
+        auditRunId: runId, stubAuditId: stubId, runSeq, projectId: 'proj-1', ticketId: ticket.id,
+        conversationId: convId, resultId, model: 'flash', createdAt: nowStr,
+        preparedTargets, preparedKeys: preparedTargets.map((p) => p.key), unavailableTargets: [],
+      }));
+    };
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'r3-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      // 1) 无批次提交视觉 pass 禁止写为 pass
+      await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId, ticketId: ticket.id, resultId: resA,
+          verdict: 'pass_offline', recommendation: 'approve', notes: '无批次尝试',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: 'ok', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(srv.store.listDeliverableReviewsByResult(resA)[0]?.status).toBe('visual_unavailable');
+
+      // 准备批次 1（绑定报告 A，runSeq=1）、批次 2（绑定报告 A，runSeq=2）、失败批次 F（runSeq=3）
+      makeStub('aud_stub_1', 'running');
+      makeStub('aud_stub_2', 'running');
+      makeStub('aud_stub_f', 'failed');
+      seedRun('run_1', 'aud_stub_1', 1, resA, [{ key: 'image:0:hero.png', name: 'hero.png', kind: 'image', fingerprint: null }]);
+      seedRun('run_2', 'aud_stub_2', 2, resA, [{ key: 'image:0:hero.png', name: 'hero.png', kind: 'image', fingerprint: null }]);
+      seedRun('run_f', 'aud_stub_f', 3, resA, [{ key: 'image:0:hero.png', name: 'hero.png', kind: 'image', fingerprint: null }]);
+
+      // 2) 用 A 的批次 run_1 回传报告 B 必须拒绝
+      const cross = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId, ticketId: ticket.id, auditRunId: 'run_1', resultId: resB,
+          verdict: 'pass_offline', recommendation: 'approve', notes: '跨报告',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: 'ok', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(cross.isError).toBe(true);
+      expect(srv.store.listDeliverableReviewsByResult(resB)).toHaveLength(0);
+
+      // 3) 相同批次 run_2 重复提交两次（仅落 1 条），且不得误完成仍 running 的 aud_stub_1
+      const payload2 = {
+        conversationId: convId, ticketId: ticket.id, auditRunId: 'run_2', resultId: resA,
+        verdict: 'pass_offline', recommendation: 'approve', notes: '同内容结论',
+        deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: '视觉通过', issues: [] }],
+        notifyMaster: false,
+      };
+      const first2 = await client.callTool({ name: 'ticket_audit_evidence', arguments: payload2 });
+      expect(first2.isError).toBeUndefined();
+      expect(srv.store.listDeliverableReviewsByResult(resA)[0]?.status).toBe('pass');
+      expect(srv.store.getAudit('aud_stub_1')?.deepStatus).toBe('running');
+      expect(srv.store.getAudit('aud_stub_2')?.deepStatus).toBe('completed');
+      const countAfterRun2 = srv.store.listAuditsByConversation(convId, 20).length;
+      const dup2 = await client.callTool({ name: 'ticket_audit_evidence', arguments: payload2 });
+      expect((dup2.structuredContent as { deduplicated?: boolean }).deduplicated).toBe(true);
+      expect(srv.store.listAuditsByConversation(convId, 20).length).toBe(countAfterRun2);
+
+      // 4) 不同有效批次（run_3 seq=4）内容完全相同，不得错误去重
+      makeStub('aud_stub_3', 'running');
+      seedRun('run_3', 'aud_stub_3', 4, resA, [{ key: 'image:0:hero.png', name: 'hero.png', kind: 'image', fingerprint: null }]);
+      const run3Res = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: { ...payload2, auditRunId: 'run_3' },
+      });
+      expect(run3Res.isError).toBeUndefined();
+      expect((run3Res.structuredContent as { deduplicated?: boolean }).deduplicated).toBeUndefined();
+      // makeStub('aud_stub_3', 'running') 新增 1 条存根，回传完成再新增 1 条审核记录
+      expect(srv.store.listAuditsByConversation(convId, 20).length).toBe(countAfterRun2 + 2);
+
+      // 5) 失败批次 run_f 和过期旧批次 run_1 晚到回传均必须拒绝，且不得覆盖 run_3 的通过结论
+      const failRes = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ...payload2, auditRunId: 'run_f',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'defect', summary: '失败覆盖', issues: [] }],
+        },
+      });
+      expect(failRes.isError).toBe(true);
+      const staleRes = await client.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          ...payload2, auditRunId: 'run_1',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'defect', summary: '过期覆盖', issues: [] }],
+        },
+      });
+      expect(staleRes.isError).toBe(true);
+      expect(srv.store.listDeliverableReviewsByResult(resA)[0]?.status).toBe('pass');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('R4: approving step 3 does not advance ack_conv over uningested host step 5 while allowing normal system tail', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-r4';
+    const tailConvId = 'conv-r4-tail';
+    const hostMs = Date.now() - 1_000;
+    const oldIso = new Date(hostMs - 10_000).toISOString();
+    const hostIso = new Date(hostMs).toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    const ins = sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', ?, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    );
+    ins.run(convId, 'R4', 6, hostIso, oldIso);
+    ins.run(tailConvId, 'R4Tail', 5, hostIso, oldIso);
+    sdb.close();
+
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const step3Id = '4'.repeat(63) + '3';
+    const tail3Id = '5'.repeat(63) + '3';
+    const insRes = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    insRes.run(step3Id, 'proj-1', 'Demo', convId, null, 3, '第3步', 's', 'b', oldIso, 1);
+    insRes.run(tail3Id, 'proj-1', 'Demo', tailConvId, null, 3, '尾随第3步', 's', 'b', oldIso, 0);
+    srv.store.setMetaValue('report_tail:' + tailConvId, '4/3');
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'r4-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const ok = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: step3Id, decision: 'approve' } });
+      expect(ok.isError).toBeUndefined();
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(step3Id) as { decision: string }).decision).toBe('approved');
+      // 宿主已到第 5 步（step_count=6，未入库），ack_conv 不得被推进到 hostMs
+      expect(Number(srv.store.getMetaValue('ack_conv:' + convId) ?? '0')).toBeLessThan(hostMs);
+
+      // 正常 SYSTEM_MESSAGE 尾随（report_tail=4/3, step_count=5）批准第 3 步可以推进 ack_conv
+      const okTail = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: tail3Id, decision: 'approve' } });
+      expect(okTail.isError).toBeUndefined();
+      expect(Number(srv.store.getMetaValue('ack_conv:' + tailConvId) ?? '0')).toBeGreaterThanOrEqual(hostMs);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('F1: blocks managed ticket approval over uningested host turn, keeps older reports non-approved, and allows system tail', async () => {
+    const fx = createTestFixtureEnv();
+    const convLag = 'conv-f1-lag';
+    const convBatch = 'conv-f1-batch';
+    const convTail = 'conv-f1-tail';
+    const hostMs = Date.now() - 1_000;
+    const oldIso = new Date(hostMs - 10_000).toISOString();
+    const hostIso = new Date(hostMs).toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    const ins = sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', ?, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    );
+    ins.run(convLag, 'F1滞后', 6, hostIso, oldIso);
+    ins.run(convBatch, 'F1多轮未读', 4, hostIso, oldIso);
+    ins.run(convTail, 'F1尾随', 5, hostIso, oldIso);
+    sdb.close();
+
+    const srv = createSuperAgentServer({ ...fx, env: {} });
+    const insRes = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    // a) 受管工单仅入库 Step 3，宿主已结束 Step 5（step_count=6）
+    const tLag = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1-A', goal: 'lag' });
+    srv.store.updateTicketStage(tLag.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tLag.id, conversationId: convLag });
+    const attLag = srv.store.createAttention({ ticketId: tLag.id, conversationId: convLag, question: '待确认A', options: [] });
+    const tQueued = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: '排队写入', goal: 'wait', stage: 'working/queued' });
+    srv.store.raw.prepare("INSERT INTO ticket_dispatches (ticket_id, access_mode, dispatch_state) VALUES (?, 'write', 'waiting')").run(tQueued.id);
+    const lag3 = '6'.repeat(63) + '3';
+    insRes.run(lag3, 'proj-1', 'Demo', convLag, tLag.id, 3, 'Lag3', 's', 'b', oldIso, 1);
+
+    // b) 同会话 Step 1 与 Step 3 均未读（step_count=4），仅批准最新轮次
+    const tBatch = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1-B', goal: 'batch' });
+    srv.store.updateTicketStage(tBatch.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tBatch.id, conversationId: convBatch });
+    const b1 = '7'.repeat(63) + '1';
+    const b3 = '7'.repeat(63) + '3';
+    insRes.run(b1, 'proj-1', 'Demo', convBatch, tBatch.id, 1, 'B1', 's', 'b', oldIso, 1);
+    insRes.run(b3, 'proj-1', 'Demo', convBatch, tBatch.id, 3, 'B3', 's', 'b', hostIso, 1);
+
+    // c) 正常 SYSTEM_MESSAGE 尾随（step_count=5, report_tail='4/3'）
+    const tTail = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1-C', goal: 'tail' });
+    srv.store.updateTicketStage(tTail.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tTail.id, conversationId: convTail });
+    const tail3 = '8'.repeat(63) + '3';
+    insRes.run(tail3, 'proj-1', 'Demo', convTail, tTail.id, 3, 'T3', 's', 'b', oldIso, 0);
+    srv.store.setMetaValue('report_tail:' + convTail, '4/3');
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'f1-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      // a) 三个批准入口都必须拦截，工单不 completed，pendingAttention 不解除，写入队列不推进，ack_conv 不推进
+      for (const call of [
+        client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: lag3, decision: 'approve' } }),
+        client.callTool({ name: 'ui_ticket_control', arguments: { action: 'approve', ticketId: tLag.id, conversationId: convLag } }),
+        client.callTool({ name: 'attention_resolve', arguments: { ticketId: tLag.id, conversationId: convLag, decision: 'approve', notifyWorker: false } }),
+      ]) {
+        const res = await call;
+        expect(res.isError).toBe(true);
+        expect((res.content as Array<{ text?: string }>)?.[0]?.text).toContain('更新轮次');
+      }
+      expect(srv.store.getTicket(tLag.id)?.stage).toBe('person/review');
+      expect(srv.store.getAttention(attLag.id)?.status).toBe('pending');
+      expect((srv.store.raw.prepare('SELECT dispatch_state FROM ticket_dispatches WHERE ticket_id=?').get(tQueued.id) as { dispatch_state: string }).dispatch_state).toBe('waiting');
+      expect(srv.store.getMetaValue('ack_conv:' + convLag)).toBeNull();
+
+      // b) 普通 ui_ticket_control(approve) 只将 Step 3 写 approved，Step 1 仅标已读
+      const okBatch = await client.callTool({ name: 'ui_ticket_control', arguments: { action: 'approve', ticketId: tBatch.id } });
+      expect(okBatch.isError).toBeUndefined();
+      const rowB1 = srv.store.raw.prepare('SELECT decision, read_at FROM text_results WHERE id=?').get(b1) as { decision: string | null; read_at: string | null };
+      const rowB3 = srv.store.raw.prepare('SELECT decision, read_at FROM text_results WHERE id=?').get(b3) as { decision: string | null; read_at: string | null };
+      expect(rowB1.decision).toBeNull();
+      expect(rowB1.read_at).toBeTruthy();
+      expect(rowB3.decision).toBe('approved');
+
+      // c) 正常系统通知尾随仍可完成最新有效工单
+      const okTail = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: tail3, decision: 'approve' } });
+      expect(okTail.isError).toBeUndefined();
+      expect(srv.store.getTicket(tTail.id)?.stage).toBe('completed');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('F2: preserves concurrent person/attention and new pendingAttention added during SendUserCascadeMessage', async () => {
+    const fx = createTestFixtureEnv();
+    const convA = 'conv-f2-a';
+    const convB = 'conv-f2-b';
+    const convC = 'conv-f2-c';
+    const baseIso = new Date(Date.now() - 5_000).toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    const ins = sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', 4, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    );
+    ins.run(convA, 'F2A', baseIso, baseIso);
+    ins.run(convB, 'F2B', baseIso, baseIso);
+    ins.run(convC, 'F2C', baseIso, baseIso);
+    sdb.close();
+
+    let srvRef!: ReturnType<typeof createSuperAgentServer>;
+    let mode: 'stage_and_att' | 'att_only' | 'normal' = 'stage_and_att';
+    let tAId = '';
+    let tBId = '';
+    let newAttAId = '';
+    let newAttBId = '';
+    const sentByConv = new Map<string, number>();
+
+    const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
+      const u = String(url ?? '');
+      if (u.includes('GetConversation')) {
+        return new Response(JSON.stringify({ conversation: { status: 'CASCADE_RUN_STATUS_IDLE' } }), { status: 200 });
+      }
+      if (u.includes('SendUserCascadeMessage')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { cascadeId?: string };
+        const cid = parsed.cascadeId ?? '';
+        sentByConv.set(cid, (sentByConv.get(cid) ?? 0) + 1);
+        if (mode === 'stage_and_att') {
+          srvRef.store.updateTicketStage(tAId, 'person/attention', undefined, 'decision');
+          newAttAId = srvRef.store.createAttention({ ticketId: tAId, conversationId: convA, question: '并发新拍板A', options: [] }).id;
+        } else if (mode === 'att_only') {
+          newAttBId = srvRef.store.createAttention({ ticketId: tBId, conversationId: convB, question: '同阶段新拍板B', options: [] }).id;
+        }
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    srvRef = srv;
+    const insRes = srv.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    const tA = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F2-A', goal: 'a' });
+    tAId = tA.id;
+    srv.store.updateTicketStage(tA.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tA.id, conversationId: convA });
+    const rA = '9'.repeat(63) + 'a';
+    insRes.run(rA, 'proj-1', 'Demo', convA, tA.id, 3, 'RA', 's', 'b', baseIso, 1);
+
+    const tB = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F2-B', goal: 'b' });
+    tBId = tB.id;
+    srv.store.updateTicketStage(tB.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tB.id, conversationId: convB });
+    const rB = '9'.repeat(63) + 'b';
+    insRes.run(rB, 'proj-1', 'Demo', convB, tB.id, 3, 'RB', 's', 'b', baseIso, 1);
+
+    const tC = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F2-C', goal: 'c' });
+    srv.store.updateTicketStage(tC.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tC.id, conversationId: convC });
+    const oldAttC = srv.store.createAttention({ ticketId: tC.id, conversationId: convC, question: '原有问题C', options: [] });
+    const rC = '9'.repeat(63) + 'c';
+    insRes.run(rC, 'proj-1', 'Demo', convC, tC.id, 3, 'RC', 's', 'b', baseIso, 1);
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'f2-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      // a) 投递期间工单转为 person/attention 并新增 pendingAttention -> 必须保留新状态与新问题，不标 rejected，不自动重发
+      mode = 'stage_and_att';
+      const driftA = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: rA, decision: 'reject', note: '退回A' } });
+      expect(driftA.isError).toBe(true);
+      expect((driftA.content as Array<{ text?: string }>)?.[0]?.text).toContain('并发变化');
+      expect(sentByConv.get(convA)).toBe(1);
+      expect(srv.store.getTicket(tA.id)?.stage).toBe('person/attention');
+      expect(srv.store.getAttention(newAttAId)?.status).toBe('pending');
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(rA) as { decision: string | null }).decision).toBeNull();
+      expect(srv.store.listActivityEvents({ conversationId: convA, limit: 5 }).some((e) => e.payload.controlAction === 'reject_concurrent_drift')).toBe(true);
+
+      // 再次调用同理由命中防重复键，不得再次发送 HTTP 消息
+      const retryA = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: rA, decision: 'reject', note: '退回A' } });
+      expect(retryA.isError).toBe(true);
+      expect(sentByConv.get(convA)).toBe(1);
+
+      // b) 仅新增 pendingAttention 但阶段未变 -> 仍须识别集合变化并保留新问题 pending
+      mode = 'att_only';
+      const driftB = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: rB, decision: 'reject', note: '退回B' } });
+      expect(driftB.isError).toBe(true);
+      expect(sentByConv.get(convB)).toBe(1);
+      expect(srv.store.getTicket(tB.id)?.stage).toBe('person/review');
+      expect(srv.store.getAttention(newAttBId)?.status).toBe('pending');
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(rB) as { decision: string | null }).decision).toBeNull();
+
+      // c) 无并发变化时，正常退回进入 working/active，并关闭基线内旧待拍板
+      mode = 'normal';
+      const okC = await client.callTool({ name: 'ui_text_results', arguments: { action: 'decide', id: rC, decision: 'reject', note: '退回C' } });
+      expect(okC.isError).toBeUndefined();
+      expect(sentByConv.get(convC)).toBe(1);
+      expect(srv.store.getTicket(tC.id)?.stage).toBe('working/active');
+      expect(srv.store.getAttention(oldAttC.id)?.status).toBe('resolved');
+      expect((srv.store.raw.prepare('SELECT decision FROM text_results WHERE id=?').get(rC) as { decision: string | null }).decision).toBe('rejected');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('F3: rejects unattributed visual pass when a visual batch is running, supports unique auditorConversationId, and dedupes across two DB connections', async () => {
+    const fx = createTestFixtureEnv();
+    const convId = 'conv-f3';
+    const convNoBatch = 'conv-f3-nobatch';
+    const nowStr = new Date().toISOString();
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    const ins = sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', 4, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    );
+    ins.run(convId, 'F3', nowStr, nowStr);
+    ins.run(convNoBatch, 'F3NoBatch', nowStr, nowStr);
+    sdb.close();
+
+    const srv1 = createSuperAgentServer({ ...fx, env: {} });
+    const srv2 = createSuperAgentServer({ ...fx, env: {} });
+    const ticket = srv1.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F3工单', goal: 'f3' });
+    srv1.store.createAssignment({ projectId: 'proj-1', ticketId: ticket.id, conversationId: convId });
+    const resMain = 'f'.repeat(63) + '1';
+    const resNoBatch = 'f'.repeat(63) + '2';
+    const insRes = srv1.store.raw.prepare(
+      'INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    insRes.run(resMain, 'proj-1', 'Demo', convId, ticket.id, 3, '主报告', 's', 'b', nowStr, 0);
+    insRes.run(resNoBatch, 'proj-1', 'Demo', convNoBatch, null, 1, '无批次报告', 's', 'b', nowStr, 0);
+
+    const makeStub = (id: string, audConvId: string | null) =>
+      srv1.store.insertAudit({
+        id, ticketId: ticket.id, conversationId: convId, verdict: 'incomplete', notes: id,
+        auditTier: 'manual_rule', deepStatus: 'running', auditorConversationId: audConvId,
+        evidence: {
+          conversationId: convId, fileExists: false, totalSteps: 0, lastStepIndex: 3,
+          commands: [], modifiedFiles: [], errors: [], truncatedStepsCount: 0,
+          lastUserInput: '', lastAssistantReply: '', claimRisks: [], suggestedVerdict: 'incomplete',
+        },
+      });
+    const seedRun = (runId: string, stubId: string, runSeq: number, audConvId: string) => {
+      const json = JSON.stringify({
+        auditRunId: runId, stubAuditId: stubId, runSeq, projectId: 'proj-1', ticketId: ticket.id,
+        conversationId: convId, auditorConversationId: audConvId, resultId: resMain, model: 'flash', createdAt: nowStr,
+        preparedTargets: [{ key: 'image:0:hero.png', name: 'hero.png', kind: 'image', fingerprint: null }],
+        preparedKeys: ['image:0:hero.png'], unavailableTargets: [],
+      });
+      srv1.store.setMetaValue('audit_run_id:' + runId, json);
+      srv1.store.setMetaValue('audit_run_id:' + stubId, json);
+      srv1.store.setMetaValue('audit_run_conv:' + convId, json);
+      srv1.store.setMetaValue('audit_run_aud:' + audConvId, json);
+      const rawIds = srv1.store.getMetaValue('audit_run_aud_ids:' + audConvId);
+      const ids = rawIds ? (JSON.parse(rawIds) as string[]) : [];
+      if (!ids.includes(runId)) ids.push(runId);
+      srv1.store.setMetaValue('audit_run_aud_ids:' + audConvId, JSON.stringify(ids));
+    };
+
+    const [a1, b1] = InMemoryTransport.createLinkedPair();
+    const [a2, b2] = InMemoryTransport.createLinkedPair();
+    const c1 = new Client({ name: 'f3-1', version: '1' }, {});
+    const c2 = new Client({ name: 'f3-2', version: '1' }, {});
+    await Promise.all([srv1.mcpServer.connect(b1), c1.connect(a1), srv2.mcpServer.connect(b2), c2.connect(a2)]);
+    try {
+      // b) 暂无任何批次时提交视觉 pass 降级为 visual_unavailable
+      await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convNoBatch, resultId: resNoBatch,
+          verdict: 'pass_offline', recommendation: 'approve', notes: '无批次',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: 'ok', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(srv1.store.listDeliverableReviewsByResult(resNoBatch)[0]?.status).toBe('visual_unavailable');
+
+      // a) 有运行中视觉批次 run_vis_2 时，无任何审核身份回传 pass 必须拒绝，运行批次保持 running 且不写 pass
+      makeStub('aud_vis_2', 'aud-conv-vis-2');
+      seedRun('run_vis_2', 'aud_vis_2', 2, 'aud-conv-vis-2');
+      const unauthPass = await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId, ticketId: ticket.id,
+          verdict: 'pass_offline', recommendation: 'approve', notes: '无身份借用',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: '冒充通过', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(unauthPass.isError).toBe(true);
+      expect(srv1.store.getAudit('aud_vis_2')?.deepStatus).toBe('running');
+      expect(srv1.store.listDeliverableReviewsByResult(resMain)).toHaveLength(0);
+
+      // d) 省略 auditRunId，显式提供唯一匹配的 auditorConversationId 允许兼容完成
+      const compatOk = await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId, ticketId: ticket.id, auditorConversationId: 'aud-conv-vis-2',
+          verdict: 'pass_offline', recommendation: 'approve', notes: '唯一 auditorConversationId',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: '已看图通过', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(compatOk.isError).toBeUndefined();
+      expect(srv1.store.getAudit('aud_vis_2')?.deepStatus).toBe('completed');
+      expect(srv1.store.listDeliverableReviewsByResult(resMain)[0]?.status).toBe('pass');
+
+      // 同一 auditorConversationId 绑定两个运行中批次时拒绝歧义回传
+      makeStub('aud_amb_1', 'aud-conv-amb');
+      makeStub('aud_amb_2', 'aud-conv-amb');
+      seedRun('run_amb_1', 'aud_amb_1', 3, 'aud-conv-amb');
+      seedRun('run_amb_2', 'aud_amb_2', 4, 'aud-conv-amb');
+      const ambig = await c1.callTool({
+        name: 'ticket_audit_evidence',
+        arguments: {
+          conversationId: convId, ticketId: ticket.id, auditorConversationId: 'aud-conv-amb',
+          verdict: 'pass_offline', recommendation: 'approve', notes: '歧义会话',
+          deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: 'ok', issues: [] }],
+          notifyMaster: false,
+        },
+      });
+      expect(ambig.isError).toBe(true);
+      expect(srv1.store.getAudit('aud_amb_1')?.deepStatus).toBe('running');
+      expect(srv1.store.getAudit('aud_amb_2')?.deepStatus).toBe('running');
+
+      // c) + e) 显式 auditRunId 由两个独立数据库连接并发提交 -> 仅写 1 条正式审核结果
+      makeStub('aud_dual_1', 'aud-conv-dual');
+      seedRun('run_dual_1', 'aud_dual_1', 5, 'aud-conv-dual');
+      const dualArgs = {
+        conversationId: convId, ticketId: ticket.id, auditRunId: 'run_dual_1', resultId: resMain,
+        verdict: 'pass_offline', recommendation: 'approve', notes: '双连接并发提交',
+        deliverableReviews: [{ targetKey: 'image:0:hero.png', targetName: 'hero.png', kind: 'image', sceneType: 'character', status: 'pass', summary: '并发通过', issues: [] }],
+        notifyMaster: false,
+      };
+      const [r1, r2] = await Promise.all([
+        c1.callTool({ name: 'ticket_audit_evidence', arguments: dualArgs }),
+        c2.callTool({ name: 'ticket_audit_evidence', arguments: dualArgs }),
+      ]);
+      expect(r1.isError).toBeUndefined();
+      expect(r2.isError).toBeUndefined();
+      const dedupeFlags = [
+        Boolean((r1.structuredContent as { deduplicated?: boolean })?.deduplicated),
+        Boolean((r2.structuredContent as { deduplicated?: boolean })?.deduplicated),
+      ].sort();
+      expect(dedupeFlags).toEqual([false, true]);
+      const dualRows = srv1.store
+        .listAuditsByConversation(convId, 30)
+        .filter((x) => x.auditTier === 'deep_ai' && x.notes.includes('双连接并发提交'));
+      expect(dualRows).toHaveLength(1);
+      expect(srv1.store.getAudit('aud_dual_1')?.deepStatus).toBe('completed');
+    } finally {
+      await Promise.all([c1.close(), c2.close()]);
+      await Promise.all([srv1.close(), srv2.close()]);
+    }
+  });
+
+  it('F1-B: blocks approval when host summary is missing or worker is running without text_results, while allowing idle formal worker reports', async () => {
+    const fx = createTestFixtureEnv();
+    const sentMessages: Array<{ cascadeId: string; text: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/SendUserCascadeMessage')) {
+        const items = (body.items as Array<{ text?: string }>) ?? [];
+        sentMessages.push({ cascadeId: String(body.cascadeId ?? ''), text: items[0]?.text ?? '' });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }), { status: 200 });
+    };
+
+    const convMissing = 'conv-f1b-missing';
+    const convRunning = 'conv-f1b-running';
+    const convIdleCtrl = 'conv-f1b-idle-ctrl';
+    const convIdleAtt = 'conv-f1b-idle-att';
+    const hostMs = Date.now() - 1_000;
+    const oldIso = new Date(hostMs - 10_000).toISOString();
+    const hostIso = new Date(hostMs).toISOString();
+
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    const insConv = sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', ?, ?, '[]', ?, 'proj-1', '', ?, 0, ?)`,
+    );
+    // 场景 A：convMissing 故意不写入 conversation_summaries
+    // 场景 B：convRunning 处于运行中且无 text_results
+    insConv.run(convRunning, 'F1B运行中', 2, hostIso, 'CASCADE_RUN_STATUS_RUNNING', 1, oldIso);
+    // 兼容场景：宿主空闲、无 text_results、仅正式 worker_report(ready)
+    insConv.run(convIdleCtrl, 'F1B空闲UI', 2, hostIso, 'CASCADE_RUN_STATUS_IDLE', 0, oldIso);
+    insConv.run(convIdleAtt, 'F1B空闲Att', 2, hostIso, 'CASCADE_RUN_STATUS_IDLE', 0, oldIso);
+    sdb.close();
+
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42999', ANTIGRAVITY_CSRF_TOKEN: 'csrf-f1b' },
+      fetchImpl,
+    });
+
+    const tQueued = srv.store.createTicket({
+      projectId: 'proj-1',
+      projectName: 'Demo',
+      title: '排队写入F1B',
+      goal: 'wait',
+      stage: 'working/queued',
+    });
+    srv.store.raw
+      .prepare("INSERT INTO ticket_dispatches (ticket_id, access_mode, dispatch_state) VALUES (?, 'write', 'waiting')")
+      .run(tQueued.id);
+
+    // 场景 A：有效 Assignment + 已有 text_results + pendingAttention + 宿主摘要缺失
+    const tMissing = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1B-A', goal: 'missing' });
+    srv.store.updateTicketStage(tMissing.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tMissing.id, conversationId: convMissing });
+    const attMissing = srv.store.createAttention({ ticketId: tMissing.id, conversationId: convMissing, question: '待确认A', options: [] });
+    const resMissing = '9'.repeat(63) + '1';
+    srv.store.raw
+      .prepare('INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(resMissing, 'proj-1', 'Demo', convMissing, tMissing.id, 1, 'M1', 's', 'b', oldIso, 1);
+
+    // 场景 B：有效 Assignment + 宿主运行中 + 无 text_results + pendingAttention
+    const tRunning = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1B-B', goal: 'running' });
+    srv.store.updateTicketStage(tRunning.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tRunning.id, conversationId: convRunning });
+    const attRunning = srv.store.createAttention({ ticketId: tRunning.id, conversationId: convRunning, question: '待确认B', options: [] });
+
+    // 合法无文字报告兼容场景
+    const tIdleCtrl = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1B-Idle-Ctrl', goal: 'ok1' });
+    srv.store.updateTicketStage(tIdleCtrl.id, 'working/active');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tIdleCtrl.id, conversationId: convIdleCtrl });
+
+    const tIdleAtt = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1B-Idle-Att', goal: 'ok2' });
+    srv.store.updateTicketStage(tIdleAtt.id, 'working/active');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tIdleAtt.id, conversationId: convIdleAtt });
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'f1b-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const assertBlockedInvariants = (
+        ticketId: string,
+        attId: string,
+        convId: string,
+        reportId?: string,
+      ) => {
+        expect(srv.store.getTicket(ticketId)?.stage).toBe('person/review');
+        expect(srv.store.getAttention(attId)?.status).toBe('pending');
+        expect(
+          (srv.store.raw.prepare('SELECT dispatch_state FROM ticket_dispatches WHERE ticket_id=?').get(tQueued.id) as { dispatch_state: string }).dispatch_state,
+        ).toBe('waiting');
+        expect(srv.store.getMetaValue('ack_conv:' + convId)).toBeNull();
+        expect(sentMessages).toHaveLength(0);
+        expect(
+          (srv.store.raw.prepare('SELECT count(*) n FROM bridge_deliveries').get() as { n: number }).n,
+        ).toBe(0);
+        if (reportId) {
+          const row = srv.store.raw
+            .prepare('SELECT decision, read_at FROM text_results WHERE id=?')
+            .get(reportId) as { decision: string | null; read_at: string | null };
+          expect(row.decision).toBeNull();
+          expect(row.read_at).toBeNull();
+        }
+      };
+
+      // 1) 宿主摘要缺失 + 已有文字报告 -> ui_ticket_control(approve) 拒绝
+      const rA1 = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: tMissing.id, conversationId: convMissing },
+      });
+      expect(rA1.isError).toBe(true);
+      expect((rA1.content as Array<{ text?: string }>)?.[0]?.text).toContain('宿主状态摘要');
+      assertBlockedInvariants(tMissing.id, attMissing.id, convMissing, resMissing);
+
+      // 2) 宿主摘要缺失 + 已有文字报告 -> attention_resolve(approve) 拒绝
+      const rA2 = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { ticketId: tMissing.id, conversationId: convMissing, decision: 'approve', notifyWorker: false },
+      });
+      expect(rA2.isError).toBe(true);
+      expect((rA2.content as Array<{ text?: string }>)?.[0]?.text).toContain('宿主状态摘要');
+      assertBlockedInvariants(tMissing.id, attMissing.id, convMissing, resMissing);
+
+      // 3) Worker 运行中 + 无文字报告 -> ui_ticket_control(approve) 拒绝
+      const rB1 = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: tRunning.id, conversationId: convRunning },
+      });
+      expect(rB1.isError).toBe(true);
+      expect((rB1.content as Array<{ text?: string }>)?.[0]?.text).toContain('运行中');
+      assertBlockedInvariants(tRunning.id, attRunning.id, convRunning);
+
+      // 4) Worker 运行中 + 无文字报告 -> attention_resolve(approve) 拒绝
+      const rB2 = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { ticketId: tRunning.id, conversationId: convRunning, decision: 'approve', notifyWorker: false },
+      });
+      expect(rB2.isError).toBe(true);
+      expect((rB2.content as Array<{ text?: string }>)?.[0]?.text).toContain('运行中');
+      assertBlockedInvariants(tRunning.id, attRunning.id, convRunning);
+
+      // 6) 合法宿主空闲且无 text_results 的正式 worker_report(ready) 仍可完成验收且不唤醒 Worker
+      const wr1 = await client.callTool({
+        name: 'worker_report',
+        arguments: { conversationId: convIdleCtrl, ticketId: tIdleCtrl.id, kind: 'ready', summary: '无文字报告正式交付1' },
+      });
+      expect(wr1.isError).not.toBe(true);
+      const okCtrl = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: tIdleCtrl.id },
+      });
+      expect(okCtrl.isError).toBeUndefined();
+      expect(srv.store.getTicket(tIdleCtrl.id)?.stage).toBe('completed');
+      expect(sentMessages).toHaveLength(0);
+
+      const wr2 = await client.callTool({
+        name: 'worker_report',
+        arguments: { conversationId: convIdleAtt, ticketId: tIdleAtt.id, kind: 'ready', summary: '无文字报告正式交付2' },
+      });
+      expect(wr2.isError).not.toBe(true);
+      const okAtt = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { ticketId: tIdleAtt.id, conversationId: convIdleAtt, decision: 'approve', notifyWorker: false },
+      });
+      expect(okAtt.isError).toBeUndefined();
+      expect(srv.store.getTicket(tIdleAtt.id)?.stage).toBe('completed');
+      expect(sentMessages).toHaveLength(0);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('F1-B consistency 1: rejects CASCADE_RUN_STATUS_UNKNOWN uniformly across dossier and all three approval entrypoints', async () => {
+    const fx = createTestFixtureEnv();
+    const sentMessages: Array<{ cascadeId: string; text: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/SendUserCascadeMessage')) {
+        const items = (body.items as Array<{ text?: string }>) ?? [];
+        sentMessages.push({ cascadeId: String(body.cascadeId ?? ''), text: items[0]?.text ?? '' });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }), { status: 200 });
+    };
+
+    const convId = 'conv-f1b-unknown';
+    const hostMs = Date.now() - 1_000;
+    const oldIso = new Date(hostMs - 10_000).toISOString();
+    const hostIso = new Date(hostMs).toISOString();
+
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', 4, ?, '[]', 'CASCADE_RUN_STATUS_UNKNOWN', 'proj-1', '', 0, 0, ?)`,
+    ).run(convId, 'F1B未知状态', hostIso, oldIso);
+    sdb.close();
+
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:43001', ANTIGRAVITY_CSRF_TOKEN: 'csrf-f1b-unk' },
+      fetchImpl,
+    });
+
+    const tQueued = srv.store.createTicket({
+      projectId: 'proj-1',
+      projectName: 'Demo',
+      title: '排队写入UNKNOWN',
+      goal: 'wait',
+      stage: 'working/queued',
+    });
+    srv.store.raw
+      .prepare("INSERT INTO ticket_dispatches (ticket_id, access_mode, dispatch_state) VALUES (?, 'write', 'waiting')")
+      .run(tQueued.id);
+
+    const tUnknown = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: 'F1B-UNKNOWN', goal: 'unk' });
+    srv.store.updateTicketStage(tUnknown.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: tUnknown.id, conversationId: convId });
+    const attUnknown = srv.store.createAttention({ ticketId: tUnknown.id, conversationId: convId, question: '待拍板UNKNOWN', options: [] });
+    const resUnknown = 'a'.repeat(63) + '3';
+    srv.store.raw
+      .prepare('INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(resUnknown, 'proj-1', 'Demo', convId, tUnknown.id, 3, 'U3', 's', 'b', hostIso, 1);
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'f1b-unknown-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const dossier = await client.callTool({
+        name: 'ui_text_results',
+        arguments: { action: 'dossier', id: resUnknown },
+      });
+      expect(dossier.isError).toBeUndefined();
+      expect(
+        (dossier.structuredContent as { dossier: { isLatestTicketDelivery: boolean } }).dossier
+          .isLatestTicketDelivery,
+      ).toBe(false);
+
+      const assertUnknownInvariants = () => {
+        expect(srv.store.getTicket(tUnknown.id)?.stage).toBe('person/review');
+        expect(srv.store.getAttention(attUnknown.id)?.status).toBe('pending');
+        expect(
+          (srv.store.raw.prepare('SELECT dispatch_state FROM ticket_dispatches WHERE ticket_id=?').get(tQueued.id) as { dispatch_state: string }).dispatch_state,
+        ).toBe('waiting');
+        expect(srv.store.getMetaValue('ack_conv:' + convId)).toBeNull();
+        expect((srv.store.raw.prepare('SELECT count(*) n FROM bridge_deliveries').get() as { n: number }).n).toBe(0);
+        expect(sentMessages).toHaveLength(0);
+        const row = srv.store.raw
+          .prepare('SELECT read_at, decision FROM text_results WHERE id=?')
+          .get(resUnknown) as { read_at: string | null; decision: string | null };
+        expect(row.read_at).toBeNull();
+        expect(row.decision).toBeNull();
+      };
+
+      for (const call of [
+        { name: 'ui_text_results', arguments: { action: 'decide', id: resUnknown, decision: 'approve' } },
+        { name: 'ui_ticket_control', arguments: { action: 'approve', ticketId: tUnknown.id } },
+        { name: 'attention_resolve', arguments: { decision: 'approve', ticketId: tUnknown.id, notifyWorker: false } },
+      ]) {
+        const res = await client.callTool(call);
+        expect(res.isError).toBe(true);
+        assertUnknownInvariants();
+      }
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('F1-B consistency 2: blocks ticketId-only approval of rebound old ticket while allowing never-bound historical ticket', async () => {
+    const fx = createTestFixtureEnv();
+    const sentMessages: Array<{ cascadeId: string; text: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (u.endsWith('/SendUserCascadeMessage')) {
+        const items = (body.items as Array<{ text?: string }>) ?? [];
+        sentMessages.push({ cascadeId: String(body.cascadeId ?? ''), text: items[0]?.text ?? '' });
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ conversation: { state: { runState: 'RUN_STATE_IDLE' } } }), { status: 200 });
+    };
+
+    const convId = 'conv-f1b-rebind';
+    const hostMs = Date.now() - 1_000;
+    const oldIso = new Date(hostMs - 10_000).toISOString();
+    const hostIso = new Date(hostMs).toISOString();
+
+    const sdb = new DatabaseSync(fx.summariesDbPath);
+    sdb.prepare(
+      `INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time, workspace_uris,
+        status, project_id, parent_conversation_id, not_fully_idle, killed, last_user_input_time
+      ) VALUES (?, ?, '', 4, ?, '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, 0, ?)`,
+    ).run(convId, 'F1B改绑会话', hostIso, oldIso);
+    sdb.close();
+
+    const srv = createSuperAgentServer({
+      ...fx,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:43002', ANTIGRAVITY_CSRF_TOKEN: 'csrf-f1b-rebind' },
+      fetchImpl,
+    });
+
+    const tQueued = srv.store.createTicket({
+      projectId: 'proj-1',
+      projectName: 'Demo',
+      title: '排队写入REBIND',
+      goal: 'wait',
+      stage: 'working/queued',
+    });
+    srv.store.raw
+      .prepare("INSERT INTO ticket_dispatches (ticket_id, access_mode, dispatch_state) VALUES (?, 'write', 'waiting')")
+      .run(tQueued.id);
+
+    const t1 = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: '旧工单T1', goal: 't1' });
+    srv.store.updateTicketStage(t1.id, 'person/review');
+    srv.store.createAssignment({ projectId: 'proj-1', ticketId: t1.id, conversationId: convId });
+    const resT1 = 'b'.repeat(63) + '3';
+    srv.store.raw
+      .prepare('INSERT INTO text_results (id,project_id,project_name,conversation_id,ticket_id,step,title,excerpt,body,finished_at,needs_action) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(resT1, 'proj-1', 'Demo', convId, t1.id, 3, 'T1-S3', 's', 'b', hostIso, 1);
+    srv.store.insertReport({
+      ticketId: t1.id,
+      conversationId: convId,
+      kind: 'ready',
+      summary: 'T1 ready',
+      source: 'worker_tool',
+    });
+    const attT1 = srv.store.createAttention({ ticketId: t1.id, conversationId: convId, question: 'T1待拍板', options: [] });
+
+    // 正常改绑会话 C 到 T2：T1.activeAssignmentId 被清空且 listAssignmentsByTicket(T1) 为空
+    const t2 = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: '新工单T2', goal: 't2' });
+    srv.store.upsertAssignmentForConversation({ projectId: 'proj-1', ticketId: t2.id, conversationId: convId });
+    expect(srv.store.getTicket(t1.id)?.activeAssignmentId).toBeNull();
+    expect(srv.store.listAssignmentsByTicket(t1.id)).toEqual([]);
+
+    // 合法历史未绑定工单（从未绑定任何 Worker）
+    const tUnbound = srv.store.createTicket({ projectId: 'proj-1', projectName: 'Demo', title: '历史未绑定', goal: 'legacy' });
+    srv.store.updateTicketStage(tUnbound.id, 'person/review');
+
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'f1b-rebind-test', version: '1' }, {});
+    await Promise.all([srv.mcpServer.connect(b), client.connect(a)]);
+    try {
+      const assertReboundInvariants = () => {
+        expect(srv.store.getTicket(t1.id)?.stage).toBe('person/review');
+        expect(srv.store.getAttention(attT1.id)?.status).toBe('pending');
+        expect(
+          (srv.store.raw.prepare('SELECT dispatch_state FROM ticket_dispatches WHERE ticket_id=?').get(tQueued.id) as { dispatch_state: string }).dispatch_state,
+        ).toBe('waiting');
+        expect((srv.store.raw.prepare('SELECT count(*) n FROM bridge_deliveries').get() as { n: number }).n).toBe(0);
+        expect(sentMessages).toHaveLength(0);
+        expect(srv.store.getMetaValue('ack_conv:' + convId)).toBeNull();
+        const row = srv.store.raw
+          .prepare('SELECT read_at, decision FROM text_results WHERE id=?')
+          .get(resT1) as { read_at: string | null; decision: string | null };
+        expect(row.read_at).toBeNull();
+        expect(row.decision).toBeNull();
+      };
+
+      // 两个入口均不传 conversationId，仅传旧 ticketId
+      const rCtrl = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: t1.id },
+      });
+      expect(rCtrl.isError).toBe(true);
+      assertReboundInvariants();
+
+      const rAtt = await client.callTool({
+        name: 'attention_resolve',
+        arguments: { decision: 'approve', ticketId: t1.id, notifyWorker: false },
+      });
+      expect(rAtt.isError).toBe(true);
+      assertReboundInvariants();
+
+      // 从未绑定过 Worker 的合法历史工单仍可正常通过
+      const rUnbound = await client.callTool({
+        name: 'ui_ticket_control',
+        arguments: { action: 'approve', ticketId: tUnbound.id },
+      });
+      expect(rUnbound.isError).toBeUndefined();
+      expect(srv.store.getTicket(tUnbound.id)?.stage).toBe('completed');
     } finally {
       await client.close();
       await srv.close();

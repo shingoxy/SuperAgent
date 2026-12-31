@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { recordIoMetric } from './io-metrics.js';
+import { sanitizeTeamMemoryUserConfig } from './team-memory-config.js';
+import type { TeamMemoryUserConfig } from './team-memory-types.js';
 import type {
   AuditorCleanupPolicy,
   AutoAuditPolicy,
@@ -26,6 +28,10 @@ interface PersistedSettingsFile {
   autoTextSummary?: boolean;
   summaryEnabledAt?: string | null;
   summaryModel?: string;
+  visualAuditModel?: string | null;
+  autoVisualAuditForTickets?: boolean;
+  autoAuditProjectDirectTickets?: boolean;
+  authorizedMediaDirs?: string[];
   memoryConsent?: MemoryConsentStatus;
   memoryConsentAt?: string | null;
   memoryStorageDir?: string | null;
@@ -38,11 +44,16 @@ interface PersistedSettingsFile {
   maxAutoReviseRounds?: number;
   themeMode?: DeckThemeMode;
   models?: Partial<RoleModelSettings>;
+  teamMemory?: TeamMemoryUserConfig;
 }
 
 export interface SaveDeckSettingsPatch {
   readonly autoTextSummary?: boolean;
   readonly summaryModel?: string;
+  readonly visualAuditModel?: string | null;
+  readonly autoVisualAuditForTickets?: boolean;
+  readonly autoAuditProjectDirectTickets?: boolean;
+  readonly authorizedMediaDirs?: readonly string[];
   readonly memoryConsent?: MemoryConsentStatus;
   readonly memoryConsentAt?: string | null;
   readonly memoryStorageDir?: string | null;
@@ -55,6 +66,7 @@ export interface SaveDeckSettingsPatch {
   readonly maxAutoReviseRounds?: number;
   readonly themeMode?: DeckThemeMode;
   readonly models?: Partial<RoleModelSettings>;
+  readonly teamMemory?: TeamMemoryUserConfig;
 }
 
 export function getSettingsFilePath(dataDir: string): string {
@@ -71,6 +83,24 @@ function normalizeCleanupPolicy(raw: unknown): AuditorCleanupPolicy {
 
 function normalizeThemeMode(raw: unknown): DeckThemeMode {
   return raw === 'ice' || raw === 'space' || raw === 'aurora' ? raw : DEFAULT_THEME_MODE;
+}
+
+function normalizeAuthorizedMediaDirs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || !path.isAbsolute(trimmed) || /^[\\/]{2}/.test(trimmed)) continue;
+    const resolved = path.resolve(trimmed);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
+    if (out.length >= 16) break;
+  }
+  return out;
 }
 
 function normalizeAutoAuditPolicy(rawPolicy: unknown, legacyAutoLlmAudit: unknown): AutoAuditPolicy {
@@ -164,10 +194,23 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     auditor: normalizeModelId(raw.models?.auditor, DEFAULT_ROLE_MODELS.auditor),
   };
 
+  const autoTextSummary = raw.autoTextSummary === false ? false : true;
+  const visualAuditModel =
+    typeof raw.visualAuditModel === 'string' && raw.visualAuditModel.trim()
+      ? raw.visualAuditModel.trim()
+      : null;
+  const autoVisualAuditForTickets = raw.autoVisualAuditForTickets === false ? false : true;
+  const autoAuditProjectDirectTickets = raw.autoAuditProjectDirectTickets === true;
+  const authorizedMediaDirs = normalizeAuthorizedMediaDirs(raw.authorizedMediaDirs);
+  const teamMemory = sanitizeTeamMemoryUserConfig(raw.teamMemory);
   const resolved: DeckUserSettings = {
-    autoTextSummary: raw.autoTextSummary === true,
-    summaryEnabledAt: raw.autoTextSummary === true && typeof raw.summaryEnabledAt === 'string' ? raw.summaryEnabledAt : null,
+    autoTextSummary,
+    summaryEnabledAt: autoTextSummary && typeof raw.summaryEnabledAt === 'string' ? raw.summaryEnabledAt : null,
     summaryModel: normalizeModelId(raw.summaryModel, 'flash'),
+    visualAuditModel,
+    autoVisualAuditForTickets,
+    autoAuditProjectDirectTickets,
+    authorizedMediaDirs,
     memoryConsent: consent,
     memoryConsentAt: consentAt,
     memoryStorageDir: storageDir,
@@ -182,6 +225,7 @@ export function loadDeckSettings(paths: ResolvedPaths): DeckUserSettings {
     maxAutoReviseRounds,
     themeMode,
     models,
+    ...(teamMemory ? { teamMemory } : {}),
   };
   if (settingsCache.size >= 32) {
     const oldest = settingsCache.keys().next().value;
@@ -273,11 +317,37 @@ export function saveDeckSettings(
       ? normalizeThemeMode(patch.themeMode)
       : normalizeThemeMode(current.themeMode);
 
-  const autoTextSummary = patch.autoTextSummary ?? current.autoTextSummary ?? false;
+  const autoTextSummary = patch.autoTextSummary ?? current.autoTextSummary ?? true;
+  const visualAuditModel =
+    patch.visualAuditModel !== undefined
+      ? (typeof patch.visualAuditModel === 'string' && patch.visualAuditModel.trim()
+          ? patch.visualAuditModel.trim()
+          : null)
+      : (current.visualAuditModel ?? null);
+  const autoVisualAuditForTickets =
+    typeof patch.autoVisualAuditForTickets === 'boolean'
+      ? patch.autoVisualAuditForTickets
+      : (current.autoVisualAuditForTickets ?? true);
+  const autoAuditProjectDirectTickets =
+    typeof patch.autoAuditProjectDirectTickets === 'boolean'
+      ? patch.autoAuditProjectDirectTickets
+      : (current.autoAuditProjectDirectTickets ?? false);
+  const authorizedMediaDirs =
+    patch.authorizedMediaDirs !== undefined
+      ? normalizeAuthorizedMediaDirs(patch.authorizedMediaDirs)
+      : normalizeAuthorizedMediaDirs(current.authorizedMediaDirs);
+  const nextTeamMemory =
+    patch.teamMemory !== undefined
+      ? sanitizeTeamMemoryUserConfig(patch.teamMemory)
+      : sanitizeTeamMemoryUserConfig(current.teamMemory);
   const summarySettings = {
     autoTextSummary,
     summaryEnabledAt: autoTextSummary ? current.summaryEnabledAt ?? new Date().toISOString() : null,
     summaryModel: normalizeModelId(patch.summaryModel, current.summaryModel || 'flash'),
+    visualAuditModel,
+    autoVisualAuditForTickets,
+    autoAuditProjectDirectTickets,
+    authorizedMediaDirs,
   };
   const toPersist: PersistedSettingsFile = {
     ...summarySettings,
@@ -293,6 +363,7 @@ export function saveDeckSettings(
     maxAutoReviseRounds: nextMaxAutoReviseRounds,
     themeMode: nextThemeMode,
     models: nextModels,
+    ...(nextTeamMemory ? { teamMemory: nextTeamMemory } : {}),
   };
 
   const nextSettings: DeckUserSettings = {
@@ -311,6 +382,7 @@ export function saveDeckSettings(
     maxAutoReviseRounds: nextMaxAutoReviseRounds,
     themeMode: nextThemeMode,
     models: nextModels,
+    ...(nextTeamMemory ? { teamMemory: nextTeamMemory } : {}),
   };
 
   fs.mkdirSync(paths.dataDir, { recursive: true });

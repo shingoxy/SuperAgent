@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  checkFollowTarget, collectTextResults, currentReport, getResult, listTextResults, readTextResult,
-  requestResultSummary, textInboxWithExpiry, updateResultSummaries, type TextInboxSnapshot,
+  checkFollowTarget, collectTextResults, currentReport, detectDeliveryBaselineDrift, getResult, isReportAtHostLatestTurn, listTextResults,
+  markApprovedTicketReports, readDeliveryDossier, readTextResult, requestResultSummary, resolveActiveTicketAssignment,
+  textInboxWithExpiry, updateResultSummaries, validateDeliveryTarget, validateTicketLatestHostTurnForApproval, type TextInboxSnapshot,
 } from '../core/text-results.js';
+import { extractReportDeliverables, readLocalDocumentPreview } from '../core/deliverables.js';
+import { buildVisualAuditPromptSection, prepareVisualAuditInputs, type VisualAuditTarget } from '../core/visual-audit.js';
 import fs from 'node:fs';
-import { hasPendingMedia, mediaAction, openLocalMedia, prepareMedia, registerMedia, reportAttachment } from '../core/media.js';
+import { hasPendingMedia, mediaAction, performLocalMediaAction, performReportMediaAction, prepareMedia, registerMedia, reportAttachment } from '../core/media.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -21,7 +24,7 @@ import {
   getConversationSummary,
   listConversationSummaries,
   searchConversationsFts,
-  withSummariesDb,
+  createSummariesReader,
 } from '../core/antigravity-read.js';
 import { openLedgerDb, type LedgerStore } from '../core/db.js';
 import { evaluateAuditRisk } from '../core/audit-risk.js';
@@ -35,8 +38,31 @@ import {
   resolveLanguageServerEndpoint,
   type ResolvedLsEndpoint,
 } from '../core/ls-discovery.js';
-import { buildMemoryContextBlock } from '../core/memory-context.js';
+import {
+  buildMemoryContextBlock,
+  formatTeamMemoryContextBlock,
+} from '../core/memory-context.js';
 import { syncAllLocalMemoriesAndSessions } from '../core/memory-sync.js';
+import {
+  findForbiddenUiTeamMemoryFields,
+  loadTeamMemoryRuntimeConfig,
+  resolveTrustedTeamProjectId,
+  sanitizeTeamMemoryUserConfig,
+  toPublicTeamMemoryConfig,
+} from '../core/team-memory-config.js';
+import {
+  createTeamMemoryService,
+  type TeamMemoryService,
+} from '../core/team-memory.js';
+import {
+  TEAM_MEMORY_TRUST,
+  TeamMemoryError,
+  type TeamMemoryProjectPanelState,
+  type TeamMemoryReferences,
+  type TeamMemoryRuntimeOverrides,
+  type TeamMemoryType,
+  type TeamMemoryUserConfig,
+} from '../core/team-memory-types.js';
 import { routeQueryAcrossProjects } from '../core/router.js';
 import {
   getTranscriptPath,
@@ -56,7 +82,7 @@ import {
   createId,
   isOpenStage,
 } from '../core/state-machine.js';
-import { extractAuditEvidence } from '../core/transcript.js';
+import { extractAuditEvidence, readFullThreadMessage } from '../core/transcript.js';
 import type {
   AttentionRecord,
   AuditorCleanupPolicy,
@@ -118,18 +144,100 @@ const AttachmentInputSchema = z.object({
   sizeBytes: z.number().int().nonnegative().optional().describe('可选原始字节数'),
 });
 
+export interface TrustedCallerIdentity {
+  readonly source: 'host_callback' | 'host_auth' | 'process_env';
+  readonly conversationId?: string | null;
+  readonly role?: 'superagent' | 'worker' | 'auditor' | 'app' | null;
+  readonly projectId?: string | null;
+}
+
+const VALID_CALLER_ROLES = new Set(['superagent', 'worker', 'auditor', 'app']);
+const TEAM_MEMORY_FENCE_RE = /<untrusted_team_memory_data\b[\s\S]*?<\/untrusted_team_memory_data>/g;
+
+function normalizeCallerIdentity(
+  raw: unknown,
+  source: TrustedCallerIdentity['source'],
+): TrustedCallerIdentity | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const convId =
+    typeof obj.conversationId === 'string' && obj.conversationId.trim()
+      ? obj.conversationId.trim()
+      : null;
+  const projId =
+    typeof obj.projectId === 'string' && obj.projectId.trim() ? obj.projectId.trim() : null;
+  const roleRaw = typeof obj.role === 'string' ? obj.role.trim() : '';
+  const role = VALID_CALLER_ROLES.has(roleRaw)
+    ? (roleRaw as NonNullable<TrustedCallerIdentity['role']>)
+    : null;
+  if (!convId && !role && !projId) return null;
+  return { source, conversationId: convId, role, projectId: projId };
+}
+
+// 仅从可信宿主回调、经认证的 authInfo 或受控进程环境提取调用方身份，绝不采信未经认证的请求 _meta 或模型可控参数
+function extractTrustedCallerIdentity(
+  extra: unknown,
+  env: NodeJS.ProcessEnv,
+  resolver?: (extra: unknown) => TrustedCallerIdentity | null,
+): TrustedCallerIdentity | null {
+  if (resolver) {
+    const fromCb = resolver(extra);
+    if (fromCb) return fromCb;
+  }
+  if (extra && typeof extra === 'object') {
+    const rec = extra as {
+      authInfo?: { extra?: unknown };
+    };
+    const fromAuth = normalizeCallerIdentity(rec.authInfo?.extra, 'host_auth');
+    if (fromAuth) return fromAuth;
+  }
+  const envRole = env.SUPERAGENT_TRUSTED_CALLER_ROLE?.trim();
+  const envConv = env.SUPERAGENT_TRUSTED_CALLER_CONVERSATION_ID?.trim();
+  const envProj = env.SUPERAGENT_TRUSTED_CALLER_PROJECT_ID?.trim();
+  if (envRole || envConv || envProj) {
+    return normalizeCallerIdentity(
+      { role: envRole, conversationId: envConv, projectId: envProj },
+      'process_env',
+    );
+  }
+  return null;
+}
+
+function redactTeamMemoryFromEcho<T>(value: T): T {
+  if (typeof value === 'string') {
+    return value.replace(
+      TEAM_MEMORY_FENCE_RE,
+      '[已脱敏：Team Memory 仅向目标 Worker 注入，不回显给未验证调用方]',
+    ) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactTeamMemoryFromEcho(item)) as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactTeamMemoryFromEcho(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export interface SuperAgentServerOptions extends PathOverrides {
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
   readonly bundledHtmlPath?: string;
   readonly enableBackgroundWatcher?: boolean;
   readonly watcherPollIntervalMs?: number;
+  readonly teamMemory?: TeamMemoryRuntimeOverrides;
+  readonly resolveTrustedCaller?: (extra: unknown) => TrustedCallerIdentity | null;
 }
 
 export interface SuperAgentServerInstance {
   readonly mcpServer: McpServer;
   readonly store: LedgerStore;
   readonly paths: ResolvedPaths;
+  readonly teamMemory: TeamMemoryService | null;
   close(): Promise<void>;
 }
 
@@ -243,6 +351,162 @@ export function createSuperAgentServer(
   const paths = resolvePaths({ ...options, env });
   const initialSettings = loadDeckSettings(paths);
   let store: LedgerStore = openLedgerDb(initialSettings.activeDbPath);
+  const teamMemoryOverrides: TeamMemoryRuntimeOverrides = options.teamMemory ?? {};
+  const initTeamService = (settings: DeckUserSettings): TeamMemoryService => {
+    const cfg = loadTeamMemoryRuntimeConfig(settings, env, teamMemoryOverrides);
+    return createTeamMemoryService(cfg, env);
+  };
+  let teamMemoryService: TeamMemoryService = initTeamService(initialSettings);
+
+  const refreshTeamMemoryService = async (nextSettings: DeckUserSettings): Promise<void> => {
+    const prev = teamMemoryService;
+    teamMemoryService = initTeamService(nextSettings);
+    await prev.close().catch(() => {});
+  };
+
+  const buildTeamPanelState = async (
+    deckProjectId: string | null | undefined,
+    opts: { readonly query?: string; readonly budget?: number; readonly limit?: number } = {},
+  ): Promise<TeamMemoryProjectPanelState | undefined> => {
+    if (!teamMemoryService.config.enabled) return undefined;
+    const projects = loadProjects(paths.projectsDir);
+    const outcome = await teamMemoryService.reader.recallForDeckProject(deckProjectId, projects, {
+      query: opts.query,
+      budget: opts.budget ?? 1200,
+      limit: opts.limit ?? 10,
+    });
+    const refs: TeamMemoryReferences | null =
+      outcome.ok && outcome.items.length > 0
+        ? { trust: TEAM_MEMORY_TRUST, items: outcome.items }
+        : null;
+    return {
+      enabled: true,
+      ok: outcome.ok,
+      degraded: outcome.degraded,
+      memorySpaceId: outcome.memorySpaceId,
+      projectId: outcome.projectId,
+      trust: outcome.trust,
+      items: outcome.items,
+      contextBlock: formatTeamMemoryContextBlock(refs, { budgetChars: opts.budget ?? 1200 }),
+      diagnostic: outcome.diagnostic,
+      ...(outcome.error ? { error: outcome.error } : {}),
+    };
+  };
+
+  // 统一校验宿主级可信身份与项目边界：缺失可信身份 fail-closed，严禁把模型自报 callerConversationId 当作认证凭据
+  const resolveAuthorizedTeamScope = (params: {
+    readonly projectId?: string | null;
+    readonly trustedCaller: TrustedCallerIdentity | null;
+    readonly claimedConversationId?: string | null;
+    readonly requireProject?: boolean;
+  }):
+    | { readonly ok: true; readonly deckProjectId: string; readonly teamProjectId: string }
+    | {
+        readonly ok: false;
+        readonly code:
+          | 'caller_identity_unverified'
+          | 'caller_identity_spoofed'
+          | 'auditor_forbidden'
+          | 'session_project_mismatch'
+          | 'missing_project_mapping';
+        readonly status: number | null;
+        readonly message: string;
+      } => {
+    const caller = params.trustedCaller;
+    const requestedProjId = params.projectId?.trim() ?? '';
+    const claimedConvId = params.claimedConversationId?.trim() ?? '';
+    const requireProject = params.requireProject !== false;
+
+    if (!caller) {
+      return {
+        ok: false,
+        code: 'caller_identity_unverified',
+        status: 403,
+        message:
+          '缺少宿主级可信调用方身份（禁止信任模型自报 callerConversationId），已 fail-closed 拒绝主动读取 Team Memory；合法主控与 Worker 请依赖 Deck 服务端自动注入或 App-only 视图',
+      };
+    }
+
+    if (claimedConvId && caller.conversationId && claimedConvId !== caller.conversationId) {
+      return {
+        ok: false,
+        code: 'caller_identity_spoofed',
+        status: 403,
+        message: '模型自报 callerConversationId 与宿主可信身份不一致，已拒绝',
+      };
+    }
+
+    if (caller.role === 'auditor' || (caller.conversationId && isAuditorConv(caller.conversationId))) {
+      return {
+        ok: false,
+        code: 'auditor_forbidden',
+        status: 403,
+        message: '独立审核员会话禁止主动读取 Team Memory',
+      };
+    }
+
+    let effectiveDeckProjId = requestedProjId;
+    if (caller.role === 'app') {
+      // App-only 视图已由宿主权限边界隔离
+    } else if (
+      caller.role === 'superagent' &&
+      (!caller.conversationId || !store.getAssignmentByConversation(caller.conversationId))
+    ) {
+      // 合法主控（且未绑定为单项目 Worker）允许按 requestedProjId 校验项目映射
+    } else {
+      const boundProjId =
+        caller.projectId?.trim() ||
+        (caller.conversationId
+          ? store.getAssignmentByConversation(caller.conversationId)?.projectId ??
+            getConversationSummary(paths.summariesDbPath, caller.conversationId)?.projectId ??
+            ''
+          : '');
+      if (boundProjId && boundProjId !== 'outside-of-project') {
+        if (requestedProjId && requestedProjId !== boundProjId) {
+          return {
+            ok: false,
+            code: 'session_project_mismatch',
+            status: 403,
+            message: `调用会话绑定项目 ${boundProjId}，禁止跨项目切换到 ${requestedProjId}`,
+          };
+        }
+        effectiveDeckProjId = boundProjId;
+      } else if (caller.conversationId && isMasterConv(caller.conversationId)) {
+        // 已由宿主要求验证且在账本中登记为合法主控的会话
+      } else {
+        return {
+          ok: false,
+          code: 'caller_identity_unverified',
+          status: 403,
+          message: '宿主提供的调用方会话未绑定合法项目或主控角色，已 fail-closed 拒绝读取 Team Memory',
+        };
+      }
+    }
+
+    if (!requireProject) {
+      return { ok: true, deckProjectId: effectiveDeckProjId, teamProjectId: '' };
+    }
+
+    const projects = loadProjects(paths.projectsDir);
+    const resolved = resolveTrustedTeamProjectId(
+      effectiveDeckProjId,
+      projects,
+      teamMemoryService.config,
+    );
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        code: 'missing_project_mapping',
+        status: null,
+        message: resolved.message,
+      };
+    }
+    return {
+      ok: true,
+      deckProjectId: resolved.deckProjectId,
+      teamProjectId: resolved.projectId,
+    };
+  };
 
   // 仅当用户明确同意开启记忆库后，才在启动时执行全机扫描与落库；未授权前尊重隐私且保持轻量启动
   if (initialSettings.memoryConsent === 'granted') {
@@ -266,6 +530,7 @@ export function createSuperAgentServer(
   const inFlightLlmAudits = new Map<string, string>(); // convId -> projectId
   const pendingBgTasks = new Set<Promise<void>>();
   const liveStateCache = createLiveStateCache();
+  const summariesReader = createSummariesReader();
 
   const buildActiveAuditSig = (): string =>
     [...inFlightLlmAudits.entries()]
@@ -317,6 +582,18 @@ export function createSuperAgentServer(
       .listActivityEvents({ conversationId, limit: 10 })
       .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
 
+  const isMasterConv = (conversationId: string): boolean => {
+    if (!conversationId || isAuditorConv(conversationId)) return false;
+    if (store.getAssignmentByConversation(conversationId)) return false;
+    const settings = loadDeckSettings(paths);
+    if (settings.masterConversationId && settings.masterConversationId === conversationId) {
+      return true;
+    }
+    return store
+      .listActivityEvents({ conversationId, limit: 20 })
+      .some((e) => e.eventType === 'chat' && e.payload.isSuperAgentMain === true);
+  };
+
   // 统一自动化与手动「深度复核」调度入口：严格绑定工单与目标会话、并发/运行态去重、隔离派发不抢占左侧主控
   const dispatchDeepAuditForConversation = (params: {
     readonly mode: 'auto' | 'manual';
@@ -329,12 +606,16 @@ export function createSuperAgentServer(
     readonly latestAudit?: AuditRecord | null;
     readonly risk?: AuditRiskAssessment | null;
     readonly userInstruction?: string;
+    readonly overrideModel?: string;
+    readonly visualOnly?: boolean;
+    readonly resultId?: string | null;
     readonly convLastModifiedMs?: number;
     readonly nowMs?: number;
   }): {
     readonly triggered: boolean;
     readonly reason?: string;
     readonly audit: AuditRecord | null;
+    readonly auditRunId?: string;
     readonly ticketId: string | null;
     readonly projectId: string;
     readonly conversationId: string;
@@ -394,14 +675,15 @@ export function createSuperAgentServer(
       };
     }
 
+    // 仅复用 deepStatus === 'none' 的初筛记录；已失败批次保留原状态，避免覆盖或洗白旧失败批次。
     let auditRecord: AuditRecord | null =
       params.mode === 'auto'
-        ? params.latestAudit ?? existingConvAudits[0] ?? null
-        : (params.latestAudit &&
-          (params.latestAudit.deepStatus === 'none' || params.latestAudit.deepStatus === 'failed')
+        ? (params.latestAudit && params.latestAudit.deepStatus === 'none'
             ? params.latestAudit
-            : existingConvAudits.find((a) => a.deepStatus === 'none' || a.deepStatus === 'failed') ??
-              null);
+            : existingConvAudits.find((a) => a.deepStatus === 'none') ?? null)
+        : (params.latestAudit && params.latestAudit.deepStatus === 'none'
+            ? params.latestAudit
+            : existingConvAudits.find((a) => a.deepStatus === 'none') ?? null);
 
     if (!auditRecord) {
       const extractOpts =
@@ -457,22 +739,144 @@ export function createSuperAgentServer(
       ...(params.userInstruction ? { notes: `[手动深度复核] ${params.userInstruction}` } : {}),
     });
 
-    const promptText = buildAuditorReviewPrompt({
-      projectName: params.projectName,
-      projectId: params.projectId,
-      conversationId: convId,
-      ticketId: resolvedTicketId,
-      chosenModel: params.currentSettings.models.auditor,
-      firstPassAuditNotes: auditRecord.notes,
-      firstPassVerdict: auditRecord.verdict,
-      evidence: auditRecord.evidence,
-      userInstruction: params.userInstruction,
-    });
+    const targetResultRow = params.resultId
+      ? (store.raw.prepare('SELECT id, body FROM text_results WHERE id = ?').get(params.resultId) as { id?: string; body?: string } | undefined)
+      : (store.raw.prepare('SELECT id, body FROM text_results WHERE conversation_id = ? ORDER BY finished_at DESC, rowid DESC LIMIT 1').get(convId) as { id?: string; body?: string } | undefined);
+    const projectInfo = loadProjects(paths.projectsDir).find((p) => p.id === params.projectId);
+    const allowedVisualRoots = [
+      ...(projectInfo?.folderPaths ?? []),
+      ...(params.currentSettings.authorizedMediaDirs ?? []),
+    ];
+    const visualTargets: VisualAuditTarget[] = [];
+    const seenVisualPaths = new Set<string>();
+    if (resolvedTicketId) {
+      const mRows = store.raw
+        .prepare("SELECT id, title, file_path, mime, fingerprint FROM media_reviews WHERE ticket_id=? AND conversation_id=? AND state!='dismissed' ORDER BY rowid DESC LIMIT 5")
+        .all(resolvedTicketId, convId) as Array<{ id: string; title: string; file_path: string; mime: string; fingerprint?: string | null }>;
+      for (const m of mRows) {
+        const key = m.file_path.toLowerCase();
+        if (seenVisualPaths.has(key)) continue;
+        seenVisualPaths.add(key);
+        visualTargets.push({
+          key: `media:${m.id}`,
+          name: m.title,
+          path: m.file_path,
+          kind: m.mime.startsWith('video/') ? 'video' : 'image',
+          expectedFingerprint: m.fingerprint ?? null,
+        });
+      }
+    }
+    if (targetResultRow?.id && targetResultRow.body) {
+      const reportFilesMeta = store.getMetaValue('report_files:' + targetResultRow.id) ?? null;
+      for (const d of extractReportDeliverables(String(targetResultRow.body))) {
+        if ((d.kind !== 'image' && d.kind !== 'video') || !d.path) continue;
+        const pKey = d.path.toLowerCase();
+        if (seenVisualPaths.has(pKey)) continue;
+        seenVisualPaths.add(pKey);
+        visualTargets.push({
+          key: d.key,
+          name: d.name,
+          path: d.path,
+          kind: d.kind,
+          reportSnapshot: typeof d.attachmentIndex === 'number'
+            ? { files: reportFilesMeta, index: d.attachmentIndex }
+            : null,
+        });
+      }
+    }
+    const chosenAuditorModel =
+      params.overrideModel?.trim() ||
+      (visualTargets.length > 0 && params.currentSettings.visualAuditModel
+        ? params.currentSettings.visualAuditModel
+        : params.currentSettings.models.auditor);
 
     const targetAuditId = auditRecord.id;
+    const targetResultId = targetResultRow?.id ? String(targetResultRow.id) : null;
+    const auditRunId = createId('run');
+    const runSeq = store.writeAtomic(() => {
+      const prevSeq = Number(store.getMetaValue('audit_run_seq') ?? '0') || 0;
+      const nextSeq = prevSeq + 1;
+      store.setMetaValue('audit_run_seq', String(nextSeq));
+      return nextSeq;
+    });
+    // 派发前同步预落盘初始批次身份（即使后台准备尚未返回也有唯一批次号）。
+    const buildRunRecord = (
+      prepared: ReadonlyArray<{ readonly key: string; readonly name: string; readonly kind: 'image' | 'video'; readonly fingerprint?: string }>,
+      unavailable: ReadonlyArray<{ readonly key: string; readonly name: string; readonly reason: string }>,
+      auditorConversationId?: string | null,
+    ) =>
+      JSON.stringify({
+        auditRunId,
+        stubAuditId: targetAuditId,
+        auditId: targetAuditId,
+        runSeq,
+        projectId: params.projectId,
+        resultId: targetResultId,
+        ticketId: resolvedTicketId,
+        conversationId: convId,
+        ...(auditorConversationId ? { auditorConversationId } : {}),
+        model: chosenAuditorModel,
+        createdAt: new Date().toISOString(),
+        preparedTargets: prepared.map((p) => ({
+          key: p.key,
+          name: p.name,
+          kind: p.kind,
+          fingerprint: p.fingerprint ?? null,
+        })),
+        preparedKeys: prepared.map((p) => p.key),
+        unavailableTargets: unavailable.map((u) => ({ key: u.key, name: u.name, reason: u.reason })),
+      });
+    const initialRunJson = buildRunRecord([], []);
+    store.setMetaValue('audit_run_id:' + auditRunId, initialRunJson);
+    store.setMetaValue('audit_run_id:' + targetAuditId, initialRunJson);
+    store.setMetaValue('audit_run_conv:' + convId, initialRunJson);
     const task = (async () => {
       try {
         if (isClosed) return;
+        const shouldAttachVisuals =
+          visualTargets.length > 0 &&
+          (params.mode === 'manual' || params.currentSettings.autoVisualAuditForTickets !== false);
+        const visualPrep = shouldAttachVisuals
+          ? await prepareVisualAuditInputs(visualTargets, { allowedRoots: allowedVisualRoots })
+          : { prepared: [], unavailable: [] };
+        if (visualPrep.unavailable.length > 0) {
+          store.upsertDeliverableReviews(
+            visualPrep.unavailable.map((u) => ({
+              resultId: targetResultId,
+              ticketId: resolvedTicketId,
+              conversationId: convId,
+              targetKey: u.key,
+              targetName: u.name,
+              kind: u.kind,
+              sceneType: 'graphic',
+              status: 'visual_unavailable',
+              summary: u.reason,
+              issues: [],
+              model: chosenAuditorModel,
+              auditorConversationId: null,
+            })),
+          );
+        }
+        // 在发送审核消息前预持久化审核批次证据与实际指定模型，杜绝快回写竞态与伪造 visual_unavailable。
+        const auditRunJson = buildRunRecord(visualPrep.prepared, visualPrep.unavailable);
+        store.setMetaValue('audit_run_id:' + auditRunId, auditRunJson);
+        store.setMetaValue('audit_run_id:' + targetAuditId, auditRunJson);
+        store.setMetaValue('audit_run_conv:' + convId, auditRunJson);
+        const promptText = buildAuditorReviewPrompt({
+          projectName: params.projectName,
+          projectId: params.projectId,
+          conversationId: convId,
+          ticketId: resolvedTicketId,
+          auditRunId,
+          resultId: targetResultId,
+          chosenModel: chosenAuditorModel,
+          firstPassAuditNotes: auditRecord.notes,
+          firstPassVerdict: auditRecord.verdict,
+          evidence: auditRecord.evidence,
+          userInstruction: params.userInstruction,
+          visualAuditSection: buildVisualAuditPromptSection(visualPrep.prepared, visualPrep.unavailable),
+          visualOnly: params.visualOnly,
+        });
         const sendRes = await sendSuperAgentMessage(
           store,
           paths,
@@ -480,8 +884,11 @@ export function createSuperAgentServer(
             role: 'auditor',
             projectId: params.projectId,
             targetConversationId: convId,
-            model: params.currentSettings.models.auditor,
+            model: chosenAuditorModel,
             message: promptText,
+            ...(visualPrep.prepared.length > 0
+              ? { attachments: visualPrep.prepared.map((p) => p.attachment) }
+              : {}),
           },
           {
             env,
@@ -493,6 +900,26 @@ export function createSuperAgentServer(
         );
         const latestState = store.getAudit(targetAuditId);
         if (sendRes.delivered && sendRes.conversationId) {
+          const boundRunJson = buildRunRecord(visualPrep.prepared, visualPrep.unavailable, sendRes.conversationId);
+          store.writeAtomic(() => {
+            store.setMetaValue('audit_model:' + sendRes.conversationId!, chosenAuditorModel);
+            store.setMetaValue('audit_run_id:' + auditRunId, boundRunJson);
+            store.setMetaValue('audit_run_id:' + targetAuditId, boundRunJson);
+            store.setMetaValue('audit_run_conv:' + convId, boundRunJson);
+            store.setMetaValue('audit_run_aud:' + sendRes.conversationId!, boundRunJson);
+            const rawIds = store.getMetaValue('audit_run_aud_ids:' + sendRes.conversationId!);
+            let ids: string[] = [];
+            if (rawIds) {
+              try {
+                const parsed = JSON.parse(rawIds);
+                if (Array.isArray(parsed)) ids = parsed.filter((x): x is string => typeof x === 'string');
+              } catch {
+                ids = [];
+              }
+            }
+            if (!ids.includes(auditRunId)) ids.push(auditRunId);
+            store.setMetaValue('audit_run_aud_ids:' + sendRes.conversationId!, JSON.stringify(ids));
+          });
           if (latestState && latestState.deepStatus !== 'completed') {
             store.updateAuditDeepState(targetAuditId, {
               deepStatus: 'running',
@@ -540,6 +967,7 @@ export function createSuperAgentServer(
     return {
       triggered: true,
       audit: auditRecord,
+      auditRunId,
       ticketId: resolvedTicketId,
       projectId: params.projectId,
       conversationId: convId,
@@ -607,6 +1035,26 @@ export function createSuperAgentServer(
         if (targetAssignment && targetAssignment.projectId !== card.project.id) continue;
         const targetTicketId = targetAssignment?.ticketId ?? null;
         if (latestAudit && latestAudit.ticketId !== targetTicketId) continue;
+        const latestResultForVisual = store.raw
+          .prepare('SELECT id FROM text_results WHERE conversation_id = ? ORDER BY finished_at DESC, rowid DESC LIMIT 1')
+          .get(targetConv.conversationId) as { id?: string } | undefined;
+        let hasLatestValidReportMedia = false;
+        if (latestResultForVisual?.id) {
+          const rawFiles = store.getMetaValue('report_files:' + latestResultForVisual.id);
+          if (rawFiles) {
+            try {
+              const parsed = JSON.parse(rawFiles) as unknown;
+              hasLatestValidReportMedia = Array.isArray(parsed) && parsed.some(
+                (entry) => Boolean(entry && typeof entry === 'object' && typeof (entry as { fingerprint?: unknown }).fingerprint === 'string'),
+              );
+            } catch {
+              hasLatestValidReportMedia = false;
+            }
+          }
+        }
+        const hasVisualDeliverables = Boolean(
+          (targetTicketId && hasPendingMedia(store, targetTicketId)) || hasLatestValidReportMedia,
+        );
         const decision = evaluateAutoLlmAuditDecision({
           conv: targetConv,
           projectIsSystem: card.project.isSystem,
@@ -624,6 +1072,9 @@ export function createSuperAgentServer(
           maxAutoAuditsPerHour: maxPerHour,
           autoAuditsLastHour,
           ticketId: targetTicketId,
+          hasVisualDeliverables,
+          autoVisualAuditForTickets: currentSettings.autoVisualAuditForTickets,
+          autoAuditProjectDirectTickets: currentSettings.autoAuditProjectDirectTickets,
           nowMs,
         });
 
@@ -724,7 +1175,7 @@ export function createSuperAgentServer(
       };
     }
 
-    const built = withSummariesDb(paths.summariesDbPath, (summariesDb) => {
+    const built = summariesReader.run(paths.summariesDbPath, (summariesDb) => {
       let recentConvs: readonly ConversationSummary[] = [];
       let nextExpiryMs = Infinity;
       const rawLive = buildLiveState(store, paths, {
@@ -822,6 +1273,10 @@ export function createSuperAgentServer(
   }): Promise<Record<string, unknown> | null> => {
     const convId = input.targetConversationId.trim();
     if (!convId) return null;
+    if (input.ticketId) {
+      const bound = store.getAssignmentByConversation(convId);
+      if (bound && bound.ticketId !== input.ticketId) return null;
+    }
     const isAuditorConv = store
       .listActivityEvents({ conversationId: convId, limit: 10 })
       .some((e) => e.eventType === 'chat' && e.payload.role === 'auditor');
@@ -900,6 +1355,7 @@ export function createSuperAgentServer(
     trackBgTask(drainWriteQueue(ledger, paths, {
       env, fetchImpl: options.fetchImpl, defaultModels: settings.models,
       attachmentsDir: path.join(path.dirname(settings.activeDbPath), 'attachments'),
+      teamMemory: teamMemoryService,
     }, id => id === resolveMasterConversationId(ledger, settings) || isAuditorConv(id))
       .catch(error => { console.error('写入队列巡检失败', error); }));
   };
@@ -912,6 +1368,7 @@ export function createSuperAgentServer(
       env,
       fetchImpl: options.fetchImpl,
       pollIntervalMs: options.watcherPollIntervalMs,
+      readSummaries: summariesReader.run,
       getActiveAuditProjectIds: () => new Set(inFlightLlmAudits.values()),
       getSharedLiveState: (nowMs, _currentSettings, lsEndpoint) => {
         const sig = computeExternalSignature({
@@ -1001,7 +1458,7 @@ export function createSuperAgentServer(
   }
 
   const mcpServer = new McpServer(
-    { name: 'superagent-deck', version: '1.0.3' },
+    { name: 'superagent-deck', version: '1.1.0' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -1163,12 +1620,20 @@ export function createSuperAgentServer(
         projectId: z.string().optional().describe('指定项目 UUID（留空返回全部项目摘要）'),
         query: z.string().optional().describe('可选 FTS5 搜索关键词'),
         limit: z.number().int().min(1).max(50).optional().describe('返回条数上限'),
+        includeTeamMemory: z
+          .boolean()
+          .optional()
+          .describe('默认 false；仅显式置 true 且通过可信项目/会话边界校验时附带 Team Memory'),
+        callerConversationId: z
+          .string()
+          .optional()
+          .describe('已废弃/不可信自报参数：仅作防冒用比对，不作为身份认证凭据'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
       },
     },
-    async (args) => {
+    async (args, extra) => {
       const limit = args.limit ?? 15;
       const projects = [...loadProjects(paths.projectsDir), createOutsideProject()];
       const targetProject = args.projectId
@@ -1187,6 +1652,41 @@ export function createSuperAgentServer(
           })
         : [];
       const tickets = store.listTickets(args.projectId ? { projectId: args.projectId } : {});
+      let teamMemory: TeamMemoryProjectPanelState | Record<string, unknown> | undefined;
+      if (args.includeTeamMemory === true && teamMemoryService.config.enabled) {
+        const trustedCaller = extractTrustedCallerIdentity(extra, env, options.resolveTrustedCaller);
+        const scope = resolveAuthorizedTeamScope({
+          projectId: args.projectId,
+          trustedCaller,
+          claimedConversationId: args.callerConversationId,
+          requireProject: true,
+        });
+        if (!scope.ok) {
+          teamMemory = {
+            enabled: true,
+            ok: false,
+            degraded: scope.code === 'missing_project_mapping',
+            memorySpaceId: 'antigravity',
+            projectId: null,
+            trust: TEAM_MEMORY_TRUST,
+            items: [],
+            contextBlock: '',
+            diagnostic: teamMemoryService.getDiagnosticStatus(),
+            error: {
+              code: scope.code,
+              status: scope.status,
+              detail: scope.code,
+              message: scope.message,
+            },
+          };
+        } else {
+          teamMemory = await buildTeamPanelState(scope.deckProjectId, {
+            query: args.query,
+            budget: 1200,
+            limit: Math.min(limit, 10),
+          });
+        }
+      }
 
       const summaryObj = {
         projectCount: projects.length,
@@ -1210,6 +1710,7 @@ export function createSuperAgentServer(
         })),
         ftsHits,
         tickets: tickets.slice(0, limit),
+        ...(teamMemory ? { teamMemory } : {}),
       };
 
       return {
@@ -1272,24 +1773,55 @@ export function createSuperAgentServer(
         ui: { visibility: ['model', 'app'] },
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const currentSettings = loadDeckSettings(paths);
+        const trustedCaller = extractTrustedCallerIdentity(extra, env, options.resolveTrustedCaller);
+        if (
+          trustedCaller &&
+          (trustedCaller.role === 'auditor' ||
+            (trustedCaller.conversationId && isAuditorConv(trustedCaller.conversationId)))
+        ) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '独立审核员会话禁止通过 ticket_dispatch 派单或读取 Team Memory' }],
+          };
+        }
         const target = (args.bindTicketId ? args.conversationId : args.targetConversationId)?.trim();
         if (target && (target === resolveMasterConversationId(store, currentSettings) || isAuditorConv(target))) {
           throw new Error('不能将主控或独立审核会话改绑为 Worker');
         }
+        const callerBoundProj =
+          trustedCaller && trustedCaller.role !== 'app' && trustedCaller.role !== 'superagent'
+            ? trustedCaller.projectId?.trim() ||
+              (trustedCaller.conversationId
+                ? store.getAssignmentByConversation(trustedCaller.conversationId)?.projectId ??
+                  getConversationSummary(paths.summariesDbPath, trustedCaller.conversationId)?.projectId ??
+                  ''
+                : '')
+            : '';
+        const denyTeamInjectForCrossProj = Boolean(
+          callerBoundProj &&
+            callerBoundProj !== 'outside-of-project' &&
+            args.projectId?.trim() &&
+            args.projectId.trim() !== callerBoundProj,
+        );
         const result = await dispatchTicket(store, paths, args, {
           env,
           fetchImpl: options.fetchImpl,
           defaultModels: currentSettings.models,
           attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
+          teamMemory: denyTeamInjectForCrossProj ? undefined : teamMemoryService,
         });
         liveStateCache.invalidate();
         watcherLoop?.notifyActivity?.();
+        const echoResult =
+          !trustedCaller || (trustedCaller.role !== 'superagent' && trustedCaller.role !== 'app')
+            ? redactTeamMemoryFromEcho(result)
+            : result;
         return {
-          content: [{ type: 'text', text: clampToolText(JSON.stringify(result, null, 2)) }],
-          structuredContent: modelPayload(result),
+          content: [{ type: 'text', text: clampToolText(JSON.stringify(echoResult, null, 2)) }],
+          structuredContent: modelPayload(echoResult),
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1347,7 +1879,45 @@ export function createSuperAgentServer(
           )
           .optional()
           .describe('可选结构化审核发现清单'),
+        deliverableReviews: z
+          .array(
+            z.object({
+              targetKey: z.string().min(1).max(260),
+              targetName: z.string().min(1).max(260),
+              kind: z.enum(['image', 'video', 'document', 'code', 'artifact']),
+              sceneType: z.enum(['character', 'graphic', 'document']).default('graphic'),
+              status: z.enum(['pass', 'warning', 'defect', 'visual_unavailable', 'unreviewed']),
+              summary: z.string().max(1000),
+              issues: z
+                .array(
+                  z.object({
+                    severity: z.enum(['high', 'medium', 'low']),
+                    location: z.string().max(200).optional(),
+                    detail: z.string().max(500),
+                    suggestion: z.string().max(500).optional(),
+                  }),
+                )
+                .optional(),
+            }),
+          )
+          .max(24)
+          .optional()
+          .describe('可选图片/视频/文档单件审核结果（含人物瑕疵或常规排版检查）'),
+        resultId: z.string().regex(/^[0-9a-f]{64}$/).optional().describe('可选关联的交付报告 ID'),
+        auditRunId: z.string().trim().min(1).max(120).optional().describe('可选审核批次 ID（绑定模型与视觉附件清单）'),
         notes: z.string().optional().describe('审核补充说明'),
+        referencedTeamMemories: z
+          .array(
+            z.object({
+              memorySpaceId: z.string().optional(),
+              projectId: z.string().nullable(),
+              memoryId: z.string(),
+              version: z.number().int().min(1),
+            }),
+          )
+          .max(32)
+          .optional()
+          .describe('可选：若本次审核引用了团队记忆条目，提交前实时复核空间/ID/version/有效期/授权'),
         notifyMaster: z
           .boolean()
           .optional()
@@ -1411,6 +1981,40 @@ export function createSuperAgentServer(
         targetConvSummary?.projectId ??
         null;
 
+      // 在任何裁决落库、状态完结、主控回传或自动整改派发之前完成引用复核
+      let teamMemoryVerification: Record<string, unknown> | undefined;
+      if (args.referencedTeamMemories && args.referencedTeamMemories.length > 0) {
+        const auditProjectId = targetProjectId ?? targetAsg?.projectId ?? null;
+        const verify = await teamMemoryService.reader.verifyReferences(
+          auditProjectId,
+          loadProjects(paths.projectsDir),
+          args.referencedTeamMemories,
+        );
+        teamMemoryVerification = {
+          ok: verify.ok,
+          degraded: verify.degraded,
+          droppedIds: verify.droppedIds,
+          reason: verify.reason,
+          runtimeInstanceId: verify.runtimeInstanceId,
+        };
+        if (saveAudit && !verify.ok) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `审核裁决引用的团队记忆已失效或不可验证（${verify.reason ?? 'invalid'}${verify.droppedIds.length > 0 ? `，dropped=${verify.droppedIds.join(',')}` : ''}），已拒绝落库、回传与整改派发`,
+              },
+            ],
+            structuredContent: modelPayload({
+              evidence,
+              audit: null,
+              teamMemoryVerification,
+            }),
+          };
+        }
+      }
+
       let auditRecord = null;
       let masterDelivery: Record<string, unknown> | null = null;
       let reviseDelivery: Record<string, unknown> | null = null;
@@ -1437,26 +2041,36 @@ export function createSuperAgentServer(
               : `已核对 ${evidence.commands.length} 条命令与 ${evidence.modifiedFiles.length} 个变更文件`);
         }
 
-        const runningStub = store
-          .listAuditsByConversation(convId, 5)
-          .find((a) => a.auditorConversationId || a.deepStatus === 'running');
-        const resolvedAuditorConvId =
-          args.auditorConversationId?.trim() ||
-          runningStub?.auditorConversationId ||
-          store
-            .listActivityEvents({ limit: 30 })
-            .find(
-              (e) =>
-                e.eventType === 'chat' &&
-                e.payload.role === 'auditor' &&
-                e.payload.targetConversationId === convId,
-            )?.conversationId ||
-          null;
+        const explicitRunId = args.auditRunId?.trim() || null;
+        const explicitAuditorConvId = args.auditorConversationId?.trim() || null;
+        const hasVisualReviews = Boolean(
+          args.deliverableReviews?.some((dr) => dr.kind === 'image' || dr.kind === 'video'),
+        );
+        const hasVisualPass = Boolean(
+          args.deliverableReviews?.some((dr) => (dr.kind === 'image' || dr.kind === 'video') && dr.status === 'pass'),
+        );
+        const runningStub = !hasVisualReviews
+          ? store
+              .listAuditsByConversation(convId, 5)
+              .find((a) => a.auditorConversationId || a.deepStatus === 'running')
+          : undefined;
+        const legacyInferredAuditorConvId = !hasVisualReviews
+          ? (runningStub?.auditorConversationId ||
+            store
+              .listActivityEvents({ limit: 30 })
+              .find(
+                (e) =>
+                  e.eventType === 'chat' &&
+                  e.payload.role === 'auditor' &&
+                  e.payload.targetConversationId === convId,
+              )?.conversationId ||
+            null)
+          : null;
         // 无审核会话 ID 时也必须在写审计行和通知主控前判重，包含主控投递尚未返回的窗口。
         const reviseScope = ticketId ? `tkt:${ticketId}:${convId}` : `conv:${convId}`;
         const metaKey = `revise_round:${reviseScope}`;
         let prevRound = 0;
-        const reviewKey = args.auditorConversationId?.trim() || crypto.createHash('sha256')
+        const reviewKey = explicitAuditorConvId || explicitRunId || crypto.createHash('sha256')
           .update(JSON.stringify([convId, evidence.lastUserInput, evidence.lastAssistantReply, rawCustomNotes, args.findings, args.requirementSummary]))
           .digest('hex');
         let seenAuditIds: string[] = [];
@@ -1491,41 +2105,389 @@ export function createSuperAgentServer(
           return { content: [{ type: 'text', text: '该整改请求已经处理' }],
             structuredContent: modelPayload({ audit: previousRevision, deduplicated: true }) };
         }
-        if (hasLlmVerdict && args.auditorConversationId) {
-          const previous = store.listAuditsByConversation(convId, 50).find(a =>
-            a.ticketId === ticketId && a.auditTier === 'deep_ai' && a.deepStatus === 'completed'
-            && a.auditorConversationId === resolvedAuditorConvId);
-          if (previous) {
-            return { content: [{ type: 'text', text: '该审核会话已提交裁决，无需重复回传' }],
-              structuredContent: modelPayload({ audit: previous, deduplicated: true }) };
+        // 严格批次身份解析：视觉结论只允许显式 auditRunId 或唯一匹配的显式 auditorConversationId，严禁从目标会话自动推断。
+        type StoredAuditRun = {
+          auditRunId?: string;
+          stubAuditId?: string;
+          auditId?: string;
+          runSeq?: number;
+          projectId?: string;
+          resultId?: string | null;
+          ticketId?: string | null;
+          conversationId?: string;
+          auditorConversationId?: string | null;
+          model?: string | null;
+          preparedTargets?: Array<{ key: string; name: string; kind: 'image' | 'video'; fingerprint?: string | null }>;
+          preparedKeys?: string[];
+          unavailableTargets?: Array<{ key: string; name?: string; reason: string }>;
+        };
+        if (args.resultId) {
+          const targetResRow = store.raw
+            .prepare('SELECT id, project_id, conversation_id, ticket_id FROM text_results WHERE id = ?')
+            .get(args.resultId) as { id?: string; project_id?: string; conversation_id?: string; ticket_id?: string | null } | undefined;
+          if (!targetResRow?.id) {
+            return { isError: true, content: [{ type: 'text', text: '审核回传指定的 resultId 不存在，拒绝写入' }] };
+          }
+          if (
+            targetResRow.conversation_id !== convId ||
+            (targetResRow.ticket_id ?? null) !== (ticketId ?? null) ||
+            (targetProjectId && targetResRow.project_id !== targetProjectId)
+          ) {
+            return { isError: true, content: [{ type: 'text', text: '审核回传的 resultId 与目标会话、项目或工单不一致，拒绝写入' }] };
           }
         }
-        if (hasLlmVerdict) {
-          store.completeRunningAuditsForConversation(convId, resolvedAuditorConvId);
+        const parseRun = (raw: string | null): StoredAuditRun | null => {
+          if (!raw) return null;
+          try {
+            const p = JSON.parse(raw) as StoredAuditRun;
+            return p && typeof p === 'object' ? p : null;
+          } catch {
+            return null;
+          }
+        };
+        const runHasVisualTargets = (r: StoredAuditRun | null): boolean =>
+          Boolean(r && ((r.preparedTargets?.length ?? 0) > 0 || (r.preparedKeys?.length ?? 0) > 0 || (r.unavailableTargets?.length ?? 0) > 0));
+        let auditRun: StoredAuditRun | null = null;
+        if (explicitRunId) {
+          auditRun = parseRun(store.getMetaValue('audit_run_id:' + explicitRunId));
+          if (!auditRun) {
+            return { isError: true, content: [{ type: 'text', text: '未找到指定的审核批次，拒绝回传' }] };
+          }
+          if (explicitAuditorConvId && auditRun.auditorConversationId && auditRun.auditorConversationId !== explicitAuditorConvId) {
+            return { isError: true, content: [{ type: 'text', text: '审核批次与传入的 auditorConversationId 不匹配，拒绝回传' }] };
+          }
+        } else if (explicitAuditorConvId) {
+          const candidates: StoredAuditRun[] = [];
+          const seenRunKeys = new Set<string>();
+          const pushCandidate = (raw: string | null) => {
+            const parsed = parseRun(raw);
+            if (!parsed) return;
+            const k = parsed.auditRunId ?? parsed.stubAuditId ?? parsed.auditId ?? '';
+            if (k && seenRunKeys.has(k)) return;
+            if (k) seenRunKeys.add(k);
+            candidates.push(parsed);
+          };
+          const rawAudIds = store.getMetaValue('audit_run_aud_ids:' + explicitAuditorConvId);
+          if (rawAudIds) {
+            try {
+              const ids = JSON.parse(rawAudIds);
+              if (Array.isArray(ids)) {
+                for (const id of ids) {
+                  if (typeof id === 'string') pushCandidate(store.getMetaValue('audit_run_id:' + id));
+                }
+              }
+            } catch {
+              // 损坏索引忽略，回退单键检查
+            }
+          }
+          pushCandidate(store.getMetaValue('audit_run_aud:' + explicitAuditorConvId));
+          const activeCandidates = candidates.filter((c) => {
+            const stubId = c.stubAuditId ?? c.auditId;
+            const stub = stubId ? store.getAudit(stubId) : null;
+            return Boolean(stub && (stub.deepStatus === 'running' || stub.deepStatus === 'queued'));
+          });
+          if (activeCandidates.length > 1) {
+            return { isError: true, content: [{ type: 'text', text: '该 auditorConversationId 对应多个活动审核批次，请显式传入 auditRunId' }] };
+          }
+          if (activeCandidates.length === 1) {
+            auditRun = activeCandidates[0]!;
+          } else if (candidates.length === 1) {
+            auditRun = candidates[0]!;
+          }
         }
+        const resolvedAuditorConvId =
+          explicitAuditorConvId ||
+          auditRun?.auditorConversationId ||
+          (!hasVisualReviews ? legacyInferredAuditorConvId : null);
+        if (auditRun) {
+          if (
+            (auditRun.conversationId && auditRun.conversationId !== convId) ||
+            (auditRun.ticketId ?? null) !== (ticketId ?? null) ||
+            (auditRun.projectId && targetProjectId && auditRun.projectId !== targetProjectId)
+          ) {
+            return { isError: true, content: [{ type: 'text', text: '审核批次与目标会话、工单或项目身份不一致，拒绝回传' }] };
+          }
+          if (args.resultId && auditRun.resultId !== args.resultId) {
+            return { isError: true, content: [{ type: 'text', text: '审核回传的 resultId 与当前审核批次绑定的报告不一致，拒绝跨报告写入' }] };
+          }
+        }
+        const effectiveResultId = auditRun?.resultId ?? args.resultId ?? (
+          store.raw
+            .prepare('SELECT id FROM text_results WHERE conversation_id = ? ORDER BY finished_at DESC, rowid DESC LIMIT 1')
+            .get(convId) as { id?: string } | undefined
+        )?.id ?? null;
+        const resolvedRunId = auditRun?.auditRunId ?? auditRun?.stubAuditId ?? auditRun?.auditId ?? null;
+        const batchIdentity = resolvedRunId ?? explicitRunId ?? explicitAuditorConvId ?? 'nobatch';
+        const genericDedupeKey = args.recommendation !== 'revise'
+          ? 'audit_dedupe:' + crypto.createHash('sha256').update(JSON.stringify([
+              batchIdentity,
+              effectiveResultId ?? '',
+              convId,
+              ticketId ?? '',
+              finalVerdict,
+              args.recommendation ?? null,
+              evidence.lastStepIndex,
+              rawCustomNotes,
+              args.findings ?? [],
+              args.requirementSummary ?? '',
+              args.deliverableReviews ?? [],
+            ])).digest('hex')
+          : null;
+        const scopeKey = effectiveResultId
+          ? `res:${effectiveResultId}`
+          : (ticketId ? `tkt:${ticketId}:${convId}` : `conv:${convId}`);
 
-        auditRecord = store.insertAudit({
-          id: revisionId,
-          ticketId,
-          conversationId: convId,
-          verdict: finalVerdict,
-          evidence,
-          notes,
-          auditTier: hasLlmVerdict ? 'deep_ai' : 'manual_rule',
-          deepStatus: hasLlmVerdict ? 'completed' : 'none',
-          recommendation: args.recommendation ?? null,
-          requirementSummary: args.requirementSummary?.trim() || null,
-          auditorConversationId: resolvedAuditorConvId,
-          riskLevel: risk.riskLevel,
-          riskScore: risk.riskScore,
-          riskReasons: risk.riskReasons,
-          findings: (args.findings ?? []) as AuditFinding[],
-        });
+        const hasRunningVisualBatchOnConv = (): boolean => {
+          const convStubs = store
+            .listAuditsByConversation(convId, 20)
+            .filter((a) => a.deepStatus === 'running' || a.deepStatus === 'queued');
+          for (const stub of convStubs) {
+            const r = parseRun(store.getMetaValue('audit_run_id:' + stub.id));
+            if (runHasVisualTargets(r)) return true;
+          }
+          const latestConvRun = parseRun(store.getMetaValue('audit_run_conv:' + convId));
+          if (runHasVisualTargets(latestConvRun)) {
+            const stubId = latestConvRun?.stubAuditId ?? latestConvRun?.auditId;
+            const stub = stubId ? store.getAudit(stubId) : null;
+            if (stub && (stub.deepStatus === 'running' || stub.deepStatus === 'queued')) return true;
+          }
+          return false;
+        };
+
+        let dedupedAudit: AuditRecord | null = null;
+        let dedupedText = '该审核结论已记录，无需重复回传';
+        try {
+          store.writeAtomic(() => {
+            // 1. 无批次身份视觉 pass：存在运行中视觉批次或已有有效审核结果时一律拒绝，绝不借用或覆盖。
+            if (!auditRun && hasVisualPass) {
+              const hasExistingValidReview = effectiveResultId
+                ? store
+                    .listDeliverableReviewsByResult(effectiveResultId)
+                    .some((r) => (r.kind === 'image' || r.kind === 'video') && r.status !== 'visual_unavailable')
+                : false;
+              const hasExistingValidBatch = Boolean(store.getMetaValue('audit_latest_valid:' + scopeKey));
+              if (hasRunningVisualBatchOnConv() || hasExistingValidReview || hasExistingValidBatch) {
+                throw new Error(
+                  '提交视觉通过结论必须提供有效的 auditRunId 或唯一匹配的 auditorConversationId，已拒绝回传且未改动正在运行的审核批次',
+                );
+              }
+            }
+
+            // 2. 同批次/同审核会话原子去重
+            if (resolvedRunId) {
+              const doneId = store.getMetaValue('audit_run_done:' + resolvedRunId);
+              const doneAudit = doneId ? store.getAudit(doneId) : null;
+              if (doneAudit) {
+                dedupedAudit = doneAudit;
+                dedupedText = '该审核批次已提交裁决，无需重复回传';
+                return;
+              }
+            }
+            if (hasLlmVerdict && explicitAuditorConvId && !resolvedRunId) {
+              const previous = store.listAuditsByConversation(convId, 50).find((a) =>
+                a.ticketId === ticketId && a.auditTier === 'deep_ai' && a.deepStatus === 'completed'
+                && a.auditorConversationId === explicitAuditorConvId);
+              if (previous) {
+                dedupedAudit = previous;
+                dedupedText = '该审核会话已提交裁决，无需重复回传';
+                return;
+              }
+            }
+            if (genericDedupeKey) {
+              const existingId = store.getMetaValue(genericDedupeKey);
+              const existingAudit = existingId ? store.getAudit(existingId) : null;
+              if (existingAudit) {
+                dedupedAudit = existingAudit;
+                return;
+              }
+            }
+
+            // 3. 拦截失败批次与过期旧批次晚到覆盖
+            if (auditRun) {
+              const stubId = auditRun.stubAuditId ?? auditRun.auditId;
+              const stub = stubId ? store.getAudit(stubId) : null;
+              if (stub?.deepStatus === 'failed') {
+                throw new Error('该审核批次已失败或过期，拒绝覆盖审核结果');
+              }
+              const rawLatest = store.getMetaValue('audit_latest_valid:' + scopeKey);
+              if (rawLatest) {
+                try {
+                  const latestValid = JSON.parse(rawLatest) as { auditRunId?: string; runSeq?: number };
+                  if (
+                    typeof latestValid.runSeq === 'number' &&
+                    typeof auditRun.runSeq === 'number' &&
+                    latestValid.auditRunId !== resolvedRunId &&
+                    auditRun.runSeq < latestValid.runSeq
+                  ) {
+                    throw new Error('已存在更新的有效审核批次结果，拒绝以过期旧批次覆盖');
+                  }
+                } catch (err) {
+                  if (err instanceof Error && err.message.includes('拒绝以过期旧批次覆盖')) throw err;
+                }
+              }
+            }
+
+            if (args.deliverableReviews && args.deliverableReviews.length > 0) {
+              const curSettings = loadDeckSettings(paths);
+              const recordedModel =
+                auditRun?.model ||
+                (resolvedAuditorConvId ? store.getMetaValue('audit_model:' + resolvedAuditorConvId) : null) ||
+                curSettings.visualAuditModel ||
+                curSettings.models.auditor;
+              const preparedTargetMap = new Map(
+                (auditRun?.preparedTargets ?? []).map((p) => [p.key, p]),
+              );
+              const preparedKeySet = new Set(auditRun?.preparedKeys ?? []);
+              const unavailableMap = new Map(
+                (auditRun?.unavailableTargets ?? []).map((u) => [u.key, u.reason]),
+              );
+              const prevUnavailSet = new Set(
+                effectiveResultId
+                  ? store
+                      .listDeliverableReviewsByResult(effectiveResultId)
+                      .filter((r) => r.status === 'visual_unavailable')
+                      .map((r) => r.targetKey)
+                  : [],
+              );
+              let reportFilesArray: Array<Record<string, unknown> | null> | null = null;
+              if (effectiveResultId) {
+                const rawFiles = store.getMetaValue('report_files:' + effectiveResultId);
+                if (rawFiles) {
+                  try {
+                    const parsed = JSON.parse(rawFiles);
+                    if (Array.isArray(parsed)) reportFilesArray = parsed as Array<Record<string, unknown> | null>;
+                  } catch {
+                    reportFilesArray = null;
+                  }
+                }
+              }
+              store.upsertDeliverableReviews(
+                args.deliverableReviews.map((dr) => {
+                  const isVisual = dr.kind === 'image' || dr.kind === 'video';
+                  const unavailReason = unavailableMap.get(dr.targetKey);
+                  let blockedByRun = false;
+                  let blockedReason = unavailReason || '';
+                  if (isVisual && auditRun) {
+                    const prepTarget = preparedTargetMap.get(dr.targetKey);
+                    const matchesPrep = prepTarget
+                      ? prepTarget.kind === dr.kind && prepTarget.name === dr.targetName
+                      : preparedKeySet.has(dr.targetKey);
+                    if (!matchesPrep) {
+                      blockedByRun = true;
+                      blockedReason = '本次审核未随附有效视觉输入，服务端禁止覆写为通过';
+                    } else if (prepTarget?.fingerprint && reportFilesArray) {
+                      const idxMatch = dr.targetKey.match(/^(?:image|video):(\d+):/);
+                      if (idxMatch) {
+                        const entry = reportFilesArray[Number(idxMatch[1])];
+                        if (
+                          !entry ||
+                          typeof entry !== 'object' ||
+                          (entry.fingerprint !== prepTarget.fingerprint && entry.legacyFingerprint !== prepTarget.fingerprint)
+                        ) {
+                          blockedByRun = true;
+                          blockedReason = '附件指纹与原报告快照不一致，禁止写入视觉通过';
+                        }
+                      }
+                    }
+                  }
+                  const blockedByNoBatch = Boolean(isVisual && !auditRun && (dr.status === 'pass' || prevUnavailSet.has(dr.targetKey)));
+                  const forceUnavailable = Boolean(unavailReason || blockedByRun || blockedByNoBatch);
+                  return {
+                    resultId: effectiveResultId,
+                    ticketId,
+                    conversationId: convId,
+                    targetKey: dr.targetKey,
+                    targetName: dr.targetName,
+                    kind: dr.kind,
+                    sceneType: dr.sceneType,
+                    status: forceUnavailable ? 'visual_unavailable' : dr.status,
+                    summary: forceUnavailable
+                      ? blockedReason || '未找到有效的视觉先审批次，禁止写入视觉通过'
+                      : dr.summary,
+                    issues: forceUnavailable ? [] : (dr.issues ?? []),
+                    model: recordedModel,
+                    auditorConversationId: resolvedAuditorConvId,
+                  };
+                }),
+              );
+            }
+            if (hasLlmVerdict) {
+              const stubId = auditRun?.stubAuditId ?? auditRun?.auditId;
+              if (stubId) {
+                store.completeAuditRun(stubId, resolvedAuditorConvId);
+              } else if (explicitAuditorConvId) {
+                store.completeRunningAuditsForConversation(convId, explicitAuditorConvId);
+              } else if (!hasVisualReviews) {
+                // 纯文本/非视觉兼容路径：仅在唯一非视觉运行中存根存在时收口，绝不误完结任何视觉批次。
+                const nonVisualRunning = store
+                  .listAuditsByConversation(convId, 10)
+                  .filter(
+                    (a) =>
+                      (a.deepStatus === 'running' || a.deepStatus === 'queued') &&
+                      !runHasVisualTargets(parseRun(store.getMetaValue('audit_run_id:' + a.id))),
+                  );
+                if (nonVisualRunning.length === 1) {
+                  store.completeAuditRun(nonVisualRunning[0]!.id, resolvedAuditorConvId);
+                }
+              }
+            }
+
+            const inserted = store.insertAudit({
+              id: revisionId,
+              ticketId,
+              conversationId: convId,
+              verdict: finalVerdict,
+              evidence,
+              notes,
+              auditTier: hasLlmVerdict ? 'deep_ai' : 'manual_rule',
+              deepStatus: hasLlmVerdict ? 'completed' : 'none',
+              recommendation: args.recommendation ?? null,
+              requirementSummary: args.requirementSummary?.trim() || null,
+              auditorConversationId: resolvedAuditorConvId,
+              riskLevel: risk.riskLevel,
+              riskScore: risk.riskScore,
+              riskReasons: risk.riskReasons,
+              findings: (args.findings ?? []) as AuditFinding[],
+            });
+            auditRecord = inserted;
+            if (genericDedupeKey) {
+              store.setMetaValue(genericDedupeKey, inserted.id);
+            }
+            if (resolvedRunId) {
+              store.setMetaValue('audit_run_done:' + resolvedRunId, inserted.id);
+              store.setMetaValue(
+                'audit_latest_valid:' + scopeKey,
+                JSON.stringify({
+                  auditRunId: resolvedRunId,
+                  runSeq: auditRun?.runSeq ?? 0,
+                  auditId: inserted.id,
+                }),
+              );
+            }
+          });
+        } catch (err) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+          };
+        }
+        if (dedupedAudit) {
+          return {
+            content: [{ type: 'text', text: dedupedText }],
+            structuredContent: modelPayload({ audit: dedupedAudit, deduplicated: true }),
+          };
+        }
+        const savedAudit: AuditRecord | null = auditRecord;
+        if (!savedAudit) {
+          return { isError: true, content: [{ type: 'text', text: '审核结果未能落库' }] };
+        }
+        const confirmedAudit: AuditRecord = savedAudit;
+        auditRecord = confirmedAudit;
         store.insertActivityEvent(convId, targetProjectId, 'audit', {
-          auditId: auditRecord.id,
-          verdict: auditRecord.verdict,
-          notes: auditRecord.notes,
-          auditTier: auditRecord.auditTier,
+          auditId: confirmedAudit.id,
+          verdict: confirmedAudit.verdict,
+          notes: confirmedAudit.notes,
+          auditTier: confirmedAudit.auditTier,
           riskLevel: risk.riskLevel,
           riskScore: risk.riskScore,
           ...(args.recommendation ? { recommendation: args.recommendation } : {}),
@@ -1538,7 +2500,7 @@ export function createSuperAgentServer(
           store.setMetaValue('revise_round:conv:' + convId, '{}');
         }
         const shouldNotifyMaster = args.notifyMaster ?? hasLlmVerdict;
-        if (shouldNotifyMaster && auditRecord) {
+        if (shouldNotifyMaster) {
           const currentSettings = loadDeckSettings(paths);
           const fallbackMaster = resolveMasterConversationId(store, currentSettings);
           if (fallbackMaster && fallbackMaster !== convId) {
@@ -1569,7 +2531,7 @@ export function createSuperAgentServer(
 
             // 先入 Outbox 持久化再尝试即时投递：主控正忙时保留为 pending，待空闲自动补发
             const { record: delivery } = store.enqueueBridgeDelivery({
-              dedupeKey: `audit_master:${auditRecord.id}`,
+              dedupeKey: `audit_master:${confirmedAudit.id}`,
               direction: 'to_commander',
               targetConversationId: fallbackMaster,
               sourceTicketId: ticketId,
@@ -1704,7 +2666,7 @@ export function createSuperAgentServer(
             ].join('\n');
 
             const { record: revDelivery } = store.enqueueBridgeDelivery({
-              dedupeKey: `audit_revise:${auditRecord.id}`,
+              dedupeKey: `audit_revise:${confirmedAudit.id}`,
               direction: 'to_worker',
               targetConversationId: convId,
               sourceTicketId: ticketId,
@@ -1737,18 +2699,20 @@ export function createSuperAgentServer(
         }
       }
 
+      const finalAudit: AuditRecord | null = auditRecord;
       const payload = {
         evidence,
-        audit: auditRecord,
+        audit: finalAudit,
         ...(masterDelivery ? { masterDelivery } : {}),
         ...(reviseDelivery ? { reviseDelivery } : {}),
         ...(reviseEscalation ? { reviseEscalation } : {}),
+        ...(teamMemoryVerification ? { teamMemoryVerification } : {}),
       };
       liveStateCache.invalidate();
       watcherLoop?.notifyActivity?.();
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify({
-          ...payload, audit: auditRecord ? { ...auditRecord, evidence: undefined } : null,
+          ...payload, audit: finalAudit ? { ...finalAudit, evidence: undefined } : null,
         }, null, 2)) }],
         structuredContent: modelPayload(payload),
       };
@@ -1781,6 +2745,18 @@ export function createSuperAgentServer(
           .boolean()
           .optional()
           .describe('决策后是否自动把批复回推给原 Worker 对话（默认按事件桥策略对 pending 拍板回推）'),
+        referencedTeamMemories: z
+          .array(
+            z.object({
+              memorySpaceId: z.string().optional(),
+              projectId: z.string().nullable(),
+              memoryId: z.string(),
+              version: z.number().int().min(1),
+            }),
+          )
+          .max(32)
+          .optional()
+          .describe('可选：若本次决策依赖团队记忆引用，提交前复核空间/版本仍有效且未撤销'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
@@ -1815,8 +2791,15 @@ export function createSuperAgentServer(
       if (reviewTicketId && inputProjectId && store.getTicket(reviewTicketId)?.projectId !== inputProjectId) {
         return { isError: true, content: [{ type: 'text', text: '拍板工单不属于指定项目' }] };
       }
-      if (reviewTicketId && ['approve', 'ack'].includes(args.decision) && hasPendingMedia(store, reviewTicketId)) {
-        return { isError: true, content: [{ type: 'text', text: '请先在成果审核中逐项处理图片或视频' }] };
+      if (reviewTicketId && inputConvId) {
+        const checkTkt = store.getTicket(reviewTicketId);
+        const activeAsg = checkTkt ? resolveActiveTicketAssignment(store, checkTkt) : null;
+        if (
+          (checkTkt?.activeAssignmentId && activeAsg?.conversationId !== inputConvId) ||
+          (convAsg && convAsg.ticketId !== reviewTicketId)
+        ) {
+          return { isError: true, content: [{ type: 'text', text: '该会话不是当前工单的有效 Assignment，无法执行拍板或验收' }] };
+        }
       }
       if (!attention && reviewTicketId) {
         attention = store.listAttentions({ ticketId: reviewTicketId, status: 'pending' })[0] ?? null;
@@ -1825,8 +2808,86 @@ export function createSuperAgentServer(
         }
       }
       if (attention && args.decision === 'ack') throw new Error('已阅不能代替拍板，请明确处理问题');
+      let teamMemoryVerification: Record<string, unknown> | undefined;
+      if (args.referencedTeamMemories && args.referencedTeamMemories.length > 0) {
+        const refProjId =
+          inputProjectId ??
+          (reviewTicketId ? store.getTicket(reviewTicketId)?.projectId : null) ??
+          convAsg?.projectId ??
+          (inputConvId ? getConversationSummary(paths.summariesDbPath, inputConvId)?.projectId : null) ??
+          null;
+        const verify = await teamMemoryService.reader.verifyReferences(
+          refProjId,
+          loadProjects(paths.projectsDir),
+          args.referencedTeamMemories,
+        );
+        teamMemoryVerification = {
+          ok: verify.ok,
+          degraded: verify.degraded,
+          droppedIds: verify.droppedIds,
+          reason: verify.reason,
+          runtimeInstanceId: verify.runtimeInstanceId,
+        };
+        if (
+          !verify.ok &&
+          (args.decision === 'approve' || args.decision === 'ack' || args.decision === 'resolve')
+        ) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `引用的团队记忆已失效或不可验证（${verify.reason ?? 'invalid'}），不能作为验收依据`,
+              },
+            ],
+            structuredContent: { teamMemoryVerification },
+          };
+        }
+      }
       const wasAttentionPending = attention?.status === 'pending';
-      const { resolvedAttention, targetTicketId, updatedTicket } = store.writeAtomic(() => {
+      const {
+        resolvedAttention,
+        targetTicketId,
+        updatedTicket,
+        approvalHostCheck,
+        mediaBlocked,
+        hostGateError,
+      } = store.writeAtomic(() => {
+        if (reviewTicketId && ['approve', 'ack'].includes(args.decision) && hasPendingMedia(store, reviewTicketId)) {
+          return {
+            resolvedAttention: null,
+            targetTicketId: reviewTicketId,
+            updatedTicket: null,
+            approvalHostCheck: null,
+            mediaBlocked: true,
+            hostGateError: null as string | null,
+          };
+        }
+        const targetTicketId =
+          args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id ?? null;
+        let approvalHostCheck: ReturnType<typeof validateTicketLatestHostTurnForApproval> | null = null;
+        if (targetTicketId && (args.decision === 'approve' || args.decision === 'ack')) {
+          const existingTicket = store.getTicket(targetTicketId);
+          const needsHostGate = existingTicket
+            ? args.decision === 'approve'
+              ? isOpenStage(existingTicket.stage)
+              : existingTicket.stage === 'person/review'
+            : false;
+          if (existingTicket && needsHostGate) {
+            try {
+              approvalHostCheck = validateTicketLatestHostTurnForApproval(store, paths, existingTicket);
+            } catch (err) {
+              return {
+                resolvedAttention: null,
+                targetTicketId,
+                updatedTicket: null,
+                approvalHostCheck: null,
+                mediaBlocked: false,
+                hostGateError: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        }
         const resolvedAttention = attention
           ? store.resolveAttention(
               attention.id,
@@ -1835,8 +2896,6 @@ export function createSuperAgentServer(
             )
           : null;
 
-        const targetTicketId =
-          args.ticketId ?? attention?.ticketId ?? convAsg?.ticketId ?? openProjTicket?.id ?? null;
         let updatedTicket: TicketRecord | null = null;
         if (targetTicketId) {
           if (args.decision === 'ack') {
@@ -1858,11 +2917,34 @@ export function createSuperAgentServer(
                       : 'working/active';
             updatedTicket = store.updateTicketStage(targetTicketId, nextStage, undefined,
               args.decision === 'requeue' ? 'requeue' : 'decision');
+            if (args.decision === 'approve' && approvalHostCheck?.activeAsg && approvalHostCheck.latestReport) {
+              markApprovedTicketReports(store, {
+                ticketId: targetTicketId,
+                conversationId: approvalHostCheck.activeAsg.conversationId,
+                approvedResultId: approvalHostCheck.latestReport.id,
+                approvedStep: approvalHostCheck.latestReport.step,
+                approveNote: args.note?.trim() || null,
+                nowIso: new Date().toISOString(),
+              });
+            }
           }
         }
 
-        return { resolvedAttention, targetTicketId, updatedTicket };
+        return {
+          resolvedAttention,
+          targetTicketId,
+          updatedTicket,
+          approvalHostCheck,
+          mediaBlocked: false,
+          hostGateError: null as string | null,
+        };
       });
+      if (mediaBlocked) {
+        return { isError: true, content: [{ type: 'text', text: '请先在成果审核中逐项处理图片或视频' }] };
+      }
+      if (hostGateError) {
+        return { isError: true, content: [{ type: 'text', text: hostGateError }] };
+      }
       if (updatedTicket && !isOpenStage(updatedTicket.stage)) advanceQueue();
       const acknowledgedConversations: Array<{
         readonly conversationId: string;
@@ -1877,12 +2959,25 @@ export function createSuperAgentServer(
         args.decision === 'ack'
       ) {
         const ackConvIds = new Set<string>();
-        if (inputConvId) ackConvIds.add(inputConvId);
-        if (attention?.conversationId) ackConvIds.add(attention.conversationId);
         if (targetTicketId) {
-          for (const asg of store.listAssignmentsByTicket(targetTicketId)) {
-            if (asg.conversationId) ackConvIds.add(asg.conversationId);
+          const targetTkt = store.getTicket(targetTicketId);
+          const activeAsg = targetTkt ? resolveActiveTicketAssignment(store, targetTkt) : null;
+          // 仅确认当前有效 Assignment 会话，严禁无条件批量确认历史 Assignment 或已改绑至其他工单的会话。
+          if (activeAsg?.conversationId) {
+            ackConvIds.add(activeAsg.conversationId);
+          } else {
+            const canAckForTicket = (cid: string) => {
+              const bound = store.getAssignmentByConversation(cid);
+              return !bound || bound.ticketId === targetTicketId;
+            };
+            if (inputConvId && canAckForTicket(inputConvId)) ackConvIds.add(inputConvId);
+            if (attention?.conversationId && canAckForTicket(attention.conversationId)) {
+              ackConvIds.add(attention.conversationId);
+            }
           }
+        } else {
+          if (inputConvId) ackConvIds.add(inputConvId);
+          if (attention?.conversationId) ackConvIds.add(attention.conversationId);
         }
         if (ackConvIds.size === 0 && inputProjectId) {
           const projConvs = listConversationSummaries(paths.summariesDbPath, {
@@ -1902,7 +2997,11 @@ export function createSuperAgentServer(
           if (!firstAckProjectId && conv?.projectId && conv.projectId !== 'outside-of-project') {
             firstAckProjectId = conv.projectId;
           }
-          const ackTs = Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
+          const prevAck = Number(store.getMetaValue(`ack_conv:${convId}`) ?? '0') || 0;
+          const ackTs =
+            approvalHostCheck?.conv?.lastModifiedMs && approvalHostCheck.activeAsg?.conversationId === convId
+              ? Math.max(prevAck, approvalHostCheck.conv.lastModifiedMs)
+              : Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
           store.setMetaValue(`ack_conv:${convId}`, String(ackTs));
           acknowledgedConversations.push({ conversationId: convId, ackTs });
         }
@@ -1965,6 +3064,7 @@ export function createSuperAgentServer(
         ticket: updatedTicket,
         acknowledgedConversations,
         ...(workerDelivery ? { workerDelivery } : {}),
+        ...(teamMemoryVerification ? { teamMemoryVerification } : {}),
       };
       liveStateCache.invalidate();
       watcherLoop?.notifyActivity?.();
@@ -2211,7 +3311,12 @@ export function createSuperAgentServer(
       });
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { ...live, textInbox },
+        structuredContent: {
+          ...live,
+          textInbox,
+          teamMemoryStatus: teamMemoryService.getDiagnosticStatus(),
+          teamMemoryEffective: toPublicTeamMemoryConfig(teamMemoryService.config),
+        },
       };
     },
   );
@@ -2220,14 +3325,22 @@ export function createSuperAgentServer(
   mcpServer.registerTool('ui_text_results', {
     title: '文字成果',
     inputSchema: {
-      action: z.enum(['list', 'read', 'mark', 'summarize', 'follow', 'thumbnail', 'attachment']),
+      action: z.enum(['list', 'read', 'mark', 'summarize', 'follow', 'thumbnail', 'attachment', 'local', 'dossier', 'read_doc', 'audit', 'decide']),
       index: z.number().int().min(0).max(23).optional(),
+      docIndex: z.number().int().min(0).max(23).optional(),
       fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
       id: z.string().regex(/^[0-9a-f]{64}$/).optional(),
       offset: z.number().int().nonnegative().optional(),
       projectId: z.string().optional(), unread: z.boolean().optional(),
+      pendingDecision: z.boolean().optional(),
+      onlyTickets: z.boolean().optional(),
       model: z.string().trim().min(1).max(200).optional(),
+      auditModel: z.string().trim().min(1).max(200).optional(),
+      visualOnly: z.boolean().optional(),
+      decision: z.enum(['approve', 'reject']).optional(),
+      note: z.string().trim().max(4000).optional(),
       message: z.string().trim().min(1).max(8000).optional(),
+      op: z.enum(['open', 'reveal', 'copy_path', 'copy_file', 'copy_image']).optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   }, async args => {
@@ -2236,7 +3349,49 @@ export function createSuperAgentServer(
       if (args.action === 'list') return done(listTextResults(store, args));
       if (!args.id) throw new Error('请选择一份成果');
       if (args.action === 'read') return done(readTextResult(store, args.id, args.offset));
+      if (args.action === 'dossier') {
+        if (store.raw.prepare("SELECT 1 FROM result_summaries WHERE result_id=? AND status='running' LIMIT 1").get(args.id)) {
+          // 仅传入 null endpoint 与 onlyResultId 精准回收当前条目已完成的整理会话，避免扫全部 running 与触发新请求。
+          updateResultSummaries(store, paths, loadDeckSettings(paths), null, options.fetchImpl, undefined, { onlyResultId: args.id });
+        }
+        return done({ dossier: readDeliveryDossier(store, paths, args.id) });
+      }
       const item = getResult(store, args.id);
+      if (args.action === 'read_doc') {
+        if (args.docIndex == null) throw new Error('请选择要预览的文档');
+        const docs = extractReportDeliverables(item.body).filter((d) => d.kind === 'document' && d.path);
+        const doc = docs[args.docIndex];
+        if (!doc?.path) throw new Error('未找到该文档交付物');
+        const curSettings = loadDeckSettings(paths);
+        const proj = loadProjects(paths.projectsDir).find((p) => p.id === item.projectId);
+        const allowedRoots = [...(proj?.folderPaths ?? []), ...(curSettings.authorizedMediaDirs ?? [])];
+        return done({ docPreview: readLocalDocumentPreview(doc.path, allowedRoots) });
+      }
+      if (args.action === 'audit') {
+        const currentSettings = loadDeckSettings(paths);
+        const lsEndpoint = await resolveLanguageServerEndpoint({ env, daemonDir: paths.daemonDir, fetchImpl: options.fetchImpl });
+        // 手动审核历史报告必须忠实绑定该报告自身的 ticketId，避免被改绑后的新工单劫持。
+        const dispatchRes = dispatchDeepAuditForConversation({
+          mode: 'manual',
+          projectId: item.projectId,
+          projectName: item.projectName,
+          conversationId: item.conversationId,
+          ticketId: item.ticketId,
+          lsEndpoint,
+          currentSettings,
+          overrideModel: args.auditModel,
+          visualOnly: args.visualOnly,
+          resultId: item.id,
+          userInstruction: args.message,
+        });
+        if (!dispatchRes.triggered) throw new Error(dispatchRes.reason || '无法启动审核');
+        return done({ notice: args.visualOnly ? '已启动视觉先审' : '已启动严格审核' });
+      }
+      if (args.action === 'local') {
+        if (args.index == null || !args.op) throw new Error('请选择报告中的媒体及操作');
+        return done(await performReportMediaAction(item.body, args.index, args.op,
+          { files: store.getMetaValue('report_files:' + item.id), finishedAt: item.finishedAt }));
+      }
       if (args.action === 'thumbnail' || args.action === 'attachment') {
         if (args.index == null) throw new Error('请选择报告中的图片或视频');
         return done(await reportAttachment(item.body, args.index, args.action, args.offset, args.fingerprint,
@@ -2251,9 +3406,164 @@ export function createSuperAgentServer(
       const settings = loadDeckSettings(paths);
       if (args.action === 'summarize') {
         const endpoint = await resolveLanguageServerEndpoint({ env, daemonDir: paths.daemonDir, fetchImpl: options.fetchImpl });
-        await requestResultSummary(store, endpoint, item.id, args.model || settings.summaryModel || 'flash', options.fetchImpl);
+        const claimed = await requestResultSummary(store, endpoint, item.id, args.model || settings.summaryModel || 'flash', options.fetchImpl);
         liveStateCache.invalidate();
-        return done({ notice: '总结已提交，可稍后回来查看。' });
+        return done({ notice: claimed ? '总结已提交，可稍后回来查看。' : '该模型已在整理中，请稍候。' });
+      }
+      if (args.action === 'decide') {
+        if (args.decision !== 'approve' && args.decision !== 'reject') {
+          throw new Error('请选择有效的拍板动作（通过或退回修改）');
+        }
+        if (args.decision === 'approve') {
+          const nowIso = new Date().toISOString();
+          const approveNote = args.note?.trim() || null;
+          let approvedTicketId: string | null = null;
+          let approvedActiveConvId: string | null = null;
+          let approvedConvAtLatest = false;
+          let approvedConvLastModMs = 0;
+          store.writeAtomic(() => {
+            const checked = validateDeliveryTarget(store, paths, item.id, { mode: 'approve' });
+            if (checked.ticket && isOpenStage(checked.ticket.stage)) {
+              store.updateTicketStage(checked.ticket.id, 'completed', undefined, 'decision');
+              for (const att of store.listAttentions({ ticketId: checked.ticket.id, status: 'pending' })) {
+                store.resolveAttention(att.id, 'resolved', approveNote || '交付验收台通过');
+              }
+              approvedTicketId = checked.ticket.id;
+              approvedActiveConvId = checked.activeAsg?.conversationId ?? checked.item.conversationId;
+              // 仅把当前被验收报告写入 approved，同会话更早未读报告只标已读。
+              markApprovedTicketReports(store, {
+                ticketId: checked.ticket.id,
+                conversationId: checked.item.conversationId,
+                approvedResultId: checked.item.id,
+                approvedStep: checked.item.step,
+                approveNote,
+                nowIso,
+              });
+            } else {
+              store.raw
+                .prepare(
+                  "UPDATE text_results SET decision = 'approved', decision_note = COALESCE(?, decision_note), decided_at = ?, read_at = COALESCE(read_at, ?), needs_action = 0 WHERE id = ?",
+                )
+                .run(approveNote, nowIso, nowIso, item.id);
+            }
+            approvedConvAtLatest = Boolean(
+              checked.isLatestDelivery &&
+              isReportAtHostLatestTurn(store, paths, checked.item, checked.conv),
+            );
+            approvedConvLastModMs = checked.conv?.lastModifiedMs ?? 0;
+          });
+          if (approvedTicketId) {
+            advanceQueue();
+            // 仅确认当前有效 Assignment，绝不无条件批量确认历史 Assignment。
+            if (approvedActiveConvId && approvedConvAtLatest && approvedConvLastModMs > 0) {
+              const prevAck = Number(store.getMetaValue(`ack_conv:${approvedActiveConvId}`) ?? '0') || 0;
+              store.setMetaValue(`ack_conv:${approvedActiveConvId}`, String(Math.max(prevAck, approvedConvLastModMs)));
+            }
+          } else if (approvedConvAtLatest && approvedConvLastModMs > 0) {
+            // 仅当本条报告就是宿主最新有效轮次时才推进 ack 水位，严禁覆盖未入库的新轮次。
+            const prevAck = Number(store.getMetaValue(`ack_conv:${item.conversationId}`) ?? '0') || 0;
+            store.setMetaValue(`ack_conv:${item.conversationId}`, String(Math.max(prevAck, approvedConvLastModMs)));
+          }
+          store.insertActivityEvent(item.conversationId, item.projectId, 'report', {
+            controlAction: 'approve',
+            resultId: item.id,
+            ticketId: item.ticketId,
+            note: approveNote,
+          });
+          liveStateCache.invalidate();
+          return done({
+            notice: item.ticketId ? '已验收通过（未唤醒原会话）' : '已通过本次交付（未触发后续执行）',
+          });
+        }
+        const reason = args.note?.trim();
+        if (!reason) throw new Error('不通过退回修改必须填写评语和理由');
+        const precheck = validateDeliveryTarget(store, paths, item.id, { mode: 'reject' });
+        const rejectDedupeKey =
+          'reject:' + item.id + ':' + crypto.createHash('sha256').update(reason).digest('hex').slice(0, 16);
+        const rejectText = [
+          `[交付验收未通过 · 退回修改 · 第 ${item.step} 步 · ${item.title}]`,
+          `评语与修改理由：${reason}`,
+        ].join('\n');
+        const sent = await sendSuperAgentMessage(store, paths, {
+          conversationId: item.conversationId,
+          message: rejectText,
+          dedupeKey: rejectDedupeKey,
+        }, {
+          env, fetchImpl: options.fetchImpl, skipFollowUpContext: true,
+          canSendFollowUp: () => {
+            // 实际 HTTP 投递前复用同一校验函数并比对异步等待前基线，拦截 GetConversation 期间新增轮次或改绑。
+            validateDeliveryTarget(store, paths, item.id, { mode: 'reject', baseline: precheck.baseline });
+            return true;
+          },
+        });
+        if (sent.uncertain) {
+          store.insertActivityEvent(item.conversationId, item.projectId, 'report', {
+            controlAction: 'reject_uncertain',
+            resultId: item.id,
+            ticketId: item.ticketId,
+            uncertain: true,
+            dedupeKey: rejectDedupeKey,
+            note: reason,
+          });
+          throw new Error('退回消息网络送达状态未知，已记录防重复键且未标记退回，请先核对原会话');
+        }
+        if (!sent.delivered) throw new Error(sent.error || '退回意见发送失败，请稍后再试');
+        if (sent.deduplicated) {
+          throw new Error('该退回意见此前已送达原会话（防重复键已拦截再次投递），请先核对原会话与最新工单状态');
+        }
+        const nowIso = new Date().toISOString();
+        let driftError: string | null = null;
+        const baselineAttentionSet = new Set(precheck.baseline.pendingAttentionIds);
+        store.writeAtomic(() => {
+          const after = validateDeliveryTarget(store, paths, item.id, { mode: 'inspect' });
+          const driftReason = detectDeliveryBaselineDrift(precheck.baseline, after.baseline);
+          const invalidTicketAfter = Boolean(
+            item.ticketId &&
+            (!after.ticket || !isOpenStage(after.ticket.stage) || !after.isActiveAssignment || !after.isLatestDelivery),
+          );
+          const invalidFreeAfter = Boolean(!item.ticketId && !after.isLatestDelivery);
+          if (driftReason || invalidTicketAfter || invalidFreeAfter) {
+            const reasonText = driftReason || '工单状态或有效轮次已发生并发变化';
+            driftError = `退回消息已送达原会话，但期间现场状态已并发变化（${reasonText}），已保留最新工单状态与待拍板事项，未覆盖且禁止自动重发，请立即核对原会话`;
+            store.insertActivityEvent(item.conversationId, item.projectId, 'report', {
+              controlAction: 'reject_concurrent_drift',
+              resultId: item.id,
+              ticketId: item.ticketId,
+              sentDelivered: true,
+              driftReason: reasonText,
+              currentTicketStage: after.ticket?.stage ?? null,
+              currentActiveAssignmentId: after.activeAsg?.id ?? null,
+              baselinePendingAttentionIds: precheck.baseline.pendingAttentionIds,
+              currentPendingAttentionIds: after.baseline.pendingAttentionIds,
+              note: reason,
+            });
+            return;
+          }
+          if (item.ticketId && after.ticket) {
+            store.updateTicketStage(after.ticket.id, 'working/active', undefined, 'resume');
+            // 仅解决发送前基线内已存在的旧待拍板事项，严禁解除发送期间并发新增的问题。
+            for (const att of store.listAttentions({ ticketId: after.ticket.id, status: 'pending' })) {
+              if (baselineAttentionSet.has(att.id)) {
+                store.resolveAttention(att.id, 'resolved', reason);
+              }
+            }
+          }
+          store.raw
+            .prepare(
+              "UPDATE text_results SET decision = 'rejected', decision_note = ?, decided_at = ?, read_at = COALESCE(read_at, ?), needs_action = 0 WHERE id = ?",
+            )
+            .run(reason, nowIso, nowIso, item.id);
+        });
+        liveStateCache.invalidate();
+        watcherLoop?.notifyActivity?.();
+        if (driftError) throw new Error(driftError);
+        store.insertActivityEvent(item.conversationId, item.projectId, 'report', {
+          controlAction: 'reject',
+          resultId: item.id,
+          ticketId: item.ticketId,
+          note: reason,
+        });
+        return done({ notice: '已附评语退回原会话修改' });
       }
       if (!args.message) throw new Error('请输入追问内容');
       checkFollowTarget(store, paths, item);
@@ -2265,6 +3575,12 @@ export function createSuperAgentServer(
         canSendFollowUp: () => { checkFollowTarget(store, paths, item); return true; },
       });
       if (!sent.delivered) throw new Error(sent.error || '发送失败，请稍后再试');
+      const nowIso = new Date().toISOString();
+      store.raw
+        .prepare(
+          "UPDATE text_results SET decision = COALESCE(decision, 'replied'), decision_note = COALESCE(decision_note, ?), decided_at = COALESCE(decided_at, ?), read_at = COALESCE(read_at, ?), needs_action = 0 WHERE id = ?",
+        )
+        .run(args.message.trim().slice(0, 4000), nowIso, nowIso, item.id);
       liveStateCache.invalidate();
       watcherLoop?.notifyActivity?.();
       return done({ notice: '已发送到原会话，回复将作为新成果展示。' });
@@ -2277,7 +3593,7 @@ export function createSuperAgentServer(
   mcpServer.registerTool('ui_media_review', {
     title: '成果审核',
     inputSchema: {
-      action: z.enum(['list','read','thumbnail','frames','open','openChat','approve','revise','precheck','discover','adopt','dismiss']),
+      action: z.enum(['list','read','thumbnail','frames','open','openChat','local','approve','revise','precheck','discover','adopt','dismiss']),
       conversationId: z.string().regex(/^[\w-]+$/).optional(),
       messageId: z.string().regex(/^a-\d+$/).optional(),
       index: z.number().int().min(0).max(23).optional(),
@@ -2289,6 +3605,7 @@ export function createSuperAgentServer(
       ticketId: z.string().optional(),
       note: z.string().trim().max(2000).optional(),
       seconds: z.number().finite().nonnegative().optional(),
+      op: z.enum(['open', 'reveal', 'copy_path', 'copy_file', 'copy_image']).optional(),
     },
     _meta: { ui: { visibility: ['app'] } },
   }, async (args) => {
@@ -2303,13 +3620,18 @@ export function createSuperAgentServer(
         const link = thread.messages.find((m) => m.role === 'assistant' && m.id === args.messageId)
           ?.localMedia?.[args.index];
         if (!link?.file || link.name !== args.name) throw new Error('原消息已变化，请刷新后重试');
-        await openLocalMedia(link.file);
-        return { content: [{ type: 'text', text: 'ok' }], structuredContent: { opened: true } };
+        const op = args.op ?? 'open';
+        const notice = await performLocalMediaAction(link.file, op);
+        return { content: [{ type: 'text', text: 'ok' }], structuredContent: { opened: op === 'open', notice } };
       }
       if (!id && action !== 'list' && action !== 'discover') throw new Error('缺少成果 ID');
+      if (action === 'local' && !args.op) throw new Error('请选择媒体操作');
       const result = await mediaAction(store, action === 'list' ? [] : loadProjects(paths.projectsDir),
-        { ...args, id: id!, offset, note: args.note ?? '', action }, paths.brainDir);
-      if (action !== 'list' && action !== 'read' && action !== 'thumbnail' && action !== 'frames' && action !== 'open') {
+        (action === 'local'
+          ? { action: 'local', id: id!, op: args.op! }
+          : { ...args, id: id!, offset, note: args.note ?? '', action }),
+        paths.brainDir);
+      if (action !== 'list' && action !== 'read' && action !== 'thumbnail' && action !== 'frames' && action !== 'open' && action !== 'local') {
         liveStateCache.invalidate();
       }
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ...result } };
@@ -2335,9 +3657,18 @@ export function createSuperAgentServer(
     },
     async (args) => {
       const detail = buildTicketDetail(store, paths, args);
+      const targetProjectId = detail.project?.id ?? detail.ticket?.projectId ?? args.projectId ?? null;
+      const teamMemory = targetProjectId
+        ? await buildTeamPanelState(targetProjectId, {
+            query: detail.ticket?.title ?? undefined,
+            budget: 1200,
+            limit: 10,
+          })
+        : undefined;
+      const payload = teamMemory ? { ...detail, teamMemory } : detail;
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: detail as unknown as Record<string, unknown>,
+        structuredContent: payload as unknown as Record<string, unknown>,
       };
     },
   );
@@ -2369,6 +3700,8 @@ export function createSuperAgentServer(
         conversationId: z.string().optional(),
         attentionId: z.string().optional(),
         note: z.string().optional(),
+        model: z.string().trim().min(1).max(200).optional(),
+        visualOnly: z.boolean().optional(),
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -2390,6 +3723,16 @@ export function createSuperAgentServer(
           (args.conversationId && store.getAssignmentByConversation(args.conversationId)?.ticketId !== args.ticketId))) {
         return { isError: true, content: [{ type: 'text', text: '工单与会话不匹配，请刷新后重试' }] };
       }
+      if (ticket && args.conversationId && (action === 'approve' || action === 'ack')) {
+        const activeAsg = resolveActiveTicketAssignment(store, ticket);
+        const bound = store.getAssignmentByConversation(args.conversationId);
+        if (
+          (ticket.activeAssignmentId && activeAsg?.conversationId !== args.conversationId) ||
+          (bound && bound.ticketId !== ticket.id)
+        ) {
+          return { isError: true, content: [{ type: 'text', text: '该会话不是当前工单的有效 Assignment，无法验收或确认' }] };
+        }
+      }
       if (args.attentionId) {
         const target = store.getAttention(args.attentionId);
         if (!target || target.status !== 'pending' || target.ticketId !== ticket?.id ||
@@ -2399,9 +3742,6 @@ export function createSuperAgentServer(
       }
       if (ticket && args.projectId && ticket.projectId !== args.projectId) {
         return { isError: true, content: [{ type: 'text', text: '工单不属于指定项目' }] };
-      }
-      if (ticket && (action === 'approve' || action === 'ack') && hasPendingMedia(store, ticket.id)) {
-        return { isError: true, content: [{ type: 'text', text: '请先在成果审核中处理全部待审图片和视频' }] };
       }
       if (action === 'delete') {
         if (ticket) {
@@ -2476,9 +3816,14 @@ export function createSuperAgentServer(
       }
 
       if (action === 'ack') {
+        if (ticket && hasPendingMedia(store, ticket.id)) {
+          return { isError: true, content: [{ type: 'text', text: '请先在成果审核中处理全部待审图片和视频' }] };
+        }
+        const preferredAsg = ticket ? resolveActiveTicketAssignment(store, ticket) : null;
         const convId =
           args.conversationId?.trim() ||
-          (ticket ? store.listAssignmentsByTicket(ticket.id)[0]?.conversationId : undefined);
+          preferredAsg?.conversationId ||
+          (ticket && !ticket.activeAssignmentId ? store.listAssignmentsByTicket(ticket.id)[0]?.conversationId : undefined);
         if (!convId) {
           return {
             isError: true,
@@ -2573,6 +3918,8 @@ export function createSuperAgentServer(
           ticketId: ticket?.id ?? null,
           lsEndpoint,
           currentSettings,
+          overrideModel: args.model,
+          visualOnly: args.visualOnly,
           userInstruction: args.note?.trim() || undefined,
           convLastModifiedMs: convSummary?.lastModifiedMs,
         });
@@ -2600,7 +3947,22 @@ export function createSuperAgentServer(
       if (action === 'pin' || action === 'unpin') {
         ticket = store.setTicketPinned(ticket.id, action === 'pin');
       } else {
-        const newlyResolvedAttentions = store.writeAtomic(() => {
+        let mediaBlockedInTx = false;
+        let hostGateErrorInTx: string | null = null;
+        const { newlyResolvedAttentions, approvedHostInfo } = store.writeAtomic(() => {
+          let approvedHostInfo: ReturnType<typeof validateTicketLatestHostTurnForApproval> | null = null;
+          if (ticket && action === 'approve' && hasPendingMedia(store, ticket.id)) {
+            mediaBlockedInTx = true;
+            return { newlyResolvedAttentions: [] as AttentionRecord[], approvedHostInfo };
+          }
+          if (ticket && action === 'approve') {
+            try {
+              approvedHostInfo = validateTicketLatestHostTurnForApproval(store, paths, ticket);
+            } catch (err) {
+              hostGateErrorInTx = err instanceof Error ? err.message : String(err);
+              return { newlyResolvedAttentions: [] as AttentionRecord[], approvedHostInfo: null };
+            }
+          }
           const nextStage = deriveStageFromControlAction(action);
           if (action === 'review' && store.listAttentions({ ticketId: ticket!.id, status: 'pending' }).length) {
             throw new Error('请先处理待拍板问题');
@@ -2630,8 +3992,25 @@ export function createSuperAgentServer(
               if (resolvedAtt) newlyResolvedAttentions.push(resolvedAtt);
             }
           }
-          return newlyResolvedAttentions;
+          if (action === 'approve' && ticket && approvedHostInfo?.activeAsg && approvedHostInfo.latestReport) {
+            // 仅对最新有效报告写入 approved，同会话更早未读历史报告只标已读，严禁批量写 approved。
+            markApprovedTicketReports(store, {
+              ticketId: ticket.id,
+              conversationId: approvedHostInfo.activeAsg.conversationId,
+              approvedResultId: approvedHostInfo.latestReport.id,
+              approvedStep: approvedHostInfo.latestReport.step,
+              approveNote: args.note?.trim() || null,
+              nowIso: new Date().toISOString(),
+            });
+          }
+          return { newlyResolvedAttentions, approvedHostInfo };
         });
+        if (mediaBlockedInTx) {
+          return { isError: true, content: [{ type: 'text', text: '请先在成果审核中处理全部待审图片和视频' }] };
+        }
+        if (hostGateErrorInTx) {
+          return { isError: true, content: [{ type: 'text', text: hostGateErrorInTx }] };
+        }
         if (
           newlyResolvedAttentions.length > 0 &&
           (action === 'resume' || action === 'approve' || action === 'requeue' || action === 'stop') &&
@@ -2656,17 +4035,20 @@ export function createSuperAgentServer(
         }
         if (action === 'approve' || action === 'stop' || action === 'drop') {
           advanceQueue();
-          const ackConvIds = new Set<string>();
-          if (args.conversationId?.trim()) ackConvIds.add(args.conversationId.trim());
-          for (const asg of store.listAssignmentsByTicket(ticket!.id)) {
-            if (asg.conversationId) ackConvIds.add(asg.conversationId);
-          }
-          for (const cid of ackConvIds) {
-            const conv = getConversationSummary(paths.summariesDbPath, cid);
-            store.setMetaValue(
-              `ack_conv:${cid}`,
-              String(Math.max(Date.now(), conv?.lastModifiedMs ?? 0)),
-            );
+          // 仅确认当前有效 Assignment 会话，严禁无条件批量确认历史 Assignment。
+          const activeAsg = resolveActiveTicketAssignment(store, ticket!);
+          const ackCid = activeAsg?.conversationId ?? (args.conversationId?.trim() || null);
+          if (ackCid) {
+            const ackBound = store.getAssignmentByConversation(ackCid);
+            if (!ackBound || ackBound.ticketId === ticket!.id) {
+              const conv = getConversationSummary(paths.summariesDbPath, ackCid);
+              const prevAck = Number(store.getMetaValue(`ack_conv:${ackCid}`) ?? '0') || 0;
+              const hostTs =
+                approvedHostInfo?.conv?.lastModifiedMs && approvedHostInfo.activeAsg?.conversationId === ackCid
+                  ? Math.max(prevAck, approvedHostInfo.conv.lastModifiedMs)
+                  : Math.max(Date.now(), conv?.lastModifiedMs ?? 0);
+              store.setMetaValue(`ack_conv:${ackCid}`, String(hostTs));
+            }
           }
         }
       }
@@ -2747,6 +4129,7 @@ export function createSuperAgentServer(
           defaultModels: currentSettings.models,
           attachmentsDir: path.join(path.dirname(currentSettings.activeDbPath), 'attachments'),
           masterConversationId: currentSettings.masterConversationId,
+          teamMemory: teamMemoryService,
         });
         const targetConvId = args.conversationId?.trim();
         if (targetConvId && result.delivered) {
@@ -2803,13 +4186,215 @@ export function createSuperAgentServer(
           .max(8000)
           .optional()
           .describe('拼装上下文块字符预算，默认 1800'),
+        includeTeamMemory: z
+          .boolean()
+          .optional()
+          .describe('启用 Team Memory 时是否一并按需召回 antigravity 团队记忆'),
+        teamAction: z
+          .enum(['recall', 'search', 'detail', 'source', 'capabilities', 'health'])
+          .optional()
+          .describe('可选 Team Memory 只读动作（默认 recall）'),
+        teamMemoryId: z
+          .string()
+          .optional()
+          .describe('teamAction=detail/source 时的 32 位十六进制 memoryId'),
+        teamMemoryScope: z
+          .enum(['project', 'global'])
+          .optional()
+          .describe('teamAction=detail/source 时的原始作用域（global 对应 projectId=null）'),
+        teamMemoryType: z
+          .enum([
+            'human_preference',
+            'engineering_rule',
+            'architecture_decision',
+            'project_knowledge',
+            'lesson_learned',
+            'handover_summary',
+            'human_decision_log',
+            'safety_redline',
+          ])
+          .optional()
+          .describe('可选 Team Memory 类型过滤'),
+        callerConversationId: z
+          .string()
+          .optional()
+          .describe('已废弃/不可信自报参数：仅作防冒用比对，不作为身份认证凭据'),
       },
       _meta: {
         ui: { visibility: ['model', 'app'] },
       },
     },
-    async (args) => {
+    async (args, extra) => {
       const limit = args.limit ?? 12;
+      const teamAction = args.teamAction ?? 'recall';
+      const wantTeam =
+        teamMemoryService.config.enabled && args.includeTeamMemory !== false;
+      const budgetChars = args.budgetChars ?? 1800;
+
+      let teamMemoryResult: Record<string, unknown> | undefined;
+      let teamRefsForContext: TeamMemoryReferences | null = null;
+      if (wantTeam) {
+        const trustedCaller = extractTrustedCallerIdentity(extra, env, options.resolveTrustedCaller);
+        const requireProject =
+          teamAction !== 'health' &&
+          teamAction !== 'capabilities' &&
+          !((teamAction === 'detail' || teamAction === 'source') && args.teamMemoryScope === 'global');
+        const gateScope = resolveAuthorizedTeamScope({
+          projectId: args.projectId,
+          trustedCaller,
+          claimedConversationId: args.callerConversationId,
+          requireProject,
+        });
+        if (!gateScope.ok) {
+          teamMemoryResult = {
+            action: teamAction,
+            ok: false,
+            degraded: gateScope.code === 'missing_project_mapping',
+            boundaryDegraded: false,
+            ...(teamAction === 'recall'
+              ? { projectId: null, memorySpaceId: 'antigravity', trust: TEAM_MEMORY_TRUST }
+              : {}),
+            items: [],
+            diagnostic: teamMemoryService.getDiagnosticStatus(),
+            error: {
+              code: gateScope.code,
+              status: gateScope.status,
+              detail: gateScope.code,
+              message: gateScope.message,
+            },
+          };
+        } else if (teamAction === 'health') {
+          try {
+            const info = await teamMemoryService.reader.health();
+            teamMemoryResult = {
+              action: 'health',
+              ok: true,
+              degraded: false,
+              health: info,
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+            };
+          } catch (err) {
+            const tmErr =
+              err instanceof TeamMemoryError
+                ? err
+                : new TeamMemoryError('offline', String(err), { degraded: true });
+            teamMemoryResult = {
+              action: 'health',
+              ok: false,
+              degraded: tmErr.degraded,
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+              error: {
+                code: tmErr.code,
+                status: tmErr.status,
+                detail: tmErr.detail,
+                message: tmErr.message,
+              },
+            };
+          }
+        } else if (teamAction === 'capabilities') {
+          try {
+            const caps = await teamMemoryService.reader.capabilities();
+            teamMemoryResult = {
+              action: 'capabilities',
+              ok: true,
+              degraded: false,
+              capabilities: caps,
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+            };
+          } catch (err) {
+            const tmErr =
+              err instanceof TeamMemoryError
+                ? err
+                : new TeamMemoryError('http_error', String(err));
+            teamMemoryResult = {
+              action: 'capabilities',
+              ok: false,
+              degraded: tmErr.degraded,
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+              error: {
+                code: tmErr.code,
+                status: tmErr.status,
+                detail: tmErr.detail,
+                message: tmErr.message,
+              },
+            };
+          }
+        } else if (teamAction === 'detail' || teamAction === 'source') {
+          const lookupProjectId = args.teamMemoryScope === 'global' ? null : gateScope.teamProjectId;
+          const out =
+            teamAction === 'detail'
+              ? await teamMemoryService.reader.detail({
+                  projectId: lookupProjectId,
+                  memoryId: args.teamMemoryId ?? '',
+                })
+              : await teamMemoryService.reader.source({
+                  projectId: lookupProjectId,
+                  memoryId: args.teamMemoryId ?? '',
+                });
+          teamMemoryResult = {
+            action: teamAction,
+            ...out,
+            diagnostic: teamMemoryService.getDiagnosticStatus(),
+          };
+        } else if (teamAction === 'search') {
+          try {
+            const res = await teamMemoryService.reader.search({
+              projectId: gateScope.teamProjectId,
+              query: args.query,
+              type: args.teamMemoryType as TeamMemoryType | undefined,
+              limit,
+            });
+            teamMemoryResult = {
+              action: 'search',
+              ok: true,
+              degraded: false,
+              projectId: gateScope.teamProjectId,
+              items: res.items,
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+            };
+          } catch (err) {
+            const tmErr =
+              err instanceof TeamMemoryError
+                ? err
+                : new TeamMemoryError('http_error', String(err));
+            teamMemoryResult = {
+              action: 'search',
+              ok: false,
+              degraded: tmErr.degraded,
+              projectId: gateScope.teamProjectId,
+              items: [],
+              diagnostic: teamMemoryService.getDiagnosticStatus(),
+              error: {
+                code: tmErr.code,
+                status: tmErr.status,
+                detail: tmErr.detail,
+                message: tmErr.message,
+              },
+            };
+          }
+        } else {
+          const projects = loadProjects(paths.projectsDir);
+          const teamBudget = Math.min(budgetChars, 1200);
+          const outcome = await teamMemoryService.reader.recallForDeckProject(
+            gateScope.deckProjectId,
+            projects,
+            {
+              query: args.query,
+              type: args.teamMemoryType as TeamMemoryType | undefined,
+              limit: Math.min(limit, 20),
+              budget: teamBudget,
+            },
+          );
+          if (outcome.ok && outcome.items.length > 0) {
+            teamRefsForContext = { trust: TEAM_MEMORY_TRUST, items: outcome.items };
+          }
+          teamMemoryResult = {
+            action: 'recall',
+            ...outcome,
+          };
+        }
+      }
+
       const memories = args.query?.trim()
         ? store.searchMemories({
             query: args.query,
@@ -2838,7 +4423,8 @@ export function createSuperAgentServer(
       const contextBlock = buildMemoryContextBlock(store, {
         query: args.query,
         projectId: args.projectId,
-        budgetChars: args.budgetChars ?? 1800,
+        budgetChars,
+        teamReferences: teamRefsForContext,
       });
       const routeSuggestions =
         args.query?.trim() || args.projectId?.trim()
@@ -2854,6 +4440,7 @@ export function createSuperAgentServer(
         sessions,
         contextBlock,
         ...(routeSuggestions ? { routeSuggestions } : {}),
+        ...(teamMemoryResult ? { teamMemory: teamMemoryResult } : {}),
       };
       return {
         content: [{ type: 'text', text: clampToolText(JSON.stringify(payload, null, 2)) }],
@@ -3098,6 +4685,10 @@ export function createSuperAgentServer(
           .describe('固定指定的 SuperAgent 主控会话 ID，留空则自动选择'),
         autoTextSummary: z.boolean().optional(),
         summaryModel: z.string().trim().min(1).max(200).optional(),
+        visualAuditModel: z.string().trim().max(200).nullable().optional(),
+        autoVisualAuditForTickets: z.boolean().optional(),
+        autoAuditProjectDirectTickets: z.boolean().optional(),
+        authorizedMediaDirs: z.array(z.string().max(512)).max(16).optional(),
         autoLlmAudit: z
           .boolean()
           .optional()
@@ -3140,6 +4731,22 @@ export function createSuperAgentServer(
           })
           .optional()
           .describe('SuperAgent 大脑 / 默认 Worker / 独立 Auditor 模型选择'),
+        teamMemory: z
+          .object({
+            enabled: z.boolean().optional(),
+            protocol: z.enum(['http', 'mcp']).optional(),
+            port: z.number().int().min(1).max(65535).optional(),
+            instanceId: z.string().optional(),
+            projectMap: z.record(z.string(), z.string()).optional(),
+            requireExplicitProjectMap: z.boolean().optional(),
+            sourceAgent: z.string().optional(),
+            sourceModel: z.string().optional(),
+            timeoutMs: z.number().int().min(100).max(30_000).optional(),
+            startupTimeoutMs: z.number().int().min(500).max(60_000).optional(),
+          })
+          .passthrough()
+          .optional()
+          .describe('ZeroMemory Team Memory 非秘密/非特权连接配置（禁止修改可执行路径、根目录、写权限、令牌或受控锁定端点）'),
         includeCodex: z.boolean().optional().describe('授权并开始扫描时是否一并读取 ~/.codex/memories_v2'),
       },
       _meta: {
@@ -3160,6 +4767,8 @@ export function createSuperAgentServer(
             settings: prevSettings,
             availableModels,
             stats: store.getMemoryStats(),
+            teamMemoryStatus: teamMemoryService.getDiagnosticStatus(),
+            teamMemoryEffective: toPublicTeamMemoryConfig(teamMemoryService.config),
           };
           return {
             content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -3174,6 +4783,10 @@ export function createSuperAgentServer(
           autoLlmAudit?: boolean;
           autoTextSummary?: boolean;
           summaryModel?: string;
+          visualAuditModel?: string | null;
+          autoVisualAuditForTickets?: boolean;
+          autoAuditProjectDirectTickets?: boolean;
+          authorizedMediaDirs?: string[];
           autoAuditPolicy?: AutoAuditPolicy;
           maxAutoAuditsPerHour?: number;
           maxAutoReviseRounds?: number;
@@ -3181,6 +4794,7 @@ export function createSuperAgentServer(
           auditorCleanupPolicy?: AuditorCleanupPolicy;
           themeMode?: DeckThemeMode;
           models?: { superagent?: string; worker?: string; auditor?: string };
+          teamMemory?: TeamMemoryUserConfig;
         } = {};
         if (args.action === 'grant_memory_consent') {
           consentPatch.memoryConsent = 'granted';
@@ -3195,6 +4809,16 @@ export function createSuperAgentServer(
         }
         if (args.autoTextSummary !== undefined) consentPatch.autoTextSummary = args.autoTextSummary;
         if (args.summaryModel) consentPatch.summaryModel = args.summaryModel;
+        if (args.visualAuditModel !== undefined) consentPatch.visualAuditModel = args.visualAuditModel;
+        if (args.autoVisualAuditForTickets !== undefined) {
+          consentPatch.autoVisualAuditForTickets = args.autoVisualAuditForTickets;
+        }
+        if (args.autoAuditProjectDirectTickets !== undefined) {
+          consentPatch.autoAuditProjectDirectTickets = args.autoAuditProjectDirectTickets;
+        }
+        if (args.authorizedMediaDirs !== undefined) {
+          consentPatch.authorizedMediaDirs = args.authorizedMediaDirs;
+        }
         if (typeof args.autoLlmAudit === 'boolean') {
           consentPatch.autoLlmAudit = args.autoLlmAudit;
         }
@@ -3218,6 +4842,24 @@ export function createSuperAgentServer(
         }
         if (args.models) {
           consentPatch.models = args.models;
+        }
+        if (args.teamMemory) {
+          const forbidden = findForbiddenUiTeamMemoryFields(
+            args.teamMemory,
+            teamMemoryService.config.endpointLocked,
+          );
+          if (forbidden.length > 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `ui_settings_control 拒绝修改特权/秘密或受控锁定字段: ${forbidden.join(', ')}`,
+                },
+              ],
+            };
+          }
+          consentPatch.teamMemory = sanitizeTeamMemoryUserConfig(args.teamMemory);
         }
 
         const nextSettings = saveDeckSettings(paths, consentPatch, false);
@@ -3267,6 +4909,9 @@ export function createSuperAgentServer(
             includeCodex: args.includeCodex ?? true,
           });
         }
+        if (args.teamMemory) {
+          await refreshTeamMemoryService(nextSettings);
+        }
 
         const lsEndpoint = await resolveLanguageServerEndpoint({
           env,
@@ -3284,6 +4929,8 @@ export function createSuperAgentServer(
           migratedDb,
           syncReport,
           stats: store.getMemoryStats(),
+          teamMemoryStatus: teamMemoryService.getDiagnosticStatus(),
+          teamMemoryEffective: toPublicTeamMemoryConfig(teamMemoryService.config),
         };
         return {
           content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -3434,6 +5081,8 @@ export function createSuperAgentServer(
           .max(100)
           .optional()
           .describe('最多返回消息条数，默认 40'),
+        fullMessageId: z.string().regex(/^[au]-\d+$/).optional().describe('按消息 ID 定点拉取完整全文'),
+        fullMessageOffset: z.number().int().nonnegative().optional().describe('定点全文分片起始偏移'),
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -3441,6 +5090,15 @@ export function createSuperAgentServer(
     },
     async (args) => {
       try {
+        if (args.fullMessageId) {
+          const full = readFullThreadMessage(
+            getTranscriptPath(paths.brainDir, args.conversationId.trim()),
+            args.fullMessageId,
+            { offset: args.fullMessageOffset ?? 0 },
+          );
+          if (!full) throw new Error('未找到该消息记录');
+          return { content: [{ type: 'text', text: 'ok' }], structuredContent: { fullMessage: full } };
+        }
         const currentSettings = loadDeckSettings(paths);
         const thread = buildConversationThread(store, paths, args.conversationId.trim(), {
           maxMessages: args.maxMessages,
@@ -3505,6 +5163,9 @@ export function createSuperAgentServer(
     get store() {
       return store;
     },
+    get teamMemory() {
+      return teamMemoryService;
+    },
     paths,
     async close(): Promise<void> {
       isClosed = true;
@@ -3512,7 +5173,9 @@ export function createSuperAgentServer(
       try {
         await mcpServer.close();
       } finally {
+        await teamMemoryService.close().catch(() => {});
         await Promise.allSettled([...pendingBgTasks]);
+        summariesReader.close();
         store.close();
       }
     },

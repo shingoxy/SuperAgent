@@ -12,7 +12,7 @@ subagent: true
 
 ## 审核清单与流程
 
-1. 先核查目标项目的阶段汇总声明与用户原始要求，再调用 `ticket_audit_evidence`（传 `saveAudit: false` 只读初取，或结合 `project_inspect` 核对历史上下文）抽取 `transcript.jsonl` 客观执行轨迹。
+1. 先核查目标项目的阶段汇总声明与用户原始要求，再调用 `ticket_audit_evidence`（传 `saveAudit: false` 只读初取，或结合 `project_inspect` 核对历史上下文，**严禁调用 `memory_recall` 或主动读取任何 Team Memory 条目，也不得将团队记忆作为验收/审批凭据**）抽取 `transcript.jsonl` 客观执行轨迹。
 2. 逐项核验以下客观事实与需求一致性：
    - **需求对齐**：修改的文件与末轮汇报是否完整响应了用户原话要求？有无漏做或只改表面？
    - **命令与退出码**：修改源码文件（`modifiedFiles`）后，是否在最后一次修改之后重新运行构建/测试，且最后关键命令 `exitCode === 0`？
