@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mediaReply } from '../../src/core/media-links.js';
 
-describe('本地媒体链接', () => {
+describe('Windows 本地媒体链接', () => {
+  beforeAll(() => vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } })));
+  afterAll(() => vi.unstubAllGlobals());
   it('识别带空格、中文、括号与代码标签的 OneDrive 链接，正文不暴露目录', () => {
     const result = mediaReply('成片 [`片头.mp4`](file:///D:/OneDrive/3D Printing/片头 (2).mp4)，请确认');
     expect(result.text).toBe('成片 视频「片头 (2).mp4」，请确认');

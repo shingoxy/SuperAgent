@@ -1,6 +1,13 @@
-# SuperAgent Deck 1.1.0 (`superagent-deck`)
+# SuperAgent Deck 1.1.1 (`superagent-deck`)
 
 面向单人同时推进 20+ Antigravity 项目的流光实时态势指挥台与跨项目调度插件。
+
+## 1.1.1 更新
+
+- macOS 新增 Finder 定位、系统打开、复制图片、复制文件及复制路径。Windows 沿用原有操作。
+- Mac 报告支持本机绝对路径及 `file:///` 链接，可在同一行列出图片、视频和文档。
+- 缩略图与视觉先审依赖 FFmpeg。macOS 还会查找 `/opt/homebrew/bin` 和 `/usr/local/bin` 中的 FFmpeg 与 ffprobe。
+- 账本保持 Schema v10。Mac 宿主交互与剪贴板需在目标设备上验证。
 
 ## 1.1.0 更新
 

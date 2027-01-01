@@ -383,9 +383,12 @@ it('performs local clipboard/explorer actions safely across image, webp, video, 
   fs.writeFileSync(webpFile, Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'ascii'));
   fs.writeFileSync(mp4File, Buffer.from('0000001866747970', 'hex'));
 
+  const mac = process.platform === 'darwin';
+  const macCalls: Array<{ cmd: string; args: string[] }> = [];
   const psCalls: Array<{ script: string; env: Record<string, string> }> = [];
   const spawnCalls: Array<{ cmd: string; args: readonly string[] }> = [];
   const deps = {
+    execMac: async (cmd: string, args: string[]) => { macCalls.push({ cmd, args }); },
     execPowershell: async (script: string, env: Record<string, string>) => {
       psCalls.push({ script, env });
     },
@@ -403,21 +406,35 @@ it('performs local clipboard/explorer actions safely across image, webp, video, 
 
   // PNG 图片复制、资源管理器定位与文件引用
   await expect(performLocalMediaAction(pngFile, 'copy_image', deps)).resolves.toBe('已复制图片');
-  expect(psCalls.at(-1)?.env.SA_CLIP_IMAGE).toBe(fs.realpathSync.native(pngFile));
-  await expect(performLocalMediaAction(pngFile, 'reveal', deps)).resolves.toBe('已在资源管理器中定位文件');
-  expect(spawnCalls.at(-1)?.args).toEqual(['/select,' + fs.realpathSync.native(pngFile)]);
+  if (mac) {
+    expect(macCalls.at(-1)?.args.slice(-2)).toEqual(['copy_image', fs.realpathSync.native(pngFile)]);
+    await expect(performLocalMediaAction(pngFile, 'reveal', deps)).resolves.toContain('Finder');
+    expect(macCalls.at(-1)?.args).toEqual(['-R', fs.realpathSync.native(pngFile)]);
+  } else {
+    expect(psCalls.at(-1)?.env.SA_CLIP_IMAGE).toBe(fs.realpathSync.native(pngFile));
+    await expect(performLocalMediaAction(pngFile, 'reveal', deps)).resolves.toBe('已在资源管理器中定位文件');
+    expect(spawnCalls.at(-1)?.args).toEqual(['/select,' + fs.realpathSync.native(pngFile)]);
+  }
 
-  // WebP 通过临时 PNG 转码后写入位图，并清理临时目录
+  // Mac 交给 NSImage，Windows 通过临时 PNG 转码并清理临时目录。
   await expect(performLocalMediaAction(webpFile, 'copy_image', deps)).resolves.toBe('已复制图片');
-  const tempWebpPng = psCalls.at(-1)?.env.SA_CLIP_IMAGE ?? '';
-  expect(tempWebpPng.endsWith('image.png')).toBe(true);
-  expect(fs.existsSync(path.dirname(tempWebpPng))).toBe(false);
+  if (mac) {
+    expect(macCalls.at(-1)?.args.slice(-2)).toEqual(['copy_image', fs.realpathSync.native(webpFile)]);
+  } else {
+    const tempWebpPng = psCalls.at(-1)?.env.SA_CLIP_IMAGE ?? '';
+    expect(tempWebpPng.endsWith('image.png')).toBe(true);
+    expect(fs.existsSync(path.dirname(tempWebpPng))).toBe(false);
+  }
 
   // 视频禁止复制图片画面，但支持复制视频文件（CF_HDROP）
   await expect(performLocalMediaAction(mp4File, 'copy_image', deps)).rejects.toThrow('仅支持复制图片画面');
   await expect(performLocalMediaAction(mp4File, 'copy_file', deps)).resolves.toBe('已复制文件');
-  expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -LiteralPath $env:SA_CLIP_PATH');
-  expect(psCalls.at(-1)?.env.SA_CLIP_PATH).toBe(fs.realpathSync.native(mp4File));
+  if (mac) {
+    expect(macCalls.at(-1)?.args.slice(-2)).toEqual(['copy_file', fs.realpathSync.native(mp4File)]);
+  } else {
+    expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -LiteralPath $env:SA_CLIP_PATH');
+    expect(psCalls.at(-1)?.env.SA_CLIP_PATH).toBe(fs.realpathSync.native(mp4File));
+  }
 
   // 报告附件动作：篡改后拦截 copy_file，但已移动/删除文件的 copy_path 仍放行
   const reportBody = `${pathToFileURL(pngFile).href}\n${pathToFileURL(mp4File).href}`;
@@ -426,8 +443,15 @@ it('performs local clipboard/explorer actions safely across image, webp, video, 
   await expect(performReportMediaAction(reportBody, 0, 'copy_file', original, deps)).rejects.toThrow('原报告附件已变化');
   fs.unlinkSync(mp4File);
   await expect(performReportMediaAction(reportBody, 1, 'copy_path', original, deps)).resolves.toEqual({ notice: '已复制路径' });
-  expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -Value $env:SA_CLIP_VALUE');
-  expect(psCalls.at(-1)?.env.SA_CLIP_VALUE).toBe(path.win32.normalize(mp4File));
+  if (mac) {
+    expect(macCalls.at(-1)?.args.slice(-2)).toEqual(['copy_path', mp4File]);
+    expect(psCalls).toHaveLength(0);
+    expect(spawnCalls).toHaveLength(0);
+  } else {
+    expect(psCalls.at(-1)?.script).toContain('Set-Clipboard -Value $env:SA_CLIP_VALUE');
+    expect(psCalls.at(-1)?.env.SA_CLIP_VALUE).toBe(path.win32.normalize(mp4File));
+    expect(macCalls).toHaveLength(0);
+  }
   await expect(performLocalMediaAction('\\\\server\\share\\x.png', 'copy_path', deps)).rejects.toThrow('本机');
 
   // 已登记的项目成果在 mediaAction(local) 中执行版本与目录隔离校验

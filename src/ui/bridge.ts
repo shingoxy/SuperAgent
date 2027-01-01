@@ -252,12 +252,13 @@ const ToggleAuxPaneResultSchema = {
   },
 } as unknown as Parameters<App['request']>[1];
 
-function localPathToFileUri(localPath: string): string {
+export function localPathToFileUri(localPath: string): string {
   const unified = localPath.replace(/\\/g, '/');
   if (/^[a-zA-Z]:/.test(unified)) {
     return `file:///${encodeURI(unified)}`;
   }
-  return `file://${encodeURI(unified.startsWith('/') ? unified : `/${unified}`)}`;
+  return 'file://' + (unified.startsWith('/') ? unified : '/' + unified)
+    .split('/').map(encodeURIComponent).join('/');
 }
 
 const appliedHostVarKeys = new Set<string>();
@@ -426,7 +427,7 @@ export function applyThemeContext(
 }
 
 export function createMcpAppBridge(callbacks: BridgeCallbacks = {}): DeckBridge {
-  const app = new App({ name: 'SuperAgent Deck', version: '1.1.0' }, {});
+  const app = new App({ name: 'SuperAgent Deck', version: '1.1.1' }, {});
   let connected = false;
   let inFlightLiveState: Promise<DeckLiveState> | null = null;
   let removeSystemThemeListener: (() => void) | null = null;

@@ -137,7 +137,8 @@ export function normalizeFsPathForCompare(rawPath: string): string {
   if (/^[a-zA-Z]:/.test(unified) || unified.startsWith('//')) {
     return unified.toLowerCase();
   }
-  return unified;
+  // Finder 和宿主项目 URI 可能使用不同的 Unicode 组合形式，仅用于匹配项目。
+  return process.platform === 'darwin' ? unified.normalize('NFC') : unified;
 }
 
 // 解析 Antigravity 时间戳（兼容 "2026-12-13 02:21:44.4653419+00:00" 7 位小数秒）

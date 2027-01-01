@@ -10,6 +10,7 @@ import { decodeFileUriToPath, getTranscriptPath } from './paths.js';
 import { parseTranscriptLine } from './transcript.js';
 import { recordIoMetric } from './io-metrics.js';
 import { reportAttachments } from './media-links.js';
+import { assertMacLocalPath, macMediaAction, mediaToolPath, type MacExec } from './mac-media.js';
 
 const run = promisify(execFile);
 const formats = new Map([
@@ -37,6 +38,7 @@ function matches(header: Buffer, mime: string) {
 }
 
 export interface LocalMediaActionDeps {
+  readonly execMac?: MacExec;
   readonly spawnImpl?: typeof spawn;
   readonly execPowershell?: (script: string, env: Record<string, string>) => Promise<void>;
   readonly renderWebpToPng?: (srcFile: string, destPng: string) => Promise<void>;
@@ -51,10 +53,13 @@ const LOCAL_ACTION_NOTICE: Readonly<Record<LocalMediaAction, string>> = {
 };
 
 function validateLocalMediaPath(file: string): { normalized: string; mime: string } {
-  const normalized = path.win32.normalize(file);
-  if (process.platform !== 'win32' || !/^[A-Za-z]:\\/.test(normalized) ||
-      /[:\x00-\x1f<>"|?*]/.test(normalized.slice(2))) {
-    throw new Error('仅支持本机媒体文件');
+  let normalized = file;
+  if (process.platform !== 'darwin') {
+    normalized = path.win32.normalize(file);
+    if (process.platform !== 'win32' || !/^[A-Za-z]:\\/.test(normalized) ||
+        /[:\x00-\x1f<>"|?*]/.test(normalized.slice(2))) {
+      throw new Error('仅支持本机媒体文件');
+    }
   }
   assertLocalPath(normalized);
   const mime = formats.get(path.extname(normalized).toLowerCase());
@@ -94,7 +99,7 @@ async function defaultExecPowershell(script: string, extraEnv: Record<string, st
 
 async function defaultRenderWebpToPng(srcFile: string, destPng: string): Promise<void> {
   try {
-    await run('ffmpeg', [
+    await run(mediaToolPath('ffmpeg'), [
       '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
       '-f', 'image2', '-pattern_type', 'none', '-i', srcFile,
       '-frames:v', '1', '-f', 'image2', '-vcodec', 'png', '-y', destPng,
@@ -107,7 +112,7 @@ async function defaultRenderWebpToPng(srcFile: string, destPng: string): Promise
   }
 }
 
-// 统一执行已获授权的本机媒体动作；路径一律通过环境变量传给固定脚本，杜绝命令行拼接注入。
+// 两个平台复用路径、扩展名和文件头校验。系统命令只接收独立参数或环境变量。
 export async function performLocalMediaAction(
   file: string,
   op: LocalMediaAction,
@@ -116,12 +121,23 @@ export async function performLocalMediaAction(
   if (op === 'copy_path') {
     const { normalized } = validateLocalMediaPath(file);
     if (fs.existsSync(normalized)) assertLocalPath(fs.realpathSync.native(normalized));
+    if (process.platform === 'darwin') {
+      await macMediaAction(normalized, op, deps.execMac);
+      return LOCAL_ACTION_NOTICE.copy_path;
+    }
     const execPs = deps.execPowershell ?? defaultExecPowershell;
     await execPs('Set-Clipboard -Value $env:SA_CLIP_VALUE', { SA_CLIP_VALUE: normalized });
     return LOCAL_ACTION_NOTICE.copy_path;
   }
 
   const { real, mime } = inspectExistingLocalMedia(file);
+  if (op === 'copy_image' && !mime.startsWith('image/')) {
+    throw new Error('仅支持复制图片画面，视频请使用复制文件');
+  }
+  if (process.platform === 'darwin') {
+    await macMediaAction(real, op, deps.execMac);
+    return op === 'reveal' ? '已在 Finder 中定位文件' : LOCAL_ACTION_NOTICE[op];
+  }
 
   if (op === 'open' || op === 'reveal') {
     const explorerArgs = op === 'reveal' ? ['/select,' + real] : [real];
@@ -141,9 +157,6 @@ export async function performLocalMediaAction(
     return LOCAL_ACTION_NOTICE.copy_file;
   }
 
-  if (!mime.startsWith('image/')) {
-    throw new Error('仅支持复制图片画面，视频请使用复制文件');
-  }
   const setImageScript =
     'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; ' +
     '$img = [System.Drawing.Image]::FromFile($env:SA_CLIP_IMAGE); ' +
@@ -484,6 +497,7 @@ let drivesExpire = 0;
 
 // Windows 上盘符也可能映射到网络共享。固定命令只枚举驱动器类型，不接收报告里的路径。
 export function assertLocalPath(file: string) {
+  if (process.platform === 'darwin') return assertMacLocalPath(file);
   if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file) ||
       /[:\x00-\x1f<>|"?*]/.test(file.replace(/^[a-z]:[\\/]/i, '')) ||
       /(?:^|[\\/])(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)/i.test(file)) {
@@ -555,7 +569,7 @@ function inspectProjectMedia<T>(project: ProjectInfo | undefined, input: string,
 
 async function thumbnail(file: string, mime: string) {
   const format = mime === 'image/gif' ? 'gif' : mime === 'video/webm' ? 'matroska' : mime.startsWith('video/') ? 'mov' : 'image2';
-  const { stdout } = await run('ffmpeg', [
+  const { stdout } = await run(mediaToolPath('ffmpeg'), [
     '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
     '-f', format, ...(format === 'image2' ? ['-pattern_type', 'none'] : []), '-i', file,
     '-frames:v', '1', '-vf', 'scale=160:112:force_original_aspect_ratio=decrease',
@@ -913,7 +927,7 @@ export async function mediaAction(
   if (args.action === 'frames') {
     read(0, 1);
     if (!item.mime.startsWith('video/')) throw new Error('请选择视频');
-    const { stdout } = await run('ffprobe', ['-v','error','-protocol_whitelist','file',
+    const { stdout } = await run(mediaToolPath('ffprobe'), ['-v','error','-protocol_whitelist','file',
       '-f',item.mime === 'video/webm' ? 'matroska' : 'mov','-select_streams','v:0',
       '-read_intervals','%+#10000','-show_entries','packet=pts_time','-of','csv=p=0',file],
       { timeout: 8000, windowsHide: true, maxBuffer: 512 * 1024 });

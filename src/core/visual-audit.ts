@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { mediaToolPath } from './mac-media.js';
 import { createVerifiedVisualMediaSnapshot, type VerifiedVisualMediaSnapshot } from './media.js';
 import type { DeliverableKind, MessageAttachmentInput } from './types.js';
 
@@ -68,7 +69,7 @@ export function computeVideoSampleTimestamps(durationSec: number | null): number
 async function defaultProbeDurationSec(file: string, mime: string): Promise<number | null> {
   const format = mime === 'video/webm' ? 'matroska' : 'mov';
   const { stdout } = await run(
-    'ffprobe',
+    mediaToolPath('ffprobe'),
     [
       '-v', 'error',
       '-protocol_whitelist', 'file',
@@ -86,7 +87,7 @@ async function defaultProbeDurationSec(file: string, mime: string): Promise<numb
 async function defaultExtractImageJpeg(file: string, mime: string): Promise<Buffer> {
   const format = mime === 'image/gif' ? 'gif' : 'image2';
   const { stdout } = await run(
-    'ffmpeg',
+    mediaToolPath('ffmpeg'),
     [
       '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
       '-f', format, ...(format === 'image2' ? ['-pattern_type', 'none'] : []),
@@ -117,7 +118,7 @@ async function defaultExtractVideoSheetJpeg(
   for (const ts of targets) {
     try {
       const { stdout } = await run(
-        'ffmpeg',
+        mediaToolPath('ffmpeg'),
         [
           '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
           ...(ts > 0 ? ['-ss', ts.toFixed(2)] : []),
@@ -154,7 +155,7 @@ async function defaultExtractVideoSheetJpeg(
       fs.writeFileSync(path.join(tmpDir, name), f.buf);
     });
     const { stdout } = await run(
-      'ffmpeg',
+      mediaToolPath('ffmpeg'),
       [
         '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
         '-f', 'image2', '-i', 'f_%02d.jpg',

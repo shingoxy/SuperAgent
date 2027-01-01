@@ -1,10 +1,16 @@
-# SuperAgent Deck 1.1.0 (`superagent-deck`)
+# SuperAgent Deck 1.1.1 (`superagent-deck`)
 
 一个运行在 **Antigravity** 内部的多项目统一指挥官与嵌入式流光实时态势工作台（**MCP Server + MCP App UI + 定制 Agent + 轻量 Hook**）。
 
 本项目借鉴 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype) 的设计哲学——**注意力最小化、Router/Worker 职责解耦、独立工单状态机、结构化上报与人工决策门**，专为单人同时统筹 **20+ 本地项目** 与并行高频会话而构建，集成了跨项目派单、独立证据二审、防忙丢 Outbox 事件桥与跨项目长期记忆。
 
 ---
+
+## 1.1.1 更新
+
+- **macOS 媒体操作**。聊天、项目卡和交付验收台中的媒体可用系统应用打开，在 Finder 中定位，或复制图片、文件和路径。Windows 保留原有资源管理器和剪贴板操作。
+- **Mac 路径识别**。支持 POSIX 绝对路径、`file:///` 链接和含中文、空格的文件名。报告可在同一行列出图片、视频和文档。匹配项目时会统一 Unicode 组合形式。
+- **验证范围**。Windows 离线回归与模拟 macOS 分支用于核对代码行为。Mac 上的宿主交互、文件访问权限及剪贴板仍需按[实机检查步骤](#macos-安装与实机检查)验证。账本仍为 Schema v10。
 
 ## 1.1.0 更新
 
@@ -66,7 +72,7 @@ Worker 提交待审成果后，左侧主控对话会提醒你哪个项目有多�
 
 ![独立成果审核窗口，左侧列出三版合成片头待审图，右侧展示全幅预览、预审建议与通过/退回操作栏](./docs/assets/media-review.png)
 
-Windows 上普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
+Windows 和 macOS 上普通消息里的本地媒体链接也能用系统应用打开。项目目录外的文件不会自动加入审核列表。详见[成果上报、历史查找与文件限制](./docs/MEDIA_REVIEW.md)。
 
 ## 界面预览（三套主题 · 脱敏示例）
 
@@ -154,7 +160,7 @@ Windows 上普通消息里的本地媒体链接也能用系统应用打开。项
 
 ### 构建、测试与本地部署
 
-`v1.1.0` 提供源码。请在目标机器上安装依赖并构建，确保终端能运行 `agy`，Antigravity 启动的插件进程也能找到 `node`。部署会同步插件目录并清除其中多余的文件，请勿在该目录保存个人配置。
+请在目标机器上安装依赖并构建，确保终端能运行 `agy`，Antigravity 启动的插件进程也能找到 `node`。部署会同步插件目录并清除其中多余的文件，请勿在该目录保存个人配置。
 
 ```bash
 # 1. 安装依赖
@@ -174,19 +180,26 @@ pnpm run validate:plugin
 pnpm run deploy:local
 ```
 
-### macOS 试用范围
+### macOS 安装与实机检查
 
-1.1.0 在 Windows 上构建和校验。Mac 可拉取同一标签，按上面的步骤在本机重新构建。**尚未在 macOS 的 Antigravity 中完成真机验收**。不要复制 Windows 的 `node_modules`、账本或带盘符的目录设置。
+首次使用请从 `main` 获取源码。已有本地 `main` 分支时，在该分支执行 `git pull --ff-only origin main` 即可更新。若之前只克隆了 `v1.1.0` 标签，建议在新目录克隆 `main`。不要从 Windows 复制依赖、账本或带盘符的目录设置。
 
 ```bash
-git clone --branch v1.1.0 --depth 1 https://github.com/shingoxy/SuperAgent.git
-cd SuperAgent
+git clone --branch main https://github.com/shingoxy/SuperAgent.git SuperAgent-mac
+cd SuperAgent-mac
+node -v
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm exec vitest run tests/core/mac-media.test.ts tests/core/media-links.test.ts tests/ui/media-privacy.test.tsx
+pnpm run build:plugin && pnpm run validate:plugin && pnpm run deploy:local
 ```
 
-- **项目与派单**。插件使用当前用户的 `~/.gemini` 目录。安装后先确认 Deck 能列出 Mac 本地项目，再用测试项目验证派单和回传。若无法连接宿主，请检查插件进程的 PATH、项目目录和本机 Language Server 连接。
-- **报告附件**。建议每行单独放一个文件 URI，例如 `file:///Users/demo/Project%20A/result.png`。直接写 `/Users/…` 可能无法识别，图片、视频和文档链接挤在同一行也可能漏掉文档。
-- **系统媒体操作**。普通聊天中的盘符链接识别，以及系统打开、定位文件、复制图片、文件或路径等操作依赖 Windows。Mac 上请先用 Finder 打开原文件。
-- **测试范围**。部分测试使用 Windows 路径和 PowerShell。外部 ZeroMemory 集成测试在缺少对应 Windows Python 环境时会跳过。
+1. 在 Antigravity 中启用或重新加载 SuperAgent Deck，再打开全屏页和侧栏。核对本机项目列表，选测试项目验证一次派单和回传。若插件无法启动，检查宿主进程的 PATH 能否找到 Node.js 24 或更高版本。
+2. 用非私密样例在同一条报告中给出图片、视频及 Markdown 的本机路径，例如 `/Users/demo/Project A/result.png` 和 `file:///Users/demo/Project%20A/notes.md`。核对缩略图、视频预览、文档内容和原会话链接。
+3. 右键选择「在 Finder 中显示」与「用系统打开」。分别把复制的文件粘贴到 Finder 的临时目录、图片粘贴到备忘录、路径粘贴到纯文本编辑器。确认三者内容正确。
+4. 若缩略图缺失，请检查 FFmpeg 和 ffprobe。Mac 先查找插件进程的 PATH，再查找 `/opt/homebrew/bin` 和 `/usr/local/bin`。若提示无法访问文件，请核对宿主对相应目录的读取权限。
+
+上述定向测试使用模拟系统命令，不会打开 Finder 或改写剪贴板。完整套件还包含 Windows 专用夹具，外部 ZeroMemory 集成测试缺少对应环境时会跳过。
 
 > **开发与验证边界说明**：当前 Phase 1–3 核心功能、Vitest 离线测试套件、单文件构建（`dist/mcp-server.mjs`、`dist/hook-lifecycle.mjs`、`dist/deck.html`）及 `agy plugin validate --strict` 均已离线验证通过，UI 静态布局已确认；Antigravity App 宿主内的长程动态交互功能链点检与待办清单详见 [第三阶段主实施计划](./docs/MAIN_PHASE3_IMPLEMENTATION_PLAN.md)。
 

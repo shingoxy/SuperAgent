@@ -7,7 +7,32 @@ import { DeliveryCardSummary, DeliveryCenter } from '../../src/ui/components/Del
 import { MediaNotice, MediaReview } from '../../src/ui/components/MediaReview';
 import { ResultCenter } from '../../src/ui/components/ResultCenter';
 import { SuperAgentChatPane } from '../../src/ui/components/SuperAgentChatPane';
+import { localPathToFileUri } from '../../src/ui/bridge';
 import type { MediaRequest, MediaResponse, ResultRequest, ResultResponse, TextResult } from '../../src/core/types.js';
+
+it('在 Mac 菜单定位 Finder，宿主文档 URI 保留井号和空格', async () => {
+  expect(localPathToFileUri('/Users/demo/A #1/结果.md')).toBe('file:///Users/demo/A%20%231/%E7%BB%93%E6%9E%9C.md');
+  expect(localPathToFileUri('D:\\Test Project\\doc.md')).toBe('file:///D:/Test%20Project/doc.md');
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const el = document.createElement('div');
+  const root = createRoot(el);
+  const run = vi.fn(async () => {});
+  try {
+    await act(async () => root.render(<MediaContextMenu
+      menu={{ x: 10, y: 10, title: 'clip.mov', isImage: false, run }} close={() => {}}
+    />));
+    expect(el.textContent).not.toContain('资源管理器');
+    const button = Array.from(el.querySelectorAll('button')).find(b => b.textContent === '在 Finder 中显示');
+    expect(button).toBeDefined();
+    await act(async () => button!.click());
+    expect(run).toHaveBeenCalledWith('reveal');
+  } finally {
+    await act(async () => root.unmount());
+    platform.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
 
 it('orders project covers across sessions, keeps chat text-only and waits for explicit preview to read originals', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

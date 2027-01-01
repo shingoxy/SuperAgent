@@ -1458,7 +1458,7 @@ export function createSuperAgentServer(
   }
 
   const mcpServer = new McpServer(
-    { name: 'superagent-deck', version: '1.1.0' },
+    { name: 'superagent-deck', version: '1.1.1' },
     { capabilities: { tools: {}, resources: {} } },
   );
 

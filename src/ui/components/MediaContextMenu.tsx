@@ -87,6 +87,7 @@ export function MediaContextMenu({
 
   if (!menu) return null;
   const items = menu.isImage ? IMAGE_ITEMS : VIDEO_ITEMS;
+  const isMac = typeof navigator !== 'undefined' && /^Mac/i.test(navigator.platform);
 
   return (
     <div
@@ -115,7 +116,7 @@ export function MediaContextMenu({
               });
           }}
         >
-          {item.label}
+          {isMac && item.op === 'reveal' ? '在 Finder 中显示' : item.label}
         </button>
       ))}
     </div>

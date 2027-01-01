@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertLocalPath, isInsideAllowedRoots, normalizeAllowedRoots } from './media.js';
-import { reportAttachments } from './media-links.js';
+import { macFilePattern, reportAttachments } from './media-links.js';
+import { isMacLocalPath } from './mac-media.js';
 import { decodeFileUriToPath } from './paths.js';
 import type {
   AuditEvidence,
@@ -26,7 +27,9 @@ const MAX_DOC_PREVIEW_BYTES = 128 * 1024;
 
 function normalizeLocalFileRef(raw: string): string | null {
   try {
-    const file = path.normalize(decodeFileUriToPath(raw));
+    const decoded = decodeFileUriToPath(raw);
+    if (process.platform === 'darwin' && !isMacLocalPath(decoded)) return null;
+    const file = path.normalize(decoded);
     if (
       !path.isAbsolute(file) ||
       /^[\\/]{2}/.test(file) ||
@@ -83,9 +86,12 @@ export function extractReportDeliverables(
   // 2. 文档与构建产物路径
   const docOrArtPattern =
     /(?:^|[\s(<\x60"'：])((?:file:\/\/\/(?:[a-z](?::|%3a)[\\/])?|[a-z]:[\\/])[^<>"|\r\n\x60*?]{1,512}?\.(?:md|mdx|txt|html?|csv|json|log|ya?ml|pdf|docx?|xlsx?|pptx?|bin|exe|msi|apk|zip|tar|gz|7z|whl|vsix|hex|elf))(?=$|[>\s)\]，。；、,;！"'\x60])/gi;
-  for (const match of body.matchAll(docOrArtPattern)) {
+  const mac = process.platform === 'darwin';
+  for (const match of body.matchAll(mac ? macFilePattern : docOrArtPattern)) {
     if (rawItems.length >= MAX_DELIVERABLES) break;
-    const normalized = normalizeLocalFileRef(match[1]!);
+    const target = mac ? match[2]! : match[1]!;
+    if (mac && !DOCUMENT_EXT_RE.test(target) && !ARTIFACT_EXT_RE.test(target)) continue;
+    const normalized = normalizeLocalFileRef(target);
     if (!normalized) continue;
     const normKey = fileKey(normalized);
     if (seen.has(normKey)) continue;
