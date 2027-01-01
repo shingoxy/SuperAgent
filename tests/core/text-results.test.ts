@@ -25,7 +25,7 @@ import { openLedgerDb } from '../../src/core/db.js';
 import { getTranscriptPath, resolvePaths } from '../../src/core/paths.js';
 import { loadDeckSettings, saveDeckSettings } from '../../src/core/settings.js';
 import { checkFollowTarget, collectTextResults, getResult, listTextResults, readDeliveryDossier, readTextResult, requestResultSummary, textInbox, updateResultSummaries } from '../../src/core/text-results.js';
-import { parseStructuredDigest } from '../../src/core/deliverables.js';
+import { parseStructuredDigest, readLocalDocumentPreview } from '../../src/core/deliverables.js';
 import type { DeckLiveState } from '../../src/core/types.js';
 
 const cleanups: (()=>void)[] = [];
@@ -235,6 +235,35 @@ it.each(['EACCES', 'EPERM', 'ENOENT'])('maps local media read errors without lea
     expect(() => inspectExistingLocalMedia(file)).toThrow(
       code === 'ENOENT' ? /^文件已移动或删除，请核对报告链接$/ : /^系统拒绝读取该文件，请检查本机访问权限$/,
     );
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([
+  ['openSync', 'EACCES'],
+  ['fstatSync', 'ENOENT'],
+  ['readSync', 'EPERM'],
+] as const)('sanitizes project media and document preview failures at %s (%s)', async (method, code) => {
+  const { store, paths } = fixture();
+  const root = paths.dataDir;
+  const image = path.join(root, 'private.png');
+  const doc = path.join(root, 'private.md');
+  fs.writeFileSync(image, Buffer.from('89504e470d0a1a0a', 'hex'));
+  fs.writeFileSync(doc, 'private');
+  const project = { id: 'p', name: 'Demo', folderPaths: [root], folderUris: [], isSystem: false, isOutsideProject: false };
+  const ticket = store.createTicket({ projectId: 'p', projectName: 'Demo', title: 'media', goal: 'verify' });
+  const { id } = registerMedia(store, ticket, 'worker', prepareMedia(project, { path: image }));
+  const fail = (file: string) => () => { throw Object.assign(new Error(code + ': ' + file), { code }); };
+  const denied = '系统拒绝读取该文件，请检查本机访问权限';
+  const spy = vi.spyOn(fs, method);
+  try {
+    spy.mockImplementationOnce(fail(image));
+    await expect.soft(mediaAction(store, [project], { action: 'read', id, offset: 0 }, paths.brainDir))
+      .rejects.toEqual(new Error(code === 'ENOENT' ? '文件已移动或删除，请核对报告链接' : denied));
+    spy.mockImplementationOnce(fail(doc));
+    expect(() => readLocalDocumentPreview(doc, [root]))
+      .toThrow(new Error(code === 'ENOENT' ? '未找到文档文件，请确认文件没有移动或删除' : denied));
   } finally {
     spy.mockRestore();
   }

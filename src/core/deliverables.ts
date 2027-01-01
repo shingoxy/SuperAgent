@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertLocalPath, isInsideAllowedRoots, normalizeAllowedRoots } from './media.js';
+import { assertLocalPath, isInsideAllowedRoots, normalizeAllowedRoots, withPreviewFileErrors } from './media.js';
 import { fileKey, macFilePattern, reportAttachments } from './media-links.js';
 import { isMacLocalPath } from './mac-media.js';
 import { decodeFileUriToPath } from './paths.js';
@@ -321,9 +321,10 @@ export function readLocalDocumentPreview(
     throw new Error('仅支持预览本地 Markdown/文本/JSON/CSV/YAML/日志文档');
   }
   assertLocalPath(normalized);
-  if (!fs.existsSync(normalized)) {
-    throw new Error('未找到文档文件，请确认文件没有移动或删除');
-  }
+  return withPreviewFileErrors(() => readCheckedDocument(normalized, allowedRoots), '未找到文档文件，请确认文件没有移动或删除');
+}
+
+function readCheckedDocument(normalized: string, allowedRoots: readonly string[]): DocPreviewPayload {
   const real = fs.realpathSync.native(normalized);
   assertLocalPath(real);
   const roots = normalizeAllowedRoots(allowedRoots);

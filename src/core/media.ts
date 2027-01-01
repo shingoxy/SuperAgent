@@ -520,6 +520,10 @@ export function assertLocalPath(file: string) {
 
 // 只读打开并核对真实文件。项目审核额外传入真实根目录，报告预览不获得任何登记权限。
 function readMedia<T>(target: string, root: string | null, use: MediaReader<T>): T {
+  return withPreviewFileErrors(() => readCheckedMedia(target, root, use));
+}
+
+function readCheckedMedia<T>(target: string, root: string | null, use: MediaReader<T>): T {
   assertLocalPath(target);
   const mime = formats.get(path.extname(target).toLowerCase());
   if (!mime) throw new Error('仅支持 PNG、JPEG、WebP、GIF、MP4、MOV 或 WebM');
@@ -672,6 +676,17 @@ export function queueReportHashes(store: LedgerStore, key: string, snapshot: str
     }
   }).catch(() => { /* 账本关闭或锁冲突不阻塞后续报告。 */ });
   return hashQueue;
+}
+
+// 仅转换文件权限和缺失错误，保留授权、类型、指纹校验及调用方的其他异常。
+export function withPreviewFileErrors<T>(read: () => T, missingMessage?: string): T {
+  try { return read(); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' && missingMessage) throw new Error(missingMessage);
+    if (code === 'EPERM' || code === 'EACCES' || code === 'ENOENT') return mapPreviewReadError(error);
+    throw error;
+  }
 }
 
 function mapPreviewReadError(error: unknown): never {
