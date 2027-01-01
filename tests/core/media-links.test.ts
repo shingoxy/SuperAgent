@@ -1,5 +1,25 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mediaReply } from '../../src/core/media-links.js';
+import { mediaReply, reportAttachments } from '../../src/core/media-links.js';
+import { extractReportDeliverables } from '../../src/core/deliverables.js';
+
+describe('macOS 本地媒体链接', () => {
+  beforeAll(() => vi.stubGlobal('process', Object.create(process, { platform: { value: 'darwin' } })));
+  afterAll(() => vi.unstubAllGlobals());
+  it('只归一化 NFC/NFD 去重键，保留首个原始路径、附件序号和大小写差异', () => {
+    const first = '/Users/demo/Cafe\u0301';
+    const second = first.normalize('NFC');
+    const body = [first + '.png', 'file://' + encodeURI(second) + '.png', '/Users/demo/other.mp4',
+      first + '.md', second + '.md'].join('\n');
+    const media = [first + '.png', '/Users/demo/other.mp4'];
+    expect(reportAttachments(body).map(x => x.file)).toEqual(media);
+    expect(mediaReply(body).localMedia?.map(x => x.file)).toEqual(media);
+    const items = extractReportDeliverables(body, [first + '.ts', second + '.ts', '/Users/demo/café.ts']);
+    expect(items.map(x => x.kind)).toEqual(['image', 'video', 'document', 'code', 'code']);
+    expect(items.slice(0, 2).map(x => x.attachmentIndex)).toEqual([0, 1]);
+    expect(items[2]?.name).toBe('Cafe\u0301.md');
+    expect(items[3]?.path).toBe(first + '.ts');
+  });
+});
 
 describe('Windows 本地媒体链接', () => {
   beforeAll(() => vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } })));

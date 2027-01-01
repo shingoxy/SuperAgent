@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertLocalPath, isInsideAllowedRoots, normalizeAllowedRoots } from './media.js';
-import { macFilePattern, reportAttachments } from './media-links.js';
+import { fileKey, macFilePattern, reportAttachments } from './media-links.js';
 import { isMacLocalPath } from './mac-media.js';
 import { decodeFileUriToPath } from './paths.js';
 import type {
@@ -42,10 +42,6 @@ function normalizeLocalFileRef(raw: string): string | null {
   } catch {
     return null;
   }
-}
-
-function fileKey(file: string): string {
-  return process.platform === 'win32' ? file.toLowerCase() : file;
 }
 
 // 从答复正文与轨迹改动文件中统一抽取全类型交付物（图片/视频/文档/产物/代码），绝不遍历目录。

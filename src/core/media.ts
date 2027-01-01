@@ -69,19 +69,22 @@ function validateLocalMediaPath(file: string): { normalized: string; mime: strin
 
 export function inspectExistingLocalMedia(file: string): { real: string; mime: string } {
   const { mime } = validateLocalMediaPath(file);
-  if (!fs.existsSync(file)) throw new Error('未找到媒体文件，请确认文件已同步且没有移动');
-  const real = fs.realpathSync.native(file);
-  assertLocalPath(real);
-  if (formats.get(path.extname(real).toLowerCase()) !== mime || !fs.statSync(real).isFile()) {
-    throw new Error('仅支持实际类型匹配的本机媒体文件');
-  }
-  const fd = fs.openSync(real, 'r');
   try {
-    const header = Buffer.alloc(16);
-    fs.readSync(fd, header, 0, header.length, 0);
-    if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
-  } finally { fs.closeSync(fd); }
-  return { real, mime };
+    const real = fs.realpathSync.native(file);
+    assertLocalPath(real);
+    if (formats.get(path.extname(real).toLowerCase()) !== mime || !fs.statSync(real).isFile()) {
+      throw new Error('仅支持实际类型匹配的本机媒体文件');
+    }
+    const fd = fs.openSync(real, 'r');
+    try {
+      const header = Buffer.alloc(16);
+      fs.readSync(fd, header, 0, header.length, 0);
+      if (!matches(header, mime)) throw new Error('媒体文件头与扩展名不符');
+    } finally { fs.closeSync(fd); }
+    return { real, mime };
+  } catch (error) {
+    return mapPreviewReadError(error);
+  }
 }
 
 async function defaultExecPowershell(script: string, extraEnv: Record<string, string>): Promise<void> {
@@ -552,17 +555,35 @@ function inspectPreviewMedia<T>(file: string, use: MediaReader<T>) {
   return readMedia(file, null, use);
 }
 
+// 登记保存真实路径，项目配置可能使用软链或 Junction。每次操作重新解析，避免改绑后沿用旧授权。
+function projectMediaRoot(dir: string, target: string, mode: 'read' | 'copy_path'): string | null {
+  if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) return null;
+  const configured = path.resolve(dir);
+  try {
+    assertLocalPath(dir);
+    const realDir = fs.realpathSync.native(dir);
+    assertLocalPath(realDir);
+    return inside(configured, target) || inside(realDir, target) ? realDir : null;
+  } catch (error) {
+    // 整个目录已移走时，只允许复制原配置目录下的旧路径文本。
+    if (mode === 'copy_path' && (error as NodeJS.ErrnoException).code === 'ENOENT' && inside(configured, target)) {
+      return configured;
+    }
+    return null;
+  }
+}
+
 function inspectProjectMedia<T>(project: ProjectInfo | undefined, input: string, use: MediaReader<T>) {
   if (!project || project.isSystem) throw new Error('请先将会话关联到本地项目');
   const value = decodeFileUriToPath(input);
   if (/^[\\/]{2}/.test(value) || /[:\0]/.test(value.replace(/^[A-Za-z]:[\\/]/, ''))) throw new Error('非法项目媒体路径');
   for (const dir of project.folderPaths) {
-    if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) continue;
     const target = path.resolve(dir, value);
-    if (!inside(path.resolve(dir), target)) continue;
+    const realDir = projectMediaRoot(dir, target, 'read');
+    if (!realDir) continue;
     assertLocalPath(target);
     if (!fs.existsSync(target)) continue;
-    return readMedia(target, fs.realpathSync.native(dir), use);
+    return readMedia(target, realDir, use);
   }
   throw new Error('成果文件不存在或不在项目授权目录内');
 }
@@ -944,8 +965,14 @@ export async function mediaAction(
     if (args.op === 'copy_path') {
       if (!project || project.isSystem) throw new Error('请先将会话关联到本地项目');
       const authorized = project.folderPaths.some((dir) => {
-        if (!path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) return false;
-        return inside(path.resolve(dir), file);
+        const realDir = projectMediaRoot(dir, file, 'copy_path');
+        if (!realDir) return false;
+        // 允许复制已删除成果的原路径，但现存文件不能借项目内的二级链接跳出授权根。
+        try {
+          return inside(realDir, fs.realpathSync.native(file));
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ENOENT';
+        }
       });
       if (!authorized) throw new Error('成果文件不在项目授权目录内');
       const notice = await performLocalMediaAction(file, 'copy_path', deps);

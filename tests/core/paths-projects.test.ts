@@ -135,9 +135,8 @@ describe('projects loader', () => {
     expect(parseProjectJson(null, 'x')).toBeNull();
   });
 
-  it('smoke-reads real local Antigravity projects directory in read-only mode', () => {
+  it.runIf(process.env.SA_REAL_PROJECTS_SMOKE === '1')('smoke-reads real local Antigravity projects directory in read-only mode', () => {
     const realDir = resolvePaths().projectsDir;
-    if (!fs.existsSync(realDir)) return;
     const projects = loadProjects(realDir);
     expect(projects.length).toBeGreaterThanOrEqual(20);
     expect(projects.some((p) => p.name === 'SuperAgent')).toBe(true);

@@ -8,6 +8,7 @@ import {
   captureReportMedia,
   createHashBudget,
   type DeferredMedia,
+  inspectExistingLocalMedia,
   mediaAction,
   performLocalMediaAction,
   performReportMediaAction,
@@ -164,6 +165,79 @@ it('reads explicitly linked external media and local junctions without expanding
   expect(()=>prepareMedia(project,{path:viaLink})).toThrow('未授权');
   expect(fs.readFileSync(video).equals(data)).toBe(true);
   expect(project.folderPaths).toEqual([workspace]);
+});
+
+it('reads and copies registered real paths through a project junction without accepting escapes', async () => {
+  const { store, paths } = fixture();
+  const actual = path.join(paths.dataDir, 'real project');
+  const alias = path.join(paths.dataDir, 'workspace');
+  const outside = path.join(paths.dataDir, 'real project outside');
+  const output = path.join(actual, 'output');
+  fs.mkdirSync(output, { recursive: true });
+  fs.mkdirSync(outside);
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(actual, alias, linkType);
+  const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');
+  const file = path.join(output, 'frame.png');
+  fs.writeFileSync(file, png);
+  fs.writeFileSync(path.join(outside, 'frame.png'), png);
+  const project = {
+    id: 'p', name: 'Demo', isSystem: false, isOutsideProject: false, folderUris: [],
+    folderPaths: [path.join(paths.dataDir, 'missing'), alias],
+  };
+  const input = prepareMedia(project, { path: path.join(alias, 'output', 'frame.png') });
+  expect(input.file).toBe(fs.realpathSync.native(file));
+  const ticket = store.createTicket({ projectId: 'p', projectName: 'Demo', title: 'test', goal: 'test' });
+  const { id } = registerMedia(store, ticket, 'worker', input);
+  const deps = { execPowershell: vi.fn(async () => {}), execMac: vi.fn(async () => {}) };
+  const read = () => mediaAction(store, [project], { action: 'read', id, offset: 0 }, paths.brainDir, deps);
+  const copy = () => mediaAction(store, [project], { action: 'local', id, op: 'copy_path' }, paths.brainDir, deps);
+  expect(prepareMedia(project, { path: input.file }).fingerprint).toBe(input.fingerprint);
+  await expect(read()).resolves.toEqual({ data: png.toString('base64') });
+  await expect(copy()).resolves.toEqual({ notice: '已复制路径' });
+  if (process.platform === 'darwin') {
+    expect(deps.execMac).toHaveBeenCalledWith('/usr/bin/osascript', expect.arrayContaining([input.file]));
+  } else {
+    expect(deps.execPowershell).toHaveBeenCalledWith(expect.any(String), { SA_CLIP_VALUE: input.file });
+  }
+
+  // 别名内的二级链接不能指向项目外。项目根重新指向其他目录后，旧登记也必须失效。
+  fs.renameSync(output, path.join(actual, 'old-output'));
+  fs.symlinkSync(outside, output, linkType);
+  expect(() => prepareMedia(project, { path: path.join(alias, 'output', 'frame.png') })).toThrow('未授权');
+  await expect(read()).rejects.toThrow('未授权');
+  await expect(copy()).rejects.toThrow('授权目录');
+  expect(() => prepareMedia(project, { path: path.join(outside, 'frame.png') })).toThrow('授权目录');
+  fs.unlinkSync(output);
+  fs.renameSync(path.join(actual, 'old-output'), output);
+  fs.unlinkSync(alias);
+  fs.symlinkSync(outside, alias, linkType);
+  await expect(read()).rejects.toThrow('授权目录');
+  await expect(copy()).rejects.toThrow('授权目录');
+  expect(deps.execMac.mock.calls.length + deps.execPowershell.mock.calls.length).toBe(1);
+
+  // 原配置直接指向已移走的目录时，仍可复制旧路径文本，不能读取文件。
+  project.folderPaths = [fs.realpathSync.native(actual)];
+  fs.renameSync(actual, path.join(paths.dataDir, 'moved'));
+  await expect(read()).rejects.toThrow('授权目录');
+  await expect(copy()).resolves.toEqual({ notice: '已复制路径' });
+});
+
+it.each(['EACCES', 'EPERM', 'ENOENT'])('maps local media read errors without leaking paths (%s)', (code) => {
+  const { paths } = fixture();
+  const file = path.join(paths.dataDir, 'private-frame.png');
+  fs.writeFileSync(file, Buffer.from('89504e470d0a1a0a', 'hex'));
+  const error = Object.assign(new Error(code + ' ' + file), { code });
+  // 模拟打开失败与打开后读取失败，避免依赖执行测试的用户权限。
+  const spy = code === 'EPERM' ? vi.spyOn(fs, 'readSync') : vi.spyOn(fs, 'openSync');
+  try {
+    spy.mockImplementationOnce(() => { throw error; });
+    expect(() => inspectExistingLocalMedia(file)).toThrow(
+      code === 'ENOENT' ? /^文件已移动或删除，请核对报告链接$/ : /^系统拒绝读取该文件，请检查本机访问权限$/,
+    );
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 it('rejects network, device, stream, unrelated and disguised media paths', async () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -4933,7 +4934,7 @@ describe('SuperAgent MCP Server', () => {
     srv.store.raw.prepare(`INSERT INTO text_results
       (id,project_id,project_name,conversation_id,step,title,excerpt,body,finished_at,needs_action)
       VALUES(?,'proj-1','Demo','conv-1',1,'结果','摘要',?,?,0)`)
-      .run(resultId, '视频：file:///' + file.replace(/\\/g, '/'), new Date().toISOString());
+      .run(resultId, '视频：' + pathToFileURL(file).href, new Date().toISOString());
     srv.store.setMetaValue('report_files:' + resultId, JSON.stringify([{
       fingerprint: 'c'.repeat(64),
       bytes: 999,
@@ -4969,7 +4970,7 @@ describe('SuperAgent MCP Server', () => {
     }));
     const docFile = path.join(fx.root, 'report.md');
     fs.writeFileSync(docFile, '# 交付说明\n全部完成。', 'utf8');
-    const longBody = '详'.repeat(2800) + `\n文档：file:///${docFile.replace(/\\/g, '/')}`;
+    const longBody = '详'.repeat(2800) + `\n文档：${pathToFileURL(docFile).href}`;
     const resultId = 'd'.repeat(64);
     const convId = 'conv-full-msg';
     const txDir = path.join(fx.brainDir, convId, '.system_generated', 'logs');
